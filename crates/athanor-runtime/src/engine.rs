@@ -1,0 +1,961 @@
+use crate::backend::{CpuReferenceBackend, DecodeBackend, StepArgs};
+use crate::trace::TraceRecorder;
+use athanor_ir::model::{ArchitectureKind, DType, GgufMetaValue, LayerKind, ModelConfig};
+use athanor_ir::plan::{ContextBucket, DecodePlan, build_decode_plan};
+use athanor_ir::vram::{HostHardwareProfile, VramPlan, plan_vram};
+use athanor_quant::checkpoint::{
+    DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GgmlType, GgufArchive, SafetensorsArchive, TensorSource,
+    write_gguf_file_with_arrays, write_safetensors_file,
+};
+use athanor_quant::tokenizer::Tokenizer;
+use athanor_sched::radix::{
+    KV_PAGE_TOKENS, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
+};
+use athanor_verify::parity::LayerTap;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("ir error: {0}")]
+    Ir(#[from] athanor_ir::IrError),
+    #[error("quant error: {0}")]
+    Quant(#[from] athanor_quant::QuantError),
+    #[error("sched error: {0}")]
+    Sched(#[from] athanor_sched::SchedError),
+    #[error("arena error: {0}")]
+    Arena(String),
+    #[error("invalid plan: {0}")]
+    InvalidPlan(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("missing tensor: {0}")]
+    MissingTensor(String),
+    #[error("cuda backend unavailable: {0}")]
+    CudaUnavailable(String),
+    #[error("causal hazard detected: {0}")]
+    CausalHazard(String),
+    #[error("sequence state error: {0}")]
+    StateError(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTimingsNs {
+    pub host_submit_ns: u64,
+    pub compute_ns: u64,
+    pub gpu_compute_ns: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepResult {
+    pub next_token: u32,
+    pub logits: Vec<f32>,
+    pub timings: StepTimingsNs,
+}
+
+pub struct LoadedModel {
+    config: ModelConfig,
+    tokenizer: Tokenizer,
+    vram_plan: VramPlan,
+    decode_plan: DecodePlan,
+    backend: CpuReferenceBackend,
+    radix_pool: PhysicalPagePool,
+    radix: RadixState,
+    trace: TraceRecorder,
+}
+
+impl LoadedModel {
+    pub fn load_from_source(
+        source: &dyn TensorSource,
+        config: Option<ModelConfig>,
+        tokenizer: Option<Tokenizer>,
+        hw: &HostHardwareProfile,
+    ) -> Result<Self, RuntimeError> {
+        let cfg = config
+            .or_else(|| source.model_config().cloned())
+            .ok_or_else(|| {
+                RuntimeError::InvalidArgument(
+                    "ModelConfig missing in both argument and TensorSource".into(),
+                )
+            })?;
+        let tok = tokenizer
+            .unwrap_or_else(|| Tokenizer::byte_fallback_default(cfg.vocab_size as usize));
+        let vram_plan = plan_vram(&cfg, hw, None)?;
+        let max_slots = vram_plan.max_concurrent_slots.clamp(1, 32) as usize;
+        let page_size = KV_PAGE_TOKENS as usize;
+        let max_seq_cap = (cfg.max_seq_len as usize).min(8192);
+        let pages_per_slot = max_seq_cap.div_ceil(page_size).max(2);
+        let total_pages = (pages_per_slot * max_slots).max(16);
+
+        let decode_plan = build_decode_plan(&cfg, 1, max_slots as u32, pages_per_slot as u32);
+        let mut backend = CpuReferenceBackend::from_tensor_source(
+            source,
+            cfg.clone(),
+            max_slots,
+            page_size,
+            total_pages,
+        )?;
+        backend.prepare_plan(&decode_plan)?;
+
+        let is_hybrid = cfg.gdn_layer_count() > 0;
+        let radix_pool = PhysicalPagePool::new(total_pages);
+        let radix = RadixState::new((total_pages * 2).max(16), is_hybrid)?;
+
+        Ok(Self {
+            config: cfg,
+            tokenizer: tok,
+            vram_plan,
+            decode_plan,
+            backend,
+            radix_pool,
+            radix,
+            trace: TraceRecorder::new(),
+        })
+    }
+
+    pub fn open_path(
+        path: impl AsRef<Path>,
+        hw: &HostHardwareProfile,
+    ) -> Result<Self, RuntimeError> {
+        let path = path.as_ref();
+        let is_gguf = if path.is_file() {
+            let ext_is_gguf = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+            if ext_is_gguf {
+                true
+            } else {
+                let mut magic = [0u8; 4];
+                let mut f = File::open(path)?;
+                f.read_exact(&mut magic).is_ok()
+                    && u32::from_le_bytes(magic) == GGUF_MAGIC
+            }
+        } else {
+            false
+        };
+
+        if is_gguf {
+            let gguf = GgufArchive::open(path)?;
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let tok = Tokenizer::from_gguf(&gguf).ok().or_else(|| {
+                let tj = parent.join("tokenizer.json");
+                tj.is_file().then(|| Tokenizer::from_hf_file(&tj).ok()).flatten()
+            });
+            return Self::load_from_source(&gguf, None, tok, hw);
+        }
+
+        let st = SafetensorsArchive::open(path)?;
+        let base_dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or_else(|| Path::new("."))
+        };
+        let tj = base_dir.join("tokenizer.json");
+        let tok = if tj.is_file() {
+            Some(Tokenizer::from_hf_file(&tj)?)
+        } else {
+            None
+        };
+        Self::load_from_source(&st, None, tok, hw)
+    }
+
+    pub fn synthetic_tiny(
+        arch: ArchitectureKind,
+        hw: &HostHardwareProfile,
+    ) -> Result<Self, RuntimeError> {
+        let cfg = match arch {
+            ArchitectureKind::DenseTransformer => ModelConfig::tiny_dense(),
+            ArchitectureKind::MixtureOfExperts => ModelConfig::tiny_moe(),
+            ArchitectureKind::HybridAttentionGdn => ModelConfig::tiny_hybrid_gdn(),
+        };
+        let bytes = build_synthetic_gguf_bytes(&cfg, 0xA74A_2026)?;
+        let gguf = GgufArchive::from_bytes(bytes)?;
+        Self::load_from_source(&gguf, Some(cfg), None, hw)
+    }
+
+    pub fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    pub fn vram_plan(&self) -> &VramPlan {
+        &self.vram_plan
+    }
+
+    pub fn decode_plan(&self) -> &DecodePlan {
+        &self.decode_plan
+    }
+
+    pub fn backend(&self) -> &CpuReferenceBackend {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut CpuReferenceBackend {
+        &mut self.backend
+    }
+
+    pub fn set_layer_tap(&mut self, tap: Option<Arc<LayerTap>>) {
+        self.backend.set_layer_tap(tap);
+    }
+
+    pub fn sequence_len(&self, slot: u32) -> Result<usize, RuntimeError> {
+        self.backend.slot_seq_len(slot as usize)
+    }
+
+    pub fn reset_sequence(&mut self, slot: u32) -> Result<(), RuntimeError> {
+        self.backend.reset_slot(slot as usize)
+    }
+
+    pub fn cache_probe(&self, tokens: &[u32]) -> usize {
+        if tokens.len() < KV_PAGE_TOKENS as usize {
+            return 0;
+        }
+        let wrapped: Vec<PrefixToken> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| PrefixToken::text(id, i as u32))
+            .collect();
+        self.radix.peek_prefix(&wrapped).matched_tokens
+    }
+
+    pub fn hidden_states(&self, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
+        self.backend.hidden_states(tokens)
+    }
+
+    pub fn prefill(&mut self, slot: u32, tokens: &[u32]) -> Result<StepResult, RuntimeError> {
+        if tokens.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "prefill requires at least one token".into(),
+            ));
+        }
+        self.backend.reset_slot(slot as usize)?;
+        let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
+        let slot_arr = [slot as i32];
+        let mut out_tok = [0i32];
+        let mut total_submit = 0u64;
+        let mut total_compute = 0u64;
+
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let input_arr = [tok as i32];
+            let pos_arr = [pos as i32];
+            let args = StepArgs {
+                batch_size: 1,
+                bucket,
+                slots: &slot_arr,
+                reuse_device_loopback: false,
+                host_input_ids: &input_arr,
+                host_positions: &pos_arr,
+            };
+            let t = self.backend.step(&self.decode_plan, &args, &mut out_tok)?;
+            total_submit = total_submit.saturating_add(t.host_submit_ns);
+            total_compute = total_compute.saturating_add(t.compute_ns);
+        }
+
+        let page_toks = KV_PAGE_TOKENS as usize;
+        if tokens.len() >= page_toks {
+            let need_pages = tokens.len() / page_toks;
+            if self.radix_pool.counts().free < need_pages {
+                let _ = self.radix.evict_pages(&mut self.radix_pool, need_pages); // ignore: best-effort prefix cache eviction when full
+            }
+            if self.radix_pool.counts().free >= need_pages {
+                let payload = if self.config.gdn_layer_count() > 0 {
+                    RetainedPayload::HybridCheckpoint {
+                        state_slot: slot,
+                        tail_page: None,
+                    }
+                } else {
+                    RetainedPayload::KvPagesOnly
+                };
+                let _ = self.radix.insert_text_tokens(
+                    &mut self.radix_pool,
+                    tokens,
+                    payload,
+                    false,
+                ); // ignore: prefix registration is advisory
+            }
+        }
+
+        let vocab = self.config.vocab_size as usize;
+        let logits = self.backend.arena_logits_slice(&self.decode_plan)?[..vocab].to_vec();
+        Ok(StepResult {
+            next_token: out_tok[0] as u32,
+            logits,
+            timings: StepTimingsNs {
+                host_submit_ns: total_submit,
+                compute_ns: total_compute,
+                gpu_compute_ns: None,
+            },
+        })
+    }
+
+    pub fn decode_step_into(
+        &mut self,
+        slot: u32,
+        token: u32,
+        out_logits: &mut [f32],
+    ) -> Result<(u32, StepTimingsNs), RuntimeError> {
+        let vocab = self.config.vocab_size as usize;
+        if out_logits.len() < vocab {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "out_logits len {} < vocab_size {vocab}",
+                out_logits.len()
+            )));
+        }
+        let pos = self.backend.slot_seq_len(slot as usize)? as i32;
+        let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
+        let input_arr = [token as i32];
+        let pos_arr = [pos];
+        let slot_arr = [slot as i32];
+        let mut out_tok = [0i32];
+        let args = StepArgs {
+            batch_size: 1,
+            bucket,
+            slots: &slot_arr,
+            reuse_device_loopback: false,
+            host_input_ids: &input_arr,
+            host_positions: &pos_arr,
+        };
+        let timings = self.backend.step(&self.decode_plan, &args, &mut out_tok)?;
+        let src_logits = self.backend.arena_logits_slice(&self.decode_plan)?;
+        out_logits[..vocab].copy_from_slice(&src_logits[..vocab]);
+        Ok((out_tok[0] as u32, timings))
+    }
+
+    pub fn decode_step(&mut self, slot: u32, token: u32) -> Result<StepResult, RuntimeError> {
+        let mut logits = vec![0.0f32; self.config.vocab_size as usize];
+        let (next_token, timings) = self.decode_step_into(slot, token, &mut logits)?;
+        Ok(StepResult {
+            next_token,
+            logits,
+            timings,
+        })
+    }
+
+    pub fn record_trace_span(
+        &mut self,
+        cat: &str,
+        name: &str,
+        tid: &str,
+        start_us: u64,
+        dur_us: u64,
+        args: Value,
+    ) {
+        self.trace.span(cat, name, tid, start_us, dur_us, args);
+    }
+
+    pub fn trace(&self) -> &TraceRecorder {
+        &self.trace
+    }
+
+    pub fn trace_mut(&mut self) -> &mut TraceRecorder {
+        &mut self.trace
+    }
+
+    pub fn export_trace(&self, path: &Path) -> Result<(), RuntimeError> {
+        self.trace.write_perfetto_json(path)
+    }
+}
+
+struct SyntheticTensor {
+    gguf_name: String,
+    hf_name: String,
+    gguf_shape: Vec<u64>,
+    hf_shape: Vec<u64>,
+    data: Vec<f32>,
+}
+
+fn synth_fill(len: usize, seed: u64, scale: f32, bias: f32) -> Vec<f32> {
+    let mut s = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = Vec::with_capacity(len);
+    for _ in 0..len {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((s >> 32) as u32) as f32 / (u32::MAX as f32);
+        out.push(bias + (u * 2.0 - 1.0) * scale);
+    }
+    out
+}
+
+fn push_2d_tensor(
+    out: &mut Vec<SyntheticTensor>,
+    gguf_name: String,
+    hf_name: String,
+    rows: u64,
+    cols: u64,
+    seed: u64,
+) {
+    let scale = 0.25 / (cols as f32).sqrt().max(1.0);
+    let data = synth_fill((rows * cols) as usize, seed, scale, 0.0);
+    out.push(SyntheticTensor {
+        gguf_name,
+        hf_name,
+        gguf_shape: vec![cols, rows],
+        hf_shape: vec![rows, cols],
+        data,
+    });
+}
+
+fn push_1d_tensor(
+    out: &mut Vec<SyntheticTensor>,
+    gguf_name: String,
+    hf_name: String,
+    len: u64,
+    seed: u64,
+    scale: f32,
+    bias: f32,
+) {
+    let data = synth_fill(len as usize, seed, scale, bias);
+    out.push(SyntheticTensor {
+        gguf_name,
+        hf_name,
+        gguf_shape: vec![len],
+        hf_shape: vec![len],
+        data,
+    });
+}
+
+fn generate_synthetic_tensors(cfg: &ModelConfig, seed: u64) -> Vec<SyntheticTensor> {
+    let h = cfg.hidden_size as u64;
+    let v = cfg.vocab_size as u64;
+    let q_dim = (cfg.num_heads * cfg.head_dim) as u64;
+    let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as u64;
+    let mut list = Vec::new();
+    let mut s = seed ^ 0x517C_C1B7_2722_0A95;
+    let next_seed = |st: &mut u64| -> u64 {
+        *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        *st
+    };
+
+    push_2d_tensor(
+        &mut list,
+        "token_embd.weight".into(),
+        "model.embed_tokens.weight".into(),
+        v,
+        h,
+        next_seed(&mut s),
+    );
+
+    for (l, &kind) in cfg.layer_kinds.iter().enumerate() {
+        push_1d_tensor(
+            &mut list,
+            format!("blk.{l}.attn_norm.weight"),
+            format!("model.layers.{l}.input_layernorm.weight"),
+            h,
+            next_seed(&mut s),
+            0.05,
+            1.0,
+        );
+
+        match kind {
+            LayerKind::FullAttention | LayerKind::SlidingWindowAttention { .. } => {
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.attn_q.weight"),
+                    format!("model.layers.{l}.self_attn.q_proj.weight"),
+                    q_dim,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.attn_k.weight"),
+                    format!("model.layers.{l}.self_attn.k_proj.weight"),
+                    kv_dim,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.attn_v.weight"),
+                    format!("model.layers.{l}.self_attn.v_proj.weight"),
+                    kv_dim,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.attn_output.weight"),
+                    format!("model.layers.{l}.self_attn.o_proj.weight"),
+                    h,
+                    q_dim,
+                    next_seed(&mut s),
+                );
+            }
+            LayerKind::GatedDeltaNet {
+                qk_heads,
+                value_heads,
+                state_dim,
+                conv_width,
+            } => {
+                let qk_dim = (qk_heads * state_dim) as u64;
+                let v_dim = (value_heads * state_dim) as u64;
+                let conv_ch = 2 * qk_dim + v_dim;
+                let kernel_dim = (conv_width + 1) as u64;
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.attn_qkv.weight"),
+                    format!("model.layers.{l}.linear_attn.in_proj_qkv.weight"),
+                    conv_ch,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.attn_gate.weight"),
+                    format!("model.layers.{l}.linear_attn.in_proj_z.weight"),
+                    v_dim,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ssm_ba.weight"),
+                    format!("model.layers.{l}.linear_attn.in_proj_ba.weight"),
+                    2 * value_heads as u64,
+                    h,
+                    next_seed(&mut s),
+                );
+                let conv_data = synth_fill(
+                    (conv_ch * kernel_dim) as usize,
+                    next_seed(&mut s),
+                    0.2,
+                    0.0,
+                );
+                list.push(SyntheticTensor {
+                    gguf_name: format!("blk.{l}.ssm_conv1d.weight"),
+                    hf_name: format!("model.layers.{l}.linear_attn.conv1d.weight"),
+                    gguf_shape: vec![kernel_dim, conv_ch],
+                    hf_shape: vec![conv_ch, 1, kernel_dim],
+                    data: conv_data,
+                });
+                push_1d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ssm_a"),
+                    format!("model.layers.{l}.linear_attn.a_log"),
+                    value_heads as u64,
+                    next_seed(&mut s),
+                    0.3,
+                    -0.8,
+                );
+                push_1d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ssm_dt.bias"),
+                    format!("model.layers.{l}.linear_attn.dt_bias"),
+                    value_heads as u64,
+                    next_seed(&mut s),
+                    0.15,
+                    0.05,
+                );
+                push_1d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ssm_norm.weight"),
+                    format!("model.layers.{l}.linear_attn.norm.weight"),
+                    state_dim as u64,
+                    next_seed(&mut s),
+                    0.05,
+                    1.0,
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ssm_out.weight"),
+                    format!("model.layers.{l}.linear_attn.out_proj.weight"),
+                    h,
+                    v_dim,
+                    next_seed(&mut s),
+                );
+            }
+        }
+
+        push_1d_tensor(
+            &mut list,
+            format!("blk.{l}.ffn_norm.weight"),
+            format!("model.layers.{l}.post_attention_layernorm.weight"),
+            h,
+            next_seed(&mut s),
+            0.05,
+            1.0,
+        );
+
+        if let Some(moe) = &cfg.moe {
+            let ne = moe.num_experts as u64;
+            let inter = moe.moe_intermediate_size as u64;
+            push_2d_tensor(
+                &mut list,
+                format!("blk.{l}.ffn_gate_inp.weight"),
+                format!("model.layers.{l}.mlp.gate.weight"),
+                ne,
+                h,
+                next_seed(&mut s),
+            );
+            for e in 0..moe.num_experts {
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ffn_gate.{e}.weight"),
+                    format!("model.layers.{l}.mlp.experts.{e}.gate_proj.weight"),
+                    inter,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ffn_up.{e}.weight"),
+                    format!("model.layers.{l}.mlp.experts.{e}.up_proj.weight"),
+                    inter,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ffn_down.{e}.weight"),
+                    format!("model.layers.{l}.mlp.experts.{e}.down_proj.weight"),
+                    h,
+                    inter,
+                    next_seed(&mut s),
+                );
+            }
+            if let Some(sh_inter) = moe.shared_expert_intermediate_size {
+                let sh = sh_inter as u64;
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ffn_gate_shexp.weight"),
+                    format!("model.layers.{l}.mlp.shared_expert.gate_proj.weight"),
+                    sh,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ffn_up_shexp.weight"),
+                    format!("model.layers.{l}.mlp.shared_expert.up_proj.weight"),
+                    sh,
+                    h,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ffn_down_shexp.weight"),
+                    format!("model.layers.{l}.mlp.shared_expert.down_proj.weight"),
+                    h,
+                    sh,
+                    next_seed(&mut s),
+                );
+                push_2d_tensor(
+                    &mut list,
+                    format!("blk.{l}.ffn_gate_inp_shexp.weight"),
+                    format!("model.layers.{l}.mlp.shared_expert_gate.weight"),
+                    1,
+                    h,
+                    next_seed(&mut s),
+                );
+            }
+        } else {
+            let inter = cfg.intermediate_size as u64;
+            push_2d_tensor(
+                &mut list,
+                format!("blk.{l}.ffn_gate.weight"),
+                format!("model.layers.{l}.mlp.gate_proj.weight"),
+                inter,
+                h,
+                next_seed(&mut s),
+            );
+            push_2d_tensor(
+                &mut list,
+                format!("blk.{l}.ffn_up.weight"),
+                format!("model.layers.{l}.mlp.up_proj.weight"),
+                inter,
+                h,
+                next_seed(&mut s),
+            );
+            push_2d_tensor(
+                &mut list,
+                format!("blk.{l}.ffn_down.weight"),
+                format!("model.layers.{l}.mlp.down_proj.weight"),
+                h,
+                inter,
+                next_seed(&mut s),
+            );
+        }
+    }
+
+    push_1d_tensor(
+        &mut list,
+        "output_norm.weight".into(),
+        "model.norm.weight".into(),
+        h,
+        next_seed(&mut s),
+        0.05,
+        1.0,
+    );
+    push_2d_tensor(
+        &mut list,
+        "output.weight".into(),
+        "lm_head.weight".into(),
+        v,
+        h,
+        next_seed(&mut s),
+    );
+    list
+}
+
+fn synthetic_gguf_kv(cfg: &ModelConfig) -> Vec<(String, GgufMetaValue)> {
+    let arch = cfg.model_type.as_str();
+    let mut kv = vec![
+        ("general.architecture".into(), GgufMetaValue::String(arch.into())),
+        (format!("{arch}.embedding_length"), GgufMetaValue::U32(cfg.hidden_size)),
+        (format!("{arch}.block_count"), GgufMetaValue::U32(cfg.num_layers)),
+        (format!("{arch}.attention.head_count"), GgufMetaValue::U32(cfg.num_heads)),
+        (format!("{arch}.attention.head_count_kv"), GgufMetaValue::U32(cfg.num_kv_heads)),
+        (format!("{arch}.attention.key_length"), GgufMetaValue::U32(cfg.head_dim)),
+        (format!("{arch}.feed_forward_length"), GgufMetaValue::U32(cfg.intermediate_size)),
+        (format!("{arch}.vocab_size"), GgufMetaValue::U32(cfg.vocab_size)),
+        (
+            format!("{arch}.attention.layer_norm_rms_epsilon"),
+            GgufMetaValue::F32(cfg.rms_norm_eps),
+        ),
+        (format!("{arch}.rope.freq_base"), GgufMetaValue::F32(cfg.rope_theta)),
+        (format!("{arch}.context_length"), GgufMetaValue::U32(cfg.max_seq_len)),
+        (
+            format!("{arch}.tie_word_embeddings"),
+            GgufMetaValue::Bool(cfg.tie_word_embeddings),
+        ),
+    ];
+    if let Some(bos) = cfg.bos_token_id {
+        kv.push(("tokenizer.ggml.bos_token_id".into(), GgufMetaValue::U32(bos)));
+    }
+    if let Some(&eos) = cfg.eos_token_ids.first() {
+        kv.push(("tokenizer.ggml.eos_token_id".into(), GgufMetaValue::U32(eos)));
+    }
+    if let Some(moe) = &cfg.moe {
+        kv.push((format!("{arch}.expert_count"), GgufMetaValue::U32(moe.num_experts)));
+        kv.push((
+            format!("{arch}.expert_used_count"),
+            GgufMetaValue::U32(moe.num_experts_per_tok),
+        ));
+        kv.push((
+            format!("{arch}.expert_feed_forward_length"),
+            GgufMetaValue::U32(moe.moe_intermediate_size),
+        ));
+        if let Some(sh) = moe.shared_expert_intermediate_size {
+            kv.push((
+                format!("{arch}.expert_shared_feed_forward_length"),
+                GgufMetaValue::U32(sh),
+            ));
+        }
+    }
+    if let Some(gdn) = &cfg.gdn_defaults {
+        kv.push((format!("{arch}.full_attention_interval"), GgufMetaValue::U32(2)));
+        kv.push((format!("{arch}.ssm.state_size"), GgufMetaValue::U32(gdn.state_dim)));
+        kv.push((format!("{arch}.ssm.group_count"), GgufMetaValue::U32(gdn.qk_heads)));
+        kv.push((
+            format!("{arch}.ssm.time_step_rank"),
+            GgufMetaValue::U32(gdn.value_heads),
+        ));
+        kv.push((
+            format!("{arch}.ssm.conv_kernel"),
+            GgufMetaValue::U32(gdn.conv_width + 1),
+        ));
+    }
+    kv
+}
+
+pub fn build_synthetic_gguf_bytes(cfg: &ModelConfig, seed: u64) -> Result<Vec<u8>, RuntimeError> {
+    let kv = synthetic_gguf_kv(cfg);
+    let tensors = generate_synthetic_tensors(cfg, seed);
+    let alignment = DEFAULT_GGUF_ALIGNMENT;
+    let mut buf = Vec::with_capacity(65_536);
+
+    buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+    buf.extend_from_slice(&(kv.len() as u64).to_le_bytes());
+
+    for (key, val) in &kv {
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key.as_bytes());
+        match val {
+            GgufMetaValue::U32(v) => {
+                buf.extend_from_slice(&4u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            GgufMetaValue::F32(v) => {
+                buf.extend_from_slice(&6u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            GgufMetaValue::Bool(b) => {
+                buf.extend_from_slice(&7u32.to_le_bytes());
+                buf.push(u8::from(*b));
+            }
+            GgufMetaValue::String(s) => {
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                buf.extend_from_slice(s.as_bytes());
+            }
+            GgufMetaValue::I32(v) => {
+                buf.extend_from_slice(&5u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            GgufMetaValue::U64(v) => {
+                buf.extend_from_slice(&10u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            GgufMetaValue::I64(v) => {
+                buf.extend_from_slice(&11u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            GgufMetaValue::F64(v) => {
+                buf.extend_from_slice(&12u32.to_le_bytes());
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            GgufMetaValue::ArrayLen(_) => {}
+        }
+    }
+
+    let mut rel_offset = 0u64;
+    let mut raw_payloads = Vec::with_capacity(tensors.len());
+    for t in &tensors {
+        let mut raw = Vec::with_capacity(t.data.len() * 4);
+        for &val in &t.data {
+            raw.extend_from_slice(&val.to_le_bytes());
+        }
+        buf.extend_from_slice(&(t.gguf_name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(t.gguf_name.as_bytes());
+        buf.extend_from_slice(&(t.gguf_shape.len() as u32).to_le_bytes());
+        for &d in &t.gguf_shape {
+            buf.extend_from_slice(&d.to_le_bytes());
+        }
+        buf.extend_from_slice(&(GgmlType::F32 as u32).to_le_bytes());
+        buf.extend_from_slice(&rel_offset.to_le_bytes());
+        let mask = (alignment - 1) as u64;
+        let padded = (raw.len() as u64 + mask) & !mask;
+        rel_offset += padded;
+        raw_payloads.push(raw);
+    }
+
+    while !buf.len().is_multiple_of(alignment) {
+        buf.push(0);
+    }
+    for raw in raw_payloads {
+        buf.extend_from_slice(&raw);
+        while !buf.len().is_multiple_of(alignment) {
+            buf.push(0);
+        }
+    }
+    Ok(buf)
+}
+
+pub fn write_synthetic_gguf(
+    path: &Path,
+    cfg: &ModelConfig,
+    seed: u64,
+) -> Result<(), RuntimeError> {
+    let kv_owned = synthetic_gguf_kv(cfg);
+    let kv_refs: Vec<(&str, GgufMetaValue)> = kv_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    let tensors = generate_synthetic_tensors(cfg, seed);
+    let raw_bytes: Vec<Vec<u8>> = tensors
+        .iter()
+        .map(|t| {
+            let mut b = Vec::with_capacity(t.data.len() * 4);
+            for &v in &t.data {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        })
+        .collect();
+    let entries: Vec<(&str, GgmlType, &[u64], &[u8])> = tensors
+        .iter()
+        .zip(&raw_bytes)
+        .map(|(t, b)| (t.gguf_name.as_str(), GgmlType::F32, t.gguf_shape.as_slice(), b.as_slice()))
+        .collect();
+    write_gguf_file_with_arrays(path, &kv_refs, &[], &entries)?;
+    Ok(())
+}
+
+pub fn write_synthetic_safetensors_dir(
+    dir: &Path,
+    cfg: &ModelConfig,
+    seed: u64,
+) -> Result<(), RuntimeError> {
+    fs::create_dir_all(dir)?;
+    let layer_types: Vec<&str> = cfg
+        .layer_kinds
+        .iter()
+        .map(|k| match k {
+            LayerKind::FullAttention => "full_attention",
+            LayerKind::SlidingWindowAttention { .. } => "sliding_attention",
+            LayerKind::GatedDeltaNet { .. } => "linear_attention",
+        })
+        .collect();
+    let mut cfg_obj = serde_json::Map::new();
+    cfg_obj.insert("model_type".into(), json!(cfg.model_type));
+    cfg_obj.insert("hidden_size".into(), json!(cfg.hidden_size));
+    cfg_obj.insert("intermediate_size".into(), json!(cfg.intermediate_size));
+    cfg_obj.insert("num_hidden_layers".into(), json!(cfg.num_layers));
+    cfg_obj.insert("num_attention_heads".into(), json!(cfg.num_heads));
+    cfg_obj.insert("num_key_value_heads".into(), json!(cfg.num_kv_heads));
+    cfg_obj.insert("head_dim".into(), json!(cfg.head_dim));
+    cfg_obj.insert("vocab_size".into(), json!(cfg.vocab_size));
+    cfg_obj.insert("rms_norm_eps".into(), json!(cfg.rms_norm_eps));
+    cfg_obj.insert("rope_theta".into(), json!(cfg.rope_theta));
+    cfg_obj.insert("max_position_embeddings".into(), json!(cfg.max_seq_len));
+    cfg_obj.insert("tie_word_embeddings".into(), json!(cfg.tie_word_embeddings));
+    cfg_obj.insert("layer_types".into(), json!(layer_types));
+    if let Some(bos) = cfg.bos_token_id {
+        cfg_obj.insert("bos_token_id".into(), json!(bos));
+    }
+    if let Some(&eos) = cfg.eos_token_ids.first() {
+        cfg_obj.insert("eos_token_id".into(), json!(eos));
+    }
+    if let Some(moe) = &cfg.moe {
+        cfg_obj.insert("num_experts".into(), json!(moe.num_experts));
+        cfg_obj.insert("num_experts_per_tok".into(), json!(moe.num_experts_per_tok));
+        cfg_obj.insert("moe_intermediate_size".into(), json!(moe.moe_intermediate_size));
+        if let Some(sh) = moe.shared_expert_intermediate_size {
+            cfg_obj.insert("shared_expert_intermediate_size".into(), json!(sh));
+        }
+        cfg_obj.insert("norm_topk_prob".into(), json!(moe.norm_topk_prob));
+    }
+    if let Some(gdn) = &cfg.gdn_defaults {
+        cfg_obj.insert("linear_num_key_heads".into(), json!(gdn.qk_heads));
+        cfg_obj.insert("linear_num_value_heads".into(), json!(gdn.value_heads));
+        cfg_obj.insert("linear_key_head_dim".into(), json!(gdn.state_dim));
+        cfg_obj.insert("linear_conv_kernel_dim".into(), json!(gdn.conv_width + 1));
+    }
+    fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&Value::Object(cfg_obj))?,
+    )?;
+
+    let tensors = generate_synthetic_tensors(cfg, seed);
+    let raw_bytes: Vec<Vec<u8>> = tensors
+        .iter()
+        .map(|t| {
+            let mut b = Vec::with_capacity(t.data.len() * 4);
+            for &v in &t.data {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        })
+        .collect();
+    let entries: Vec<(&str, DType, &[u64], &[u8])> = tensors
+        .iter()
+        .zip(&raw_bytes)
+        .map(|(t, b)| (t.hf_name.as_str(), DType::F32, t.hf_shape.as_slice(), b.as_slice()))
+        .collect();
+    write_safetensors_file(&dir.join("model.safetensors"), &entries, None)?;
+    Ok(())
+}

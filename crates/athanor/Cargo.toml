@@ -1,0 +1,40 @@
+[package]
+name = "athanor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "athanor"
+path = "src/main.rs"
+
+[[bench]]
+name = "sweep"
+path = "../../benches/sweep.rs"
+harness = false
+
+[features]
+default = []
+cuda-static = ["athanor-runtime/cuda-static"]
+
+[dependencies]
+athanor-ir = { path = "../athanor-ir" }
+athanor-quant = { path = "../athanor-quant" }
+athanor-runtime = { path = "../athanor-runtime" }
+athanor-sched = { path = "../athanor-sched" }
+athanor-verify = { path = "../athanor-verify" }
+anyhow.workspace = true
+axum.workspace = true
+bytemuck.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+mimalloc.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
