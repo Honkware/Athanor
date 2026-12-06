@@ -67,8 +67,11 @@ pub struct FileByteRange {
 pub enum GgmlType {
     F32 = 0,
     F16 = 1,
+    Q4_0 = 2,
+    Q5_0 = 6,
     Q8_0 = 8,
     Q4_K = 12,
+    Q5_K = 13,
     Q6_K = 14,
     IQ4_XS = 23,
     BF16 = 30,
@@ -80,8 +83,11 @@ impl GgmlType {
         match v {
             0 => Ok(Self::F32),
             1 => Ok(Self::F16),
+            2 => Ok(Self::Q4_0),
+            6 => Ok(Self::Q5_0),
             8 => Ok(Self::Q8_0),
             12 => Ok(Self::Q4_K),
+            13 => Ok(Self::Q5_K),
             14 => Ok(Self::Q6_K),
             23 => Ok(Self::IQ4_XS),
             30 => Ok(Self::BF16),
@@ -93,8 +99,8 @@ impl GgmlType {
     pub const fn block_elems(self) -> usize {
         match self {
             Self::F32 | Self::F16 | Self::BF16 => 1,
-            Self::Q8_0 => 32,
-            Self::Q4_K | Self::Q6_K | Self::IQ4_XS => 256,
+            Self::Q4_0 | Self::Q5_0 | Self::Q8_0 => 32,
+            Self::Q4_K | Self::Q5_K | Self::Q6_K | Self::IQ4_XS => 256,
             Self::NVFP4 => 64,
         }
     }
@@ -103,8 +109,11 @@ impl GgmlType {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::BF16 => 2,
+            Self::Q4_0 => 18,
+            Self::Q5_0 => 22,
             Self::Q8_0 => 34,
             Self::Q4_K => 144,
+            Self::Q5_K => 176,
             Self::Q6_K => 210,
             Self::IQ4_XS => 136,
             Self::NVFP4 => 36,
@@ -116,8 +125,11 @@ impl GgmlType {
             Self::F32 => WeightFormat::F32,
             Self::F16 => WeightFormat::F16,
             Self::BF16 => WeightFormat::Bf16,
+            Self::Q4_0 => WeightFormat::Q4_0,
+            Self::Q5_0 => WeightFormat::Q5_0,
             Self::Q8_0 => WeightFormat::Q8_0,
             Self::Q4_K => WeightFormat::Q4K,
+            Self::Q5_K => WeightFormat::Q5K,
             Self::Q6_K => WeightFormat::Q6K,
             Self::IQ4_XS => WeightFormat::Iq4Xs,
             Self::NVFP4 => WeightFormat::Nvfp4Gguf,
@@ -466,7 +478,8 @@ impl GgufArchive {
             )));
         }
         if split_count == 1 {
-            let config = ModelConfig::from_gguf_kv(&parsed.kv).ok();
+            let mut config = ModelConfig::from_gguf_kv(&parsed.kv).ok();
+            reconcile_gguf_config(&mut config, &parsed.tensors);
             return Ok(Self {
                 shards: vec![ByteBacking::Mmap(mmap)],
                 kv: parsed.kv,
@@ -521,7 +534,8 @@ impl GgufArchive {
             shards.push(ByteBacking::Mmap(mmap));
         }
 
-        let config = ModelConfig::from_gguf_kv(&kv).ok();
+        let mut config = ModelConfig::from_gguf_kv(&kv).ok();
+        reconcile_gguf_config(&mut config, &tensors);
         Ok(Self {
             shards,
             kv,
@@ -544,7 +558,8 @@ impl GgufArchive {
                 "gguf split.count {split_count} outside 1..={MAX_SPLITS}"
             )));
         }
-        let config = ModelConfig::from_gguf_kv(&parsed.kv).ok();
+        let mut config = ModelConfig::from_gguf_kv(&parsed.kv).ok();
+        reconcile_gguf_config(&mut config, &parsed.tensors);
         Ok(Self {
             shards: vec![ByteBacking::Owned(bytes)],
             kv: parsed.kv,
@@ -754,6 +769,24 @@ fn load_optional_hf_config(dir: &Path) -> Result<Option<ModelConfig>, QuantError
     }
     let raw = fs::read_to_string(&cfg_path)?;
     Ok(Some(ModelConfig::from_hf_config_json(&raw)?))
+}
+
+fn reconcile_gguf_config(
+    config: &mut Option<ModelConfig>,
+    tensors: &HashMap<String, TensorMeta>,
+) {
+    let Some(cfg) = config.as_mut() else {
+        return;
+    };
+    for name in ["token_embd.weight", "tok_embd.weight", "output.weight"] {
+        if let Some(meta) = tensors.get(name)
+            && meta.shape.len() == 2
+            && let Ok(vocab_rows) = u32::try_from(meta.shape[1])
+            && vocab_rows > cfg.vocab_size
+        {
+            cfg.vocab_size = vocab_rows;
+        }
+    }
 }
 
 fn validate_safe_rel_path(rel: &str) -> Result<(), QuantError> {

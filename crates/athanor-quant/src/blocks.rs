@@ -66,6 +66,21 @@ pub fn encode_ue4m3(val: f32) -> u8 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockQ4_0 {
+    pub d: u16,
+    pub qs: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockQ5_0 {
+    pub d: u16,
+    pub qh: [u8; 4],
+    pub qs: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct BlockQ8_0 {
     pub d: u16,
     pub qs: [i8; 32],
@@ -77,6 +92,16 @@ pub struct BlockQ4K {
     pub d: u16,
     pub dmin: u16,
     pub scales: [u8; 12],
+    pub qs: [u8; 128],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct BlockQ5K {
+    pub d: u16,
+    pub dmin: u16,
+    pub scales: [u8; 12],
+    pub qh: [u8; 32],
     pub qs: [u8; 128],
 }
 
@@ -148,8 +173,11 @@ pub struct BlockQ8K {
 }
 
 const _: () = const {
+    assert!(size_of::<BlockQ4_0>() == 18);
+    assert!(size_of::<BlockQ5_0>() == 22);
     assert!(size_of::<BlockQ8_0>() == 34);
     assert!(size_of::<BlockQ4K>() == 144);
+    assert!(size_of::<BlockQ5K>() == 176);
     assert!(size_of::<BlockQ4KR4>() == 576);
     assert!(size_of::<BlockQ6K>() == 210);
     assert!(size_of::<BlockIq4Xs>() == 136);
@@ -166,6 +194,51 @@ pub trait QuantFormat {
     const FORMAT: WeightFormat;
 
     fn dequantize_block(&self, out: &mut [f32]) -> Result<(), QuantError>;
+}
+
+impl QuantFormat for BlockQ4_0 {
+    const BLOCK_ELEMS: usize = 32;
+    const BLOCK_BYTES: usize = 18;
+    const FORMAT: WeightFormat = WeightFormat::Q4_0;
+
+    fn dequantize_block(&self, out: &mut [f32]) -> Result<(), QuantError> {
+        if out.len() < Self::BLOCK_ELEMS {
+            return Err(QuantError::InvalidShape("BlockQ4_0 output buffer < 32".into()));
+        }
+        let d = f16::from_bits(self.d).to_f32();
+        for j in 0..16 {
+            let q = self.qs[j];
+            let v0 = ((q & 0x0F) as i32) - 8;
+            let v1 = ((q >> 4) as i32) - 8;
+            out[j] = d * (v0 as f32);
+            out[j + 16] = d * (v1 as f32);
+        }
+        Ok(())
+    }
+}
+
+impl QuantFormat for BlockQ5_0 {
+    const BLOCK_ELEMS: usize = 32;
+    const BLOCK_BYTES: usize = 22;
+    const FORMAT: WeightFormat = WeightFormat::Q5_0;
+
+    fn dequantize_block(&self, out: &mut [f32]) -> Result<(), QuantError> {
+        if out.len() < Self::BLOCK_ELEMS {
+            return Err(QuantError::InvalidShape("BlockQ5_0 output buffer < 32".into()));
+        }
+        let d = f16::from_bits(self.d).to_f32();
+        let qh_u32 = u32::from_le_bytes(self.qh);
+        for j in 0..16 {
+            let q = self.qs[j];
+            let xh0 = ((qh_u32 >> j) & 1) << 4;
+            let xh1 = ((qh_u32 >> (j + 16)) & 1) << 4;
+            let x0 = (((q & 0x0F) as u32 | xh0) as i32) - 16;
+            let x1 = (((q >> 4) as u32 | xh1) as i32) - 16;
+            out[j] = d * (x0 as f32);
+            out[j + 16] = d * (x1 as f32);
+        }
+        Ok(())
+    }
 }
 
 impl QuantFormat for BlockQ8_0 {
@@ -225,6 +298,42 @@ impl QuantFormat for BlockQ4K {
                 let q = qs_chunk[l];
                 out_chunk[l] = d1 * ((q & 0x0F) as f32) - m1;
                 out_chunk[l + 32] = d2 * ((q >> 4) as f32) - m2;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl QuantFormat for BlockQ5K {
+    const BLOCK_ELEMS: usize = 256;
+    const BLOCK_BYTES: usize = 176;
+    const FORMAT: WeightFormat = WeightFormat::Q5K;
+
+    fn dequantize_block(&self, out: &mut [f32]) -> Result<(), QuantError> {
+        if out.len() < Self::BLOCK_ELEMS {
+            return Err(QuantError::InvalidShape("BlockQ5K output buffer < 256".into()));
+        }
+        let d = f16::from_bits(self.d).to_f32();
+        let dmin = f16::from_bits(self.dmin).to_f32();
+        let (sc, m) = unpack_q4k_scales(&self.scales);
+
+        for il in 0..4 {
+            let is = il * 2;
+            let d1 = d * (sc[is] as f32);
+            let m1 = dmin * (m[is] as f32);
+            let d2 = d * (sc[is + 1] as f32);
+            let m2 = dmin * (m[is + 1] as f32);
+            let u1 = 1u8 << (2 * il);
+            let u2 = 2u8 << (2 * il);
+            let qs_chunk = &self.qs[il * 32..(il + 1) * 32];
+            let out_chunk = &mut out[il * 64..(il + 1) * 64];
+            for l in 0..32 {
+                let q = qs_chunk[l];
+                let h = self.qh[l];
+                let q1 = (q & 0x0F) + u8::from((h & u1) != 0) * 16;
+                let q2 = (q >> 4) + u8::from((h & u2) != 0) * 16;
+                out_chunk[l] = d1 * (q1 as f32) - m1;
+                out_chunk[l + 32] = d2 * (q2 as f32) - m2;
             }
         }
         Ok(())
@@ -607,8 +716,11 @@ pub fn dequantize_tensor_to_f32(
                 .map(|c| bf16::from_le_bytes(c.try_into().unwrap()).to_f32())
                 .collect())
         }
+        WeightFormat::Q4_0 => dequant_blocks::<BlockQ4_0>(bytes, total_elems),
+        WeightFormat::Q5_0 => dequant_blocks::<BlockQ5_0>(bytes, total_elems),
         WeightFormat::Q8_0 => dequant_blocks::<BlockQ8_0>(bytes, total_elems),
         WeightFormat::Q4K => dequant_blocks::<BlockQ4K>(bytes, total_elems),
+        WeightFormat::Q5K => dequant_blocks::<BlockQ5K>(bytes, total_elems),
         WeightFormat::Q6K => dequant_blocks::<BlockQ6K>(bytes, total_elems),
         WeightFormat::Iq4Xs => dequant_blocks::<BlockIq4Xs>(bytes, total_elems),
         WeightFormat::Iq4Ks => dequant_blocks::<BlockIq4Ks>(bytes, total_elems),

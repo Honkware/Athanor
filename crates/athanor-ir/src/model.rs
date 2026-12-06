@@ -71,6 +71,10 @@ pub struct GdnDefaults {
     pub conv_width: u32,
 }
 
+fn default_rope_neox() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
     pub arch: ArchitectureKind,
@@ -84,6 +88,8 @@ pub struct ModelConfig {
     pub head_dim: u32,
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
+    #[serde(default = "default_rope_neox")]
+    pub rope_neox: bool,
     pub max_seq_len: u32,
     pub layer_kinds: Vec<LayerKind>,
     pub moe: Option<MoeConfig>,
@@ -163,7 +169,7 @@ impl ModelConfig {
             .map(|v| v as u32);
 
         let mut eos_token_ids = Vec::new();
-        if let Some(eos) = text.get("eos_token_id") {
+        if let Some(eos) = text.get("eos_token_id").or_else(|| root.get("eos_token_id")) {
             match eos {
                 Value::Number(n) => {
                     if let Some(id) = n.as_u64() {
@@ -266,6 +272,7 @@ impl ModelConfig {
             head_dim,
             rms_norm_eps,
             rope_theta,
+            rope_neox: true,
             max_seq_len,
             layer_kinds,
             moe,
@@ -413,6 +420,15 @@ impl ModelConfig {
             .get(&key("tie_word_embeddings"))
             .and_then(GgufMetaValue::as_bool)
             .unwrap_or(false);
+        let rope_neox = kv
+            .get(&key("rope.neox"))
+            .and_then(GgufMetaValue::as_bool)
+            .unwrap_or_else(|| {
+                !matches!(
+                    arch_str.as_str(),
+                    "llama" | "mistral" | "baichuan" | "internlm2"
+                )
+            });
 
         Ok(Self {
             arch,
@@ -426,6 +442,7 @@ impl ModelConfig {
             head_dim,
             rms_norm_eps,
             rope_theta,
+            rope_neox,
             max_seq_len,
             layer_kinds,
             moe,
@@ -449,6 +466,7 @@ impl ModelConfig {
             head_dim: 16,
             rms_norm_eps: 1e-6,
             rope_theta: 10_000.0,
+            rope_neox: true,
             max_seq_len: 512,
             layer_kinds: vec![LayerKind::FullAttention, LayerKind::FullAttention],
             moe: None,
@@ -472,6 +490,7 @@ impl ModelConfig {
             head_dim: 16,
             rms_norm_eps: 1e-6,
             rope_theta: 10_000.0,
+            rope_neox: true,
             max_seq_len: 512,
             layer_kinds: vec![LayerKind::FullAttention, LayerKind::FullAttention],
             moe: Some(MoeConfig {
@@ -507,6 +526,7 @@ impl ModelConfig {
             head_dim: 16,
             rms_norm_eps: 1e-6,
             rope_theta: 10_000.0,
+            rope_neox: true,
             max_seq_len: 512,
             layer_kinds: vec![
                 LayerKind::GatedDeltaNet {

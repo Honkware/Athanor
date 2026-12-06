@@ -4,24 +4,24 @@ use crate::tool_stream::Utf8ChunkDecoder;
 use anyhow::{Context, Result, bail};
 use athanor_ir::model::{ArchitectureKind, LayerKind, ModelConfig};
 use athanor_ir::vram::{
-    HardwareProbe, HostHardwareProfile, LinuxSysfsProbe, SyntheticHardwareProbe,
-    load_config_from_dir, plan_vram,
+    CardClass, CardReading, HardwareProbe, HostHardwareProfile, LinuxSysfsProbe,
+    SyntheticHardwareProbe, load_config_from_dir, plan_vram,
 };
 use athanor_quant::blocks::{
-    BlockNvfp4Gguf, BlockQ4K, QuantFormat, quantize_row_iq4ks, quantize_row_nvfp4_gguf,
-    quantize_row_q4k, quantize_row_q8k_into, repack_iq4ks_to_r4, repack_nvfp4_gguf_to_row_major,
-    repack_q4k_to_r4,
+    BlockNvfp4Gguf, BlockQ4K, BlockQ6K, BlockQ8_0, QuantFormat, quantize_row_iq4ks,
+    quantize_row_nvfp4_gguf, quantize_row_q4k, quantize_row_q8k_into, repack_iq4ks_to_r4,
+    repack_nvfp4_gguf_to_row_major, repack_q4k_to_r4,
 };
 use athanor_quant::kv_codec::{IsoQuantKvCodec, KvCodec};
 use athanor_quant::matmul::{MatmulScratch, QuantizedMatmul, ScalarMatmul, default_matmul};
 use athanor_quant::pack_abi::{
-    PACK_ABI_VERSION, PACK_MAGIC, builtin_pack_info, cuda_argmax_f32_host,
+    PACK_ABI_VERSION, PACK_MAGIC, builtin_pack_info, cuda_argmax_f32_host, cuda_bf16_gemv_host,
     cuda_fused_decode_attn_host, cuda_nvfp4_dequant_host, cuda_nvfp4_gemv_host,
-    cuda_q4k_gemv_host, cuda_rmsnorm_f32_host, kernel_table_v1, probe_cuda_device,
-    run_cuda_graph_bench,
+    cuda_q4k_gemv_host, cuda_q6k_gemv_host, cuda_q8_0_gemv_host, cuda_rmsnorm_f32_host,
+    cuda_splitkv_decode_attn_host, kernel_table_v1, probe_cuda_device, run_cuda_graph_bench,
 };
 use athanor_quant::{Avx2Matmul, GgufArchive};
-use athanor_runtime::{LoadedModel, TraceRecorder};
+use athanor_runtime::{BackendPreference, LoadedModel, TraceRecorder};
 use athanor_sched::radix::{KV_PAGE_TOKENS, PhysicalPagePool, RadixState, RetainedPayload};
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask, TokTrie};
@@ -40,37 +40,82 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliBackend {
+    #[default]
+    Auto,
+    Cpu,
+    Cuda,
+}
+
+impl CliBackend {
+    pub const fn to_pref(self) -> BackendPreference {
+        match self {
+            Self::Auto => BackendPreference::Auto,
+            Self::Cpu => BackendPreference::Cpu,
+            Self::Cuda => BackendPreference::Cuda,
+        }
+    }
+}
+
 pub fn probe_hardware(synthetic: bool) -> HostHardwareProfile {
     if synthetic {
         return SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
             .probe()
             .expect("synthetic probe is infallible");
     }
-    LinuxSysfsProbe
+    let mut hw = LinuxSysfsProbe
         .probe()
         .unwrap_or_else(|_| {
             SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
                 .probe()
                 .expect("synthetic fallback probe is infallible")
-        })
+        });
+    if hw.cards.is_empty()
+        && let Some(dev0) = probe_cuda_device(0)
+        && dev0.device_count > 0
+    {
+        for idx in 0..dev0.device_count {
+            if let Some(dev) = probe_cuda_device(idx) {
+                hw.cards.push(CardReading {
+                    index: idx as usize,
+                    name: dev.device_name(),
+                    total_vram_bytes: dev.total_vram_bytes,
+                    free_vram_bytes: dev.free_vram_bytes,
+                    compute_capability: Some((dev.major as u32, dev.minor as u32)),
+                    card_class: CardClass::from_vram_bytes(dev.total_vram_bytes),
+                });
+            }
+        }
+        if !hw.cards.is_empty() && hw.pcie_bandwidth_gbps <= 0.0 {
+            hw.pcie_bandwidth_gbps = 24.0;
+        }
+    }
+    hw
 }
 
 pub fn load_model_for_cli(
     model_spec: Option<&str>,
     synthetic: bool,
     hw: &HostHardwareProfile,
+    backend: CliBackend,
 ) -> Result<LoadedModel> {
+    let pref = backend.to_pref();
     let target = match model_spec {
         Some(spec) => ModelTarget::parse(spec, synthetic),
         None => ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
     };
     let loaded = match target {
-        ModelTarget::Synthetic(arch) => LoadedModel::synthetic_tiny(arch, hw)?,
+        ModelTarget::Synthetic(arch) => LoadedModel::synthetic_tiny_with_backend(arch, hw, pref)?,
         ModelTarget::Path(path) => {
             if synthetic {
-                LoadedModel::synthetic_tiny(ArchitectureKind::DenseTransformer, hw)?
+                LoadedModel::synthetic_tiny_with_backend(
+                    ArchitectureKind::DenseTransformer,
+                    hw,
+                    pref,
+                )?
             } else {
-                LoadedModel::open_path(&path, hw)?
+                LoadedModel::open_path_with_backend(&path, hw, pref)?
             }
         }
     };
@@ -84,9 +129,10 @@ pub fn run_once(
     temperature: f32,
     schema_arg: Option<&str>,
     synthetic: bool,
+    backend: CliBackend,
 ) -> Result<()> {
     let hw = probe_hardware(synthetic);
-    let mut model = load_model_for_cli(Some(model_spec), synthetic, &hw)?;
+    let mut model = load_model_for_cli(Some(model_spec), synthetic, &hw, backend)?;
 
     let mut automaton = if let Some(raw_or_path) = schema_arg {
         let schema_str = if raw_or_path.trim_start().starts_with('{') {
@@ -119,6 +165,7 @@ pub fn run_once(
 
     let mut out_text = String::new();
     let mut generated_tokens = 0u32;
+    let t_decode = Instant::now();
 
     if max_tokens > 0 {
         let first_tok = if let Some(auto) = automaton.as_mut() {
@@ -141,51 +188,62 @@ pub fn run_once(
         if let Some(mut cur_tok) = first_tok {
             for step in 0..max_tokens {
                 if step > 0 {
-                    let mask_mode = if let Some(auto) = automaton.as_mut() {
-                        match auto.compute_mask_into(&mut bitmask)? {
-                            MaskResult::Terminated => break,
-                            MaskResult::AllAllowed => 0,
-                            MaskResult::ForcedTokens(toks) => {
-                                let Some(&first_forced) = toks.first() else {
-                                    break;
-                                };
-                                forced_mask.clear();
-                                forced_mask.allow_token(first_forced);
-                                2
-                            }
-                            MaskResult::Bitmask(_) => 1,
-                        }
+                    if automaton.is_none() && temperature <= 0.0 {
+                        let (next_tok, _) = model.decode_step_greedy(slot, cur_tok)?;
+                        cur_tok = next_tok;
                     } else {
-                        0
-                    };
-                    let step_res = model.decode_step(slot, cur_tok)?;
-                    let next = match mask_mode {
-                        1 => {
-                            if bitmask.is_allowed(step_res.next_token) && temperature <= 0.0 {
-                                Some(step_res.next_token)
-                            } else {
-                                pick_logit(&step_res.logits, Some(&bitmask), temperature, &mut rng)
+                        let mask_mode = if let Some(auto) = automaton.as_mut() {
+                            match auto.compute_mask_into(&mut bitmask)? {
+                                MaskResult::Terminated => break,
+                                MaskResult::AllAllowed => 0,
+                                MaskResult::ForcedTokens(toks) => {
+                                    let Some(&first_forced) = toks.first() else {
+                                        break;
+                                    };
+                                    forced_mask.clear();
+                                    forced_mask.allow_token(first_forced);
+                                    2
+                                }
+                                MaskResult::Bitmask(_) => 1,
                             }
-                        }
-                        2 => {
-                            if forced_mask.is_allowed(step_res.next_token) && temperature <= 0.0 {
-                                Some(step_res.next_token)
-                            } else {
-                                pick_logit(
-                                    &step_res.logits,
-                                    Some(&forced_mask),
-                                    temperature,
-                                    &mut rng,
-                                )
+                        } else {
+                            0
+                        };
+                        let step_res = model.decode_step(slot, cur_tok)?;
+                        let next = match mask_mode {
+                            1 => {
+                                if bitmask.is_allowed(step_res.next_token) && temperature <= 0.0 {
+                                    Some(step_res.next_token)
+                                } else {
+                                    pick_logit(
+                                        &step_res.logits,
+                                        Some(&bitmask),
+                                        temperature,
+                                        &mut rng,
+                                    )
+                                }
                             }
-                        }
-                        _ if temperature <= 0.0 => Some(step_res.next_token),
-                        _ => pick_logit(&step_res.logits, None, temperature, &mut rng),
-                    };
-                    let Some(chosen) = next else {
-                        break;
-                    };
-                    cur_tok = chosen;
+                            2 => {
+                                if forced_mask.is_allowed(step_res.next_token) && temperature <= 0.0
+                                {
+                                    Some(step_res.next_token)
+                                } else {
+                                    pick_logit(
+                                        &step_res.logits,
+                                        Some(&forced_mask),
+                                        temperature,
+                                        &mut rng,
+                                    )
+                                }
+                            }
+                            _ if temperature <= 0.0 => Some(step_res.next_token),
+                            _ => pick_logit(&step_res.logits, None, temperature, &mut rng),
+                        };
+                        let Some(chosen) = next else {
+                            break;
+                        };
+                        cur_tok = chosen;
+                    }
                 }
 
                 if let Some(auto) = automaton.as_mut()
@@ -217,16 +275,25 @@ pub fn run_once(
         }
     }
 
+    let decode_sec = t_decode.elapsed().as_secs_f64().max(1e-6);
+    let decode_steps = generated_tokens.saturating_sub(1);
+    let decode_tps = if decode_steps > 0 {
+        (decode_steps as f64) / decode_sec
+    } else {
+        0.0
+    };
     out_text.push_str(&utf8.finish());
     model.reset_sequence(slot)?;
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
     println!("{out_text}");
     eprintln!(
-        "prompt_tokens={} generated_tokens={} ttft_ms={:.3} total_ms={:.3}",
+        "backend={} prompt_tokens={} generated_tokens={} ttft_ms={:.3} decode_tps={:.2} total_ms={:.3}",
+        model.backend_name(),
         prompt_tokens.len(),
         generated_tokens,
         ttft_ms,
+        decode_tps,
         total_ms
     );
     Ok(())
@@ -291,13 +358,15 @@ pub fn bench_cmd(
     out_json: Option<&Path>,
     out_csv: Option<&Path>,
     trace_dir: Option<&Path>,
+    backend: CliBackend,
 ) -> Result<()> {
     let reps = reps.max(1);
-    let hw = probe_hardware(synthetic || model_path.is_none());
+    let use_synth = synthetic || model_path.is_none();
+    let hw = probe_hardware(use_synth);
     let spec = model_path.map(|p| p.display().to_string());
 
     let t_load = Instant::now();
-    let mut model = load_model_for_cli(spec.as_deref(), synthetic || model_path.is_none(), &hw)?;
+    let mut model = load_model_for_cli(spec.as_deref(), use_synth, &hw, backend)?;
     let cold_start_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let prompt = "Explain quantized KV cache paging and radix prefix reuse briefly.";
@@ -442,6 +511,33 @@ pub fn bench_cmd(
     }
 
     println!("{receipt_json}");
+
+    if model.is_cuda() {
+        let slot = 0u32;
+        let bench_steps =
+            64u32.min((4096usize.saturating_sub(prompt_tokens.len())).max(1) as u32);
+        model.reset_sequence(slot)?;
+        let pre_eager = model.prefill(slot, &prompt_tokens)?;
+        let (eager_toks, eager_ms) =
+            model.decode_greedy_loop(slot, pre_eager.next_token, bench_steps, false)?;
+        model.reset_sequence(slot)?;
+        let pre_graph = model.prefill(slot, &prompt_tokens)?;
+        let (graph_toks, graph_ms) =
+            model.decode_greedy_loop(slot, pre_graph.next_token, bench_steps, true)?;
+        model.reset_sequence(slot)?;
+        let tokens_match =
+            pre_eager.next_token == pre_graph.next_token && eager_toks == graph_toks;
+        if !tokens_match {
+            bail!("GPU Eager vs CUDA Graph decode mismatch over {bench_steps} steps");
+        }
+        let eager_tps = (bench_steps as f64) / (eager_ms / 1000.0).max(1e-9);
+        let graph_tps = (bench_steps as f64) / (graph_ms / 1000.0).max(1e-9);
+        let speedup = graph_tps / eager_tps.max(1e-9);
+        eprintln!(
+            "gpu_decode_{bench_steps} backend={} eager_tps={eager_tps:.2} graph_tps={graph_tps:.2} speedup={speedup:.2}x tokens_match={tokens_match}",
+            model.backend_name()
+        );
+    }
     Ok(())
 }
 
@@ -451,10 +547,83 @@ pub fn parity_cmd(
     reference_dir: Option<&Path>,
     dump_layers: Option<&Path>,
     geometry_path: Option<&Path>,
+    backend: CliBackend,
+    compare_cpu_gpu: bool,
 ) -> Result<()> {
-    let hw = probe_hardware(synthetic || model_path.is_none());
+    let use_synth = synthetic || model_path.is_none();
+    let hw = probe_hardware(use_synth);
     let spec = model_path.map(|p| p.display().to_string());
-    let mut model = load_model_for_cli(spec.as_deref(), synthetic || model_path.is_none(), &hw)?;
+
+    if compare_cpu_gpu {
+        if probe_cuda_device(0).is_none() {
+            bail!("--compare-cpu-gpu requires an active CUDA GPU");
+        }
+        let mut cpu_model = load_model_for_cli(spec.as_deref(), use_synth, &hw, CliBackend::Cpu)?;
+        let mut gpu_model = load_model_for_cli(spec.as_deref(), use_synth, &hw, CliBackend::Cuda)?;
+
+        let mut prompt_tokens = cpu_model.tokenizer().encode("parity probe prompt", true);
+        if prompt_tokens.is_empty() {
+            prompt_tokens.push(cpu_model.config().bos_token_id.unwrap_or(0));
+        }
+
+        let cpu_hidden = cpu_model.hidden_states(&prompt_tokens)?;
+        let gpu_hidden = gpu_model.hidden_states(&prompt_tokens)?;
+
+        cpu_model.reset_sequence(0)?;
+        let cpu_pre = cpu_model.prefill(0, &prompt_tokens)?;
+        gpu_model.reset_sequence(0)?;
+        let gpu_pre = gpu_model.prefill(0, &prompt_tokens)?;
+
+        let logits_parity =
+            compare_logits(&cpu_pre.logits, &gpu_pre.logits, &CalibrationBand::default(), 0)?;
+        let hidden_parity =
+            compare_logits(&cpu_hidden, &gpu_hidden, &CalibrationBand::default(), 0)?;
+
+        let steps = 8u32;
+        let (cpu_tokens, _) = cpu_model.decode_greedy_loop(0, cpu_pre.next_token, steps, false)?;
+        cpu_model.reset_sequence(0)?;
+
+        gpu_model.reset_sequence(0)?;
+        let gpu_eager_pre = gpu_model.prefill(0, &prompt_tokens)?;
+        let (gpu_eager_tokens, _) =
+            gpu_model.decode_greedy_loop(0, gpu_eager_pre.next_token, steps, false)?;
+
+        gpu_model.reset_sequence(0)?;
+        let gpu_graph_pre = gpu_model.prefill(0, &prompt_tokens)?;
+        let (gpu_graph_tokens, _) =
+            gpu_model.decode_greedy_loop(0, gpu_graph_pre.next_token, steps, true)?;
+        gpu_model.reset_sequence(0)?;
+
+        let cpu_gpu_exact_match =
+            cpu_pre.next_token == gpu_pre.next_token && cpu_tokens == gpu_eager_tokens;
+        let eager_graph_exact_match = gpu_eager_pre.next_token == gpu_graph_pre.next_token
+            && gpu_eager_tokens == gpu_graph_tokens;
+
+        let out = json!({
+            "prompt_tokens": prompt_tokens,
+            "prefill_next_token": {
+                "cpu": cpu_pre.next_token,
+                "gpu": gpu_pre.next_token,
+            },
+            "logits_parity": logits_parity,
+            "hidden_parity": hidden_parity,
+            "cpu_tokens": cpu_tokens,
+            "gpu_eager_tokens": gpu_eager_tokens,
+            "gpu_graph_tokens": gpu_graph_tokens,
+            "cpu_gpu_exact_match": cpu_gpu_exact_match,
+            "eager_graph_exact_match": eager_graph_exact_match,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        if logits_parity.verdict == Verdict::Wrong
+            || hidden_parity.verdict == Verdict::Wrong
+            || !eager_graph_exact_match
+        {
+            bail!("CPU vs GPU differential parity check failed");
+        }
+        return Ok(());
+    }
+
+    let mut model = load_model_for_cli(spec.as_deref(), use_synth, &hw, backend)?;
 
     let swa = model
         .config()
@@ -538,6 +707,7 @@ pub fn parity_cmd(
         0,
     )?;
     let out = json!({
+        "backend": model.backend_name(),
         "geometry": cand_geom,
         "hidden_len": hidden.len(),
         "logits_len": step_res.logits.len(),
@@ -584,6 +754,11 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
             "cuda.q4k_gemv_parity",
             "cuda.fused_decode_attn_parity",
             "cuda.graph_loopback_zero_sync",
+            "cuda.q8_0_gemv_parity",
+            "cuda.q6k_gemv_parity",
+            "cuda.bf16_gemv_parity",
+            "cuda.splitkv_decode_attn_parity",
+            "cuda.dense_transformer_parity",
         ] {
             manifest.push(CellSpec {
                 name: name.into(),
@@ -1080,6 +1255,301 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
                 }
                 if res.nvfp4_gemv_gb_s <= 0.0 || res.q4k_gemv_gb_s <= 0.0 {
                     return Err(format!("invalid CUDA GEMV bandwidth: {res:?}"));
+                }
+                Ok(())
+            })?;
+        }
+
+        if matches_filter("cuda.q8_0_gemv_parity") {
+            tracker.run_cell("cuda.q8_0_gemv_parity", || {
+                let rows = 64usize;
+                let cols = 512usize;
+                let bpr = cols / 32;
+                let scales_f16 = [0x3800u16, 0x3C00u16, 0x3400u16, 0x3A00u16];
+                let mut blocks = Vec::with_capacity(rows * bpr);
+                for r in 0..rows {
+                    for b in 0..bpr {
+                        let mut qs = [0i8; 32];
+                        for (k, dst) in qs.iter_mut().enumerate() {
+                            *dst = (((r * 17 + b * 11 + k * 7) % 121) as i8) - 60;
+                        }
+                        blocks.push(BlockQ8_0 {
+                            d: scales_f16[(r + b) % scales_f16.len()],
+                            qs,
+                        });
+                    }
+                }
+                let x: Vec<f32> = (0..cols).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+                let raw: &[u8] = bytemuck::cast_slice(&blocks);
+                let gpu = cuda_q8_0_gemv_host(raw, &x, rows as u32, cols as u32)
+                    .ok_or_else(|| "cuda pack disabled".to_string())?
+                    .map_err(|e| e.to_string())?;
+                let mut scratch = MatmulScratch::default();
+                for r in 0..rows {
+                    let cpu = ScalarMatmul
+                        .dot_q8_0_f32(&blocks[r * bpr..(r + 1) * bpr], &x, &mut scratch)
+                        .map_err(|e| e.to_string())?;
+                    let diff = (gpu[r] - cpu).abs();
+                    if diff > 1e-3 {
+                        return Err(format!("q8_0 gemv diff {diff} at row {r} ({} vs {cpu})", gpu[r]));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        if matches_filter("cuda.q6k_gemv_parity") {
+            tracker.run_cell("cuda.q6k_gemv_parity", || {
+                let rows = 64usize;
+                let cols = 512usize;
+                let bpr = cols / 256;
+                let scales_f16 = [0x3800u16, 0x3400u16, 0x3C00u16, 0x3000u16];
+                let mut blocks = Vec::with_capacity(rows * bpr);
+                for r in 0..rows {
+                    for b in 0..bpr {
+                        let mut ql = [0u8; 128];
+                        let mut qh = [0u8; 64];
+                        let mut scales = [0i8; 16];
+                        for (i, dst) in ql.iter_mut().enumerate() {
+                            *dst = ((r * 13 + b * 7 + i * 3) & 0xFF) as u8;
+                        }
+                        for (i, dst) in qh.iter_mut().enumerate() {
+                            *dst = ((r * 5 + b * 11 + i * 9) & 0xFF) as u8;
+                        }
+                        for (i, dst) in scales.iter_mut().enumerate() {
+                            *dst = (((r + b * 3 + i * 5) % 33) as i8) - 16;
+                        }
+                        blocks.push(BlockQ6K {
+                            ql,
+                            qh,
+                            scales,
+                            d: scales_f16[(r + b) % scales_f16.len()],
+                        });
+                    }
+                }
+                let x: Vec<f32> = (0..cols).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+                let raw: &[u8] = bytemuck::cast_slice(&blocks);
+                let gpu = cuda_q6k_gemv_host(raw, &x, rows as u32, cols as u32)
+                    .ok_or_else(|| "cuda pack disabled".to_string())?
+                    .map_err(|e| e.to_string())?;
+                let mut buf = [0.0f32; 256];
+                for r in 0..rows {
+                    let mut cpu = 0.0f32;
+                    for b in 0..bpr {
+                        blocks[r * bpr + b]
+                            .dequantize_block(&mut buf)
+                            .map_err(|e| e.to_string())?;
+                        for k in 0..256 {
+                            cpu += buf[k] * x[b * 256 + k];
+                        }
+                    }
+                    let diff = (gpu[r] - cpu).abs();
+                    if diff > 1e-2 {
+                        return Err(format!("q6k gemv diff {diff} at row {r} ({} vs {cpu})", gpu[r]));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        if matches_filter("cuda.bf16_gemv_parity") {
+            tracker.run_cell("cuda.bf16_gemv_parity", || {
+                let rows = 64usize;
+                let cols = 512usize;
+                let mut w_u16 = Vec::with_capacity(rows * cols);
+                let mut w_f32 = Vec::with_capacity(rows * cols);
+                for r in 0..rows {
+                    for c in 0..cols {
+                        let raw = (((r * 13 + c * 7) % 59) as f32 - 29.0) * 0.0625;
+                        let bits = (raw.to_bits() >> 16) as u16;
+                        w_u16.push(bits);
+                        w_f32.push(f32::from_bits((bits as u32) << 16));
+                    }
+                }
+                let x: Vec<f32> = (0..cols).map(|i| ((i % 29) as f32 - 14.0) * 0.07).collect();
+                let gpu = cuda_bf16_gemv_host(&w_u16, &x, rows as u32, cols as u32)
+                    .ok_or_else(|| "cuda pack disabled".to_string())?
+                    .map_err(|e| e.to_string())?;
+                for r in 0..rows {
+                    let cpu: f32 = w_f32[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(&x)
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                    let diff = (gpu[r] - cpu).abs();
+                    if diff > 1e-3 {
+                        return Err(format!("bf16 gemv diff {diff} at row {r} ({} vs {cpu})", gpu[r]));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        if matches_filter("cuda.splitkv_decode_attn_parity") {
+            tracker.run_cell("cuda.splitkv_decode_attn_parity", || {
+                let num_heads = 8usize;
+                let num_kv_heads = 2usize;
+                let head_dim = 64usize;
+                let max_seq = 256usize;
+                let window = 64usize;
+                let ring = 128usize;
+                let init_seq = 128i32;
+
+                let q: Vec<f32> = (0..(num_heads * head_dim))
+                    .map(|i| ((i % 13) as f32 - 6.0) * 0.1)
+                    .collect();
+                let k_new: Vec<f32> = (0..(num_kv_heads * head_dim))
+                    .map(|i| ((i % 11) as f32 - 5.0) * 0.12)
+                    .collect();
+                let v_new: Vec<f32> = (0..(num_kv_heads * head_dim))
+                    .map(|i| ((i % 17) as f32 - 8.0) * 0.07)
+                    .collect();
+
+                let kv_stride = num_kv_heads * head_dim;
+                let mut k_cache = vec![0.0f32; max_seq * kv_stride];
+                let mut v_cache = vec![0.0f32; max_seq * kv_stride];
+                for pos in 0..(init_seq as usize) {
+                    let slot = pos % ring;
+                    for j in 0..kv_stride {
+                        k_cache[slot * kv_stride + j] = (((pos * 7 + j) % 29) as f32 - 14.0) * 0.06;
+                        v_cache[slot * kv_stride + j] = (((pos * 5 + j) % 23) as f32 - 11.0) * 0.08;
+                    }
+                }
+                let mut k_cpu = k_cache.clone();
+                let mut v_cpu = v_cache.clone();
+                let new_slot = (init_seq as usize) % ring;
+                k_cpu[new_slot * kv_stride..(new_slot + 1) * kv_stride].copy_from_slice(&k_new);
+                v_cpu[new_slot * kv_stride..(new_slot + 1) * kv_stride].copy_from_slice(&v_new);
+
+                let mut seq_mut = init_seq;
+                let gpu = cuda_splitkv_decode_attn_host(
+                    &q,
+                    &k_new,
+                    &v_new,
+                    &mut k_cache,
+                    &mut v_cache,
+                    &mut seq_mut,
+                    num_heads as u32,
+                    num_kv_heads as u32,
+                    head_dim as u32,
+                    max_seq as u32,
+                    window as u32,
+                    ring as u32,
+                    16,
+                )
+                .ok_or_else(|| "cuda pack disabled".to_string())?
+                .map_err(|e| e.to_string())?;
+
+                if seq_mut != init_seq + 1 {
+                    return Err(format!("splitkv seq_len not incremented: {seq_mut} != {}", init_seq + 1));
+                }
+
+                let start = (init_seq as usize + 1).saturating_sub(window);
+                let gqa = num_heads / num_kv_heads;
+                let inv_sqrt_d = 1.0 / (head_dim as f64).sqrt();
+                for h in 0..num_heads {
+                    let kv_h = h / gqa;
+                    let qh = &q[h * head_dim..(h + 1) * head_dim];
+                    let mut scores = Vec::with_capacity(window);
+                    let mut max_s = f64::NEG_INFINITY;
+                    for pos in start..=(init_seq as usize) {
+                        let slot = pos % ring;
+                        let kh = &k_cpu[slot * kv_stride + kv_h * head_dim..slot * kv_stride + (kv_h + 1) * head_dim];
+                        let s: f64 = qh
+                            .iter()
+                            .zip(kh)
+                            .map(|(&a, &b)| (a as f64) * (b as f64))
+                            .sum::<f64>()
+                            * inv_sqrt_d;
+                        max_s = max_s.max(s);
+                        scores.push((slot, s));
+                    }
+                    let mut denom = 0.0f64;
+                    let mut probs = Vec::with_capacity(scores.len());
+                    for &(slot, s) in &scores {
+                        let p = (s - max_s).exp();
+                        denom += p;
+                        probs.push((slot, p));
+                    }
+                    for d in 0..head_dim {
+                        let mut acc = 0.0f64;
+                        for &(slot, p) in &probs {
+                            let vv = v_cpu[slot * kv_stride + kv_h * head_dim + d] as f64;
+                            acc += (p / denom) * vv;
+                        }
+                        let diff = (gpu[h * head_dim + d] - (acc as f32)).abs();
+                        if diff > 1e-4 {
+                            return Err(format!("splitkv_decode_attn diff {diff} at head {h} dim {d}"));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        if matches_filter("cuda.dense_transformer_parity") {
+            tracker.run_cell("cuda.dense_transformer_parity", || {
+                let gpu_hw = SyntheticHardwareProbe::with_single_card(16, 32, (8, 0))
+                    .probe()
+                    .map_err(|e| e.to_string())?;
+                let mut cpu_m = LoadedModel::synthetic_tiny_with_backend(
+                    ArchitectureKind::DenseTransformer,
+                    &gpu_hw,
+                    BackendPreference::Cpu,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut gpu_m = LoadedModel::synthetic_tiny_with_backend(
+                    ArchitectureKind::DenseTransformer,
+                    &gpu_hw,
+                    BackendPreference::Cuda,
+                )
+                .map_err(|e| e.to_string())?;
+                if !gpu_m.is_cuda() {
+                    return Err("expected CUDA backend for synthetic dense model".into());
+                }
+
+                let prompt = [1u32, 2, 3, 4];
+                let cpu_h = cpu_m.hidden_states(&prompt).map_err(|e| e.to_string())?;
+                let gpu_h = gpu_m.hidden_states(&prompt).map_err(|e| e.to_string())?;
+                let h_rep = compare_logits(&cpu_h, &gpu_h, &CalibrationBand::default(), 0)
+                    .map_err(|e| e.to_string())?;
+                if h_rep.verdict != Verdict::Match {
+                    return Err(format!("dense hidden_states verdict != Match: {h_rep:?}"));
+                }
+
+                let cpu_pre = cpu_m.prefill(0, &prompt).map_err(|e| e.to_string())?;
+                let gpu_pre = gpu_m.prefill(0, &prompt).map_err(|e| e.to_string())?;
+                let l_rep = compare_logits(
+                    &cpu_pre.logits,
+                    &gpu_pre.logits,
+                    &CalibrationBand::default(),
+                    0,
+                )
+                .map_err(|e| e.to_string())?;
+                if l_rep.verdict != Verdict::Match || cpu_pre.next_token != gpu_pre.next_token {
+                    return Err(format!(
+                        "dense prefill parity mismatch: {:?}, tok {} vs {}",
+                        l_rep.verdict, cpu_pre.next_token, gpu_pre.next_token
+                    ));
+                }
+
+                let (cpu_toks, _) = cpu_m
+                    .decode_greedy_loop(0, cpu_pre.next_token, 8, false)
+                    .map_err(|e| e.to_string())?;
+                gpu_m.reset_sequence(0).map_err(|e| e.to_string())?;
+                let gpu_e_pre = gpu_m.prefill(0, &prompt).map_err(|e| e.to_string())?;
+                let (gpu_e_toks, _) = gpu_m
+                    .decode_greedy_loop(0, gpu_e_pre.next_token, 8, false)
+                    .map_err(|e| e.to_string())?;
+                gpu_m.reset_sequence(0).map_err(|e| e.to_string())?;
+                let gpu_g_pre = gpu_m.prefill(0, &prompt).map_err(|e| e.to_string())?;
+                let (gpu_g_toks, _) = gpu_m
+                    .decode_greedy_loop(0, gpu_g_pre.next_token, 8, true)
+                    .map_err(|e| e.to_string())?;
+                if cpu_toks != gpu_e_toks || gpu_e_toks != gpu_g_toks {
+                    return Err(format!(
+                        "greedy decode token mismatch: cpu={cpu_toks:?} eager={gpu_e_toks:?} graph={gpu_g_toks:?}"
+                    ));
                 }
                 Ok(())
             })?;

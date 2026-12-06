@@ -1,6 +1,7 @@
 use anyhow::Result;
 use athanor::commands::{
-    bench_cmd, doctor_cmd, kernel_check_cmd, parity_cmd, probe_hardware, run_once, tune_cmd,
+    CliBackend, bench_cmd, doctor_cmd, kernel_check_cmd, parity_cmd, probe_hardware, run_once,
+    tune_cmd,
 };
 use athanor::config::{ServeOverrides, load_and_resolve_config};
 use athanor::lifecycle::{LiveModelLoader, ModelSupervisor, ModelTarget};
@@ -37,6 +38,8 @@ enum Command {
         schema: Option<String>,
         #[arg(long)]
         synthetic: bool,
+        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
+        backend: CliBackend,
     },
     Serve {
         model: Option<String>,
@@ -73,6 +76,8 @@ enum Command {
         csv: Option<PathBuf>,
         #[arg(long)]
         trace_dir: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
+        backend: CliBackend,
     },
     Parity {
         #[arg(long)]
@@ -85,6 +90,10 @@ enum Command {
         dump_layers: Option<PathBuf>,
         #[arg(long)]
         geometry: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
+        backend: CliBackend,
+        #[arg(long)]
+        compare_cpu_gpu: bool,
     },
     KernelCheck {
         #[arg(long)]
@@ -116,6 +125,7 @@ async fn main() -> Result<()> {
             temperature,
             schema,
             synthetic,
+            backend,
         } => run_once(
             &model,
             &prompt,
@@ -123,6 +133,7 @@ async fn main() -> Result<()> {
             temperature,
             schema.as_deref(),
             synthetic,
+            backend,
         ),
         Command::Serve {
             model,
@@ -204,6 +215,7 @@ async fn main() -> Result<()> {
             out,
             csv,
             trace_dir,
+            backend,
         } => bench_cmd(
             model.as_deref(),
             synthetic,
@@ -211,6 +223,7 @@ async fn main() -> Result<()> {
             out.as_deref(),
             csv.as_deref(),
             trace_dir.as_deref(),
+            backend,
         ),
         Command::Parity {
             model,
@@ -218,12 +231,16 @@ async fn main() -> Result<()> {
             reference_dir,
             dump_layers,
             geometry,
+            backend,
+            compare_cpu_gpu,
         } => parity_cmd(
             model.as_deref(),
             synthetic,
             reference_dir.as_deref(),
             dump_layers.as_deref(),
             geometry.as_deref(),
+            backend,
+            compare_cpu_gpu,
         ),
         Command::KernelCheck {
             fast,

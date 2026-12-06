@@ -124,6 +124,7 @@ dependencies = [
  "athanor-quant",
  "athanor-sched",
  "athanor-verify",
+ "bytemuck",
  "half",
  "libc",
  "serde",

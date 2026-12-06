@@ -1,4 +1,6 @@
-use crate::backend::{CpuReferenceBackend, DecodeBackend, StepArgs};
+use crate::backend::{
+    BackendPreference, CpuReferenceBackend, DecodeBackend, GpuDenseModel, StepArgs,
+};
 use crate::trace::TraceRecorder;
 use athanor_ir::model::{ArchitectureKind, DType, GgufMetaValue, LayerKind, ModelConfig};
 use athanor_ir::plan::{ContextBucket, DecodePlan, build_decode_plan};
@@ -7,6 +9,7 @@ use athanor_quant::checkpoint::{
     DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GgmlType, GgufArchive, SafetensorsArchive, TensorSource,
     write_gguf_file_with_arrays, write_safetensors_file,
 };
+use athanor_quant::pack_abi::probe_cuda_device;
 use athanor_quant::tokenizer::Tokenizer;
 use athanor_sched::radix::{
     KV_PAGE_TOKENS, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
@@ -18,6 +21,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -62,12 +66,17 @@ pub struct StepResult {
     pub timings: StepTimingsNs,
 }
 
+enum ExecutionBackend {
+    Cpu(CpuReferenceBackend),
+    Cuda(GpuDenseModel),
+}
+
 pub struct LoadedModel {
     config: ModelConfig,
     tokenizer: Tokenizer,
     vram_plan: VramPlan,
     decode_plan: DecodePlan,
-    backend: CpuReferenceBackend,
+    backend: ExecutionBackend,
     radix_pool: PhysicalPagePool,
     radix: RadixState,
     trace: TraceRecorder,
@@ -80,6 +89,22 @@ impl LoadedModel {
         tokenizer: Option<Tokenizer>,
         hw: &HostHardwareProfile,
     ) -> Result<Self, RuntimeError> {
+        Self::load_from_source_with_backend(
+            source,
+            config,
+            tokenizer,
+            hw,
+            BackendPreference::Auto,
+        )
+    }
+
+    pub fn load_from_source_with_backend(
+        source: &dyn TensorSource,
+        config: Option<ModelConfig>,
+        tokenizer: Option<Tokenizer>,
+        hw: &HostHardwareProfile,
+        pref: BackendPreference,
+    ) -> Result<Self, RuntimeError> {
         let cfg = config
             .or_else(|| source.model_config().cloned())
             .ok_or_else(|| {
@@ -89,22 +114,74 @@ impl LoadedModel {
             })?;
         let tok = tokenizer
             .unwrap_or_else(|| Tokenizer::byte_fallback_default(cfg.vocab_size as usize));
-        let vram_plan = plan_vram(&cfg, hw, None)?;
-        let max_slots = vram_plan.max_concurrent_slots.clamp(1, 32) as usize;
+        let mut vram_plan = plan_vram(&cfg, hw, None)?;
+        let requested_slots = vram_plan.max_concurrent_slots.clamp(1, 32) as usize;
         let page_size = KV_PAGE_TOKENS as usize;
         let max_seq_cap = (cfg.max_seq_len as usize).min(8192);
         let pages_per_slot = max_seq_cap.div_ceil(page_size).max(2);
-        let total_pages = (pages_per_slot * max_slots).max(16);
 
-        let decode_plan = build_decode_plan(&cfg, 1, max_slots as u32, pages_per_slot as u32);
-        let mut backend = CpuReferenceBackend::from_tensor_source(
-            source,
-            cfg.clone(),
-            max_slots,
-            page_size,
-            total_pages,
-        )?;
-        backend.prepare_plan(&decode_plan)?;
+        let gpu_eligible = cfg.arch == ArchitectureKind::DenseTransformer
+            && cfg.head_dim > 0
+            && cfg.head_dim <= 256
+            && cfg.head_dim.is_multiple_of(2)
+            && cfg.num_kv_heads > 0
+            && cfg.num_heads.is_multiple_of(cfg.num_kv_heads);
+        let want_cuda = match pref {
+            BackendPreference::Cpu => false,
+            BackendPreference::Cuda => true,
+            BackendPreference::Auto => {
+                hw.cards.iter().any(|c| c.total_vram_bytes > 0)
+                    && probe_cuda_device(0).is_some()
+                    && gpu_eligible
+                    && vram_plan.fits_in_vram
+            }
+        };
+
+        let mut decode_plan =
+            build_decode_plan(&cfg, 1, requested_slots as u32, pages_per_slot as u32);
+        let mut total_pages = (pages_per_slot * requested_slots).max(16);
+
+        let backend = if want_cuda {
+            match GpuDenseModel::from_tensor_source(source, cfg.clone(), requested_slots) {
+                Ok(gpu) => {
+                    let actual_slots = gpu.max_slots().clamp(1, 32);
+                    vram_plan.max_concurrent_slots = actual_slots as u32;
+                    decode_plan = build_decode_plan(
+                        &cfg,
+                        1,
+                        actual_slots as u32,
+                        pages_per_slot as u32,
+                    );
+                    total_pages = (pages_per_slot * actual_slots).max(16);
+                    ExecutionBackend::Cuda(gpu)
+                }
+                Err(err) => {
+                    if pref == BackendPreference::Cuda {
+                        return Err(err);
+                    }
+                    // ignore: Auto backend falls back to CpuReferenceBackend if CUDA upload fails.
+                    let mut cpu = CpuReferenceBackend::from_tensor_source(
+                        source,
+                        cfg.clone(),
+                        requested_slots,
+                        page_size,
+                        total_pages,
+                    )?;
+                    cpu.prepare_plan(&decode_plan)?;
+                    ExecutionBackend::Cpu(cpu)
+                }
+            }
+        } else {
+            let mut cpu = CpuReferenceBackend::from_tensor_source(
+                source,
+                cfg.clone(),
+                requested_slots,
+                page_size,
+                total_pages,
+            )?;
+            cpu.prepare_plan(&decode_plan)?;
+            ExecutionBackend::Cpu(cpu)
+        };
 
         let is_hybrid = cfg.gdn_layer_count() > 0;
         let radix_pool = PhysicalPagePool::new(total_pages);
@@ -125,6 +202,14 @@ impl LoadedModel {
     pub fn open_path(
         path: impl AsRef<Path>,
         hw: &HostHardwareProfile,
+    ) -> Result<Self, RuntimeError> {
+        Self::open_path_with_backend(path, hw, BackendPreference::Auto)
+    }
+
+    pub fn open_path_with_backend(
+        path: impl AsRef<Path>,
+        hw: &HostHardwareProfile,
+        pref: BackendPreference,
     ) -> Result<Self, RuntimeError> {
         let path = path.as_ref();
         let is_gguf = if path.is_file() {
@@ -151,7 +236,7 @@ impl LoadedModel {
                 let tj = parent.join("tokenizer.json");
                 tj.is_file().then(|| Tokenizer::from_hf_file(&tj).ok()).flatten()
             });
-            return Self::load_from_source(&gguf, None, tok, hw);
+            return Self::load_from_source_with_backend(&gguf, None, tok, hw, pref);
         }
 
         let st = SafetensorsArchive::open(path)?;
@@ -166,12 +251,20 @@ impl LoadedModel {
         } else {
             None
         };
-        Self::load_from_source(&st, None, tok, hw)
+        Self::load_from_source_with_backend(&st, None, tok, hw, pref)
     }
 
     pub fn synthetic_tiny(
         arch: ArchitectureKind,
         hw: &HostHardwareProfile,
+    ) -> Result<Self, RuntimeError> {
+        Self::synthetic_tiny_with_backend(arch, hw, BackendPreference::Auto)
+    }
+
+    pub fn synthetic_tiny_with_backend(
+        arch: ArchitectureKind,
+        hw: &HostHardwareProfile,
+        pref: BackendPreference,
     ) -> Result<Self, RuntimeError> {
         let cfg = match arch {
             ArchitectureKind::DenseTransformer => ModelConfig::tiny_dense(),
@@ -180,7 +273,7 @@ impl LoadedModel {
         };
         let bytes = build_synthetic_gguf_bytes(&cfg, 0xA74A_2026)?;
         let gguf = GgufArchive::from_bytes(bytes)?;
-        Self::load_from_source(&gguf, Some(cfg), None, hw)
+        Self::load_from_source_with_backend(&gguf, Some(cfg), None, hw, pref)
     }
 
     pub fn config(&self) -> &ModelConfig {
@@ -199,24 +292,49 @@ impl LoadedModel {
         &self.decode_plan
     }
 
-    pub fn backend(&self) -> &CpuReferenceBackend {
-        &self.backend
+    pub fn backend_name(&self) -> &'static str {
+        match &self.backend {
+            ExecutionBackend::Cpu(cpu) => cpu.backend_name(),
+            ExecutionBackend::Cuda(gpu) => gpu.backend_name(),
+        }
     }
 
-    pub fn backend_mut(&mut self) -> &mut CpuReferenceBackend {
-        &mut self.backend
+    pub fn is_cuda(&self) -> bool {
+        matches!(self.backend, ExecutionBackend::Cuda(_))
+    }
+
+    pub fn cpu_backend(&self) -> Option<&CpuReferenceBackend> {
+        match &self.backend {
+            ExecutionBackend::Cpu(cpu) => Some(cpu),
+            ExecutionBackend::Cuda(_) => None,
+        }
+    }
+
+    pub fn cpu_backend_mut(&mut self) -> Option<&mut CpuReferenceBackend> {
+        match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => Some(cpu),
+            ExecutionBackend::Cuda(_) => None,
+        }
     }
 
     pub fn set_layer_tap(&mut self, tap: Option<Arc<LayerTap>>) {
-        self.backend.set_layer_tap(tap);
+        if let ExecutionBackend::Cpu(cpu) = &mut self.backend {
+            cpu.set_layer_tap(tap);
+        }
     }
 
     pub fn sequence_len(&self, slot: u32) -> Result<usize, RuntimeError> {
-        self.backend.slot_seq_len(slot as usize)
+        match &self.backend {
+            ExecutionBackend::Cpu(cpu) => cpu.slot_seq_len(slot as usize),
+            ExecutionBackend::Cuda(gpu) => gpu.slot_seq_len(slot as usize),
+        }
     }
 
     pub fn reset_sequence(&mut self, slot: u32) -> Result<(), RuntimeError> {
-        self.backend.reset_slot(slot as usize)
+        match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => cpu.reset_slot(slot as usize),
+            ExecutionBackend::Cuda(gpu) => gpu.reset_slot(slot as usize),
+        }
     }
 
     pub fn cache_probe(&self, tokens: &[u32]) -> usize {
@@ -232,7 +350,10 @@ impl LoadedModel {
     }
 
     pub fn hidden_states(&self, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
-        self.backend.hidden_states(tokens)
+        match &self.backend {
+            ExecutionBackend::Cpu(cpu) => cpu.hidden_states(tokens),
+            ExecutionBackend::Cuda(gpu) => gpu.hidden_states(tokens),
+        }
     }
 
     pub fn prefill(&mut self, slot: u32, tokens: &[u32]) -> Result<StepResult, RuntimeError> {
@@ -241,28 +362,54 @@ impl LoadedModel {
                 "prefill requires at least one token".into(),
             ));
         }
-        self.backend.reset_slot(slot as usize)?;
-        let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
-        let slot_arr = [slot as i32];
-        let mut out_tok = [0i32];
+
+        let vocab = self.config.vocab_size as usize;
         let mut total_submit = 0u64;
         let mut total_compute = 0u64;
+        let mut total_gpu_ns: Option<u64> = None;
+        let (next_token, logits) = match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => {
+                cpu.reset_slot(slot as usize)?;
+                let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
+                let slot_arr = [slot as i32];
+                let mut out_tok = [0i32];
 
-        for (pos, &tok) in tokens.iter().enumerate() {
-            let input_arr = [tok as i32];
-            let pos_arr = [pos as i32];
-            let args = StepArgs {
-                batch_size: 1,
-                bucket,
-                slots: &slot_arr,
-                reuse_device_loopback: false,
-                host_input_ids: &input_arr,
-                host_positions: &pos_arr,
-            };
-            let t = self.backend.step(&self.decode_plan, &args, &mut out_tok)?;
-            total_submit = total_submit.saturating_add(t.host_submit_ns);
-            total_compute = total_compute.saturating_add(t.compute_ns);
-        }
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    let input_arr = [tok as i32];
+                    let pos_arr = [pos as i32];
+                    let args = StepArgs {
+                        batch_size: 1,
+                        bucket,
+                        slots: &slot_arr,
+                        reuse_device_loopback: false,
+                        host_input_ids: &input_arr,
+                        host_positions: &pos_arr,
+                    };
+                    let t = cpu.step(&self.decode_plan, &args, &mut out_tok)?;
+                    total_submit = total_submit.saturating_add(t.host_submit_ns);
+                    total_compute = total_compute.saturating_add(t.compute_ns);
+                }
+                let logits = cpu.arena_logits_slice(&self.decode_plan)?[..vocab].to_vec();
+                (out_tok[0] as u32, logits)
+            }
+            ExecutionBackend::Cuda(gpu) => {
+                gpu.reset_slot(slot as usize)?;
+                let n = tokens.len();
+                let mut gpu_ns_acc = 0u64;
+                for &tok in &tokens[..n - 1] {
+                    let (_, t) = gpu.step_into(slot as usize, tok, true, None)?;
+                    total_compute = total_compute.saturating_add(t.compute_ns);
+                    gpu_ns_acc = gpu_ns_acc.saturating_add(t.gpu_compute_ns.unwrap_or(0));
+                }
+                let mut logits = vec![0.0f32; vocab];
+                let (next_tok, t) =
+                    gpu.step_into(slot as usize, tokens[n - 1], true, Some(&mut logits))?;
+                total_compute = total_compute.saturating_add(t.compute_ns);
+                gpu_ns_acc = gpu_ns_acc.saturating_add(t.gpu_compute_ns.unwrap_or(0));
+                total_gpu_ns = Some(gpu_ns_acc);
+                (next_tok, logits)
+            }
+        };
 
         let page_toks = KV_PAGE_TOKENS as usize;
         if tokens.len() >= page_toks {
@@ -288,15 +435,13 @@ impl LoadedModel {
             }
         }
 
-        let vocab = self.config.vocab_size as usize;
-        let logits = self.backend.arena_logits_slice(&self.decode_plan)?[..vocab].to_vec();
         Ok(StepResult {
-            next_token: out_tok[0] as u32,
+            next_token,
             logits,
             timings: StepTimingsNs {
                 host_submit_ns: total_submit,
                 compute_ns: total_compute,
-                gpu_compute_ns: None,
+                gpu_compute_ns: total_gpu_ns,
             },
         })
     }
@@ -314,24 +459,31 @@ impl LoadedModel {
                 out_logits.len()
             )));
         }
-        let pos = self.backend.slot_seq_len(slot as usize)? as i32;
-        let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
-        let input_arr = [token as i32];
-        let pos_arr = [pos];
-        let slot_arr = [slot as i32];
-        let mut out_tok = [0i32];
-        let args = StepArgs {
-            batch_size: 1,
-            bucket,
-            slots: &slot_arr,
-            reuse_device_loopback: false,
-            host_input_ids: &input_arr,
-            host_positions: &pos_arr,
-        };
-        let timings = self.backend.step(&self.decode_plan, &args, &mut out_tok)?;
-        let src_logits = self.backend.arena_logits_slice(&self.decode_plan)?;
-        out_logits[..vocab].copy_from_slice(&src_logits[..vocab]);
-        Ok((out_tok[0] as u32, timings))
+        match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => {
+                let pos = cpu.slot_seq_len(slot as usize)? as i32;
+                let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
+                let input_arr = [token as i32];
+                let pos_arr = [pos];
+                let slot_arr = [slot as i32];
+                let mut out_tok = [0i32];
+                let args = StepArgs {
+                    batch_size: 1,
+                    bucket,
+                    slots: &slot_arr,
+                    reuse_device_loopback: false,
+                    host_input_ids: &input_arr,
+                    host_positions: &pos_arr,
+                };
+                let timings = cpu.step(&self.decode_plan, &args, &mut out_tok)?;
+                let src_logits = cpu.arena_logits_slice(&self.decode_plan)?;
+                out_logits[..vocab].copy_from_slice(&src_logits[..vocab]);
+                Ok((out_tok[0] as u32, timings))
+            }
+            ExecutionBackend::Cuda(gpu) => {
+                gpu.step_into(slot as usize, token, true, Some(&mut out_logits[..vocab]))
+            }
+        }
     }
 
     pub fn decode_step(&mut self, slot: u32, token: u32) -> Result<StepResult, RuntimeError> {
@@ -342,6 +494,60 @@ impl LoadedModel {
             logits,
             timings,
         })
+    }
+
+    pub fn decode_step_greedy(
+        &mut self,
+        slot: u32,
+        token: u32,
+    ) -> Result<(u32, StepTimingsNs), RuntimeError> {
+        match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => {
+                let pos = cpu.slot_seq_len(slot as usize)? as i32;
+                let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
+                let input_arr = [token as i32];
+                let pos_arr = [pos];
+                let slot_arr = [slot as i32];
+                let mut out_tok = [0i32];
+                let args = StepArgs {
+                    batch_size: 1,
+                    bucket,
+                    slots: &slot_arr,
+                    reuse_device_loopback: false,
+                    host_input_ids: &input_arr,
+                    host_positions: &pos_arr,
+                };
+                let timings = cpu.step(&self.decode_plan, &args, &mut out_tok)?;
+                Ok((out_tok[0] as u32, timings))
+            }
+            ExecutionBackend::Cuda(gpu) => gpu.step_into(slot as usize, token, true, None),
+        }
+    }
+
+    pub fn decode_greedy_loop(
+        &mut self,
+        slot: u32,
+        first_token: u32,
+        steps: u32,
+        use_graph: bool,
+    ) -> Result<(Vec<u32>, f64), RuntimeError> {
+        match &mut self.backend {
+            ExecutionBackend::Cuda(gpu) => {
+                gpu.decode_greedy_loop(slot as usize, first_token, steps, use_graph)
+            }
+            ExecutionBackend::Cpu(_) => {
+                let _ = use_graph;
+                let t0 = Instant::now();
+                let mut toks = Vec::with_capacity(steps as usize);
+                let mut cur = first_token;
+                for _ in 0..steps {
+                    let (next_tok, _) = self.decode_step_greedy(slot, cur)?;
+                    toks.push(next_tok);
+                    cur = next_tok;
+                }
+                Ok((toks, t0.elapsed().as_secs_f64() * 1000.0))
+            }
+        }
     }
 
     pub fn record_trace_span(
@@ -725,6 +931,7 @@ fn synthetic_gguf_kv(cfg: &ModelConfig) -> Vec<(String, GgufMetaValue)> {
             GgufMetaValue::F32(cfg.rms_norm_eps),
         ),
         (format!("{arch}.rope.freq_base"), GgufMetaValue::F32(cfg.rope_theta)),
+        (format!("{arch}.rope.neox"), GgufMetaValue::Bool(cfg.rope_neox)),
         (format!("{arch}.context_length"), GgufMetaValue::U32(cfg.max_seq_len)),
         (
             format!("{arch}.tie_word_embeddings"),

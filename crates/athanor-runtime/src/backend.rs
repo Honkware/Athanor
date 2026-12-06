@@ -1,20 +1,31 @@
 use crate::arena::AlignedHostArena;
 use crate::engine::{RuntimeError, StepTimingsNs};
 use crate::hybrid_state::{GdnLayerShape, HybridStatePool, ReplaySsm};
-use athanor_ir::model::{LayerKind, ModelConfig};
+use athanor_ir::model::{ArchitectureKind, DType, LayerKind, ModelConfig};
 use athanor_ir::plan::{BatchLadder, ContextBucket, DecodePlan, TopologySignature};
 use athanor_ir::quant::WeightFormat;
 use athanor_quant::blocks::{
-    BlockNvfp4Gguf, BlockQ4K, BlockQ8_0, QK_8_0, QK_K, QK_NVFP4, QuantFormat,
+    BlockNvfp4Gguf, BlockQ4K, BlockQ6K, BlockQ8_0, QK_8_0, QK_K, QK_NVFP4, QuantFormat,
     dequantize_tensor_to_f32, quantize_row_q8k_into,
 };
 use athanor_quant::checkpoint::{TensorMeta, TensorSource};
 use athanor_quant::matmul::{MatmulScratch, QuantizedMatmul, default_matmul};
-use athanor_quant::pack_abi::{KernelTableV1, PackInfo, builtin_pack_info, kernel_table_v1};
+use athanor_quant::pack_abi::{
+    GpuLayerUpload, GpuModelConfig, GpuModelHandle, GpuTensorDesc, KernelTableV1, PackInfo,
+    builtin_pack_info, kernel_table_v1, probe_cuda_device,
+};
 use athanor_verify::parity::LayerTap;
 use half::{bf16, f16};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BackendPreference {
+    #[default]
+    Auto,
+    Cpu,
+    Cuda,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct StepArgs<'a> {
@@ -46,6 +57,16 @@ pub enum WeightMatrix {
         cols: usize,
         data: Vec<f32>,
     },
+    F16 {
+        rows: usize,
+        cols: usize,
+        data: Vec<u16>,
+    },
+    Bf16 {
+        rows: usize,
+        cols: usize,
+        data: Vec<u16>,
+    },
     Q8_0 {
         rows: usize,
         cols: usize,
@@ -55,6 +76,11 @@ pub enum WeightMatrix {
         rows: usize,
         cols: usize,
         blocks: Vec<BlockQ4K>,
+    },
+    Q6K {
+        rows: usize,
+        cols: usize,
+        blocks: Vec<BlockQ6K>,
     },
     Nvfp4 {
         rows: usize,
@@ -67,8 +93,11 @@ impl WeightMatrix {
     pub fn rows(&self) -> usize {
         match self {
             Self::F32 { rows, .. }
+            | Self::F16 { rows, .. }
+            | Self::Bf16 { rows, .. }
             | Self::Q8_0 { rows, .. }
             | Self::Q4K { rows, .. }
+            | Self::Q6K { rows, .. }
             | Self::Nvfp4 { rows, .. } => *rows,
         }
     }
@@ -76,9 +105,24 @@ impl WeightMatrix {
     pub fn cols(&self) -> usize {
         match self {
             Self::F32 { cols, .. }
+            | Self::F16 { cols, .. }
+            | Self::Bf16 { cols, .. }
             | Self::Q8_0 { cols, .. }
             | Self::Q4K { cols, .. }
+            | Self::Q6K { cols, .. }
             | Self::Nvfp4 { cols, .. } => *cols,
+        }
+    }
+
+    pub(crate) fn as_gpu_slice(&self) -> Option<(u32, &[u8])> {
+        match self {
+            Self::F32 { data, .. } => Some((0, bytemuck::cast_slice(data))),
+            Self::F16 { data, .. } => Some((1, bytemuck::cast_slice(data))),
+            Self::Bf16 { data, .. } => Some((2, bytemuck::cast_slice(data))),
+            Self::Q8_0 { blocks, .. } => Some((3, bytemuck::cast_slice(blocks))),
+            Self::Q4K { blocks, .. } => Some((4, bytemuck::cast_slice(blocks))),
+            Self::Q6K { blocks, .. } => Some((5, bytemuck::cast_slice(blocks))),
+            Self::Nvfp4 { blocks, .. } => Some((6, bytemuck::cast_slice(blocks))),
         }
     }
 
@@ -103,6 +147,23 @@ impl WeightMatrix {
         };
 
         match meta.format {
+            WeightFormat::F16 if bytes.len() == rows * cols * 2 => {
+                let mut data = Vec::with_capacity(rows * cols);
+                for ch in bytes.as_chunks::<2>().0 {
+                    data.push(u16::from_le_bytes(*ch));
+                }
+                Ok(Self::F16 { rows, cols, data })
+            }
+            WeightFormat::Bf16
+                if (meta.dtype.is_none() || meta.dtype == Some(DType::Bf16))
+                    && bytes.len() == rows * cols * 2 =>
+            {
+                let mut data = Vec::with_capacity(rows * cols);
+                for ch in bytes.as_chunks::<2>().0 {
+                    data.push(u16::from_le_bytes(*ch));
+                }
+                Ok(Self::Bf16 { rows, cols, data })
+            }
             WeightFormat::Q8_0 if cols.is_multiple_of(QK_8_0) => {
                 let bpr = cols / QK_8_0;
                 let expected_blocks = rows * bpr;
@@ -152,6 +213,32 @@ impl WeightMatrix {
                     });
                 }
                 Ok(Self::Q4K { rows, cols, blocks })
+            }
+            WeightFormat::Q6K if cols.is_multiple_of(QK_K) => {
+                let bpr = cols / QK_K;
+                let expected_blocks = rows * bpr;
+                if bytes.len() != expected_blocks * 210 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "tensor {} Q6_K byte len {} != {}",
+                        meta.name,
+                        bytes.len(),
+                        expected_blocks * 210
+                    )));
+                }
+                let mut blocks = Vec::with_capacity(expected_blocks);
+                for ch in bytes.as_chunks::<210>().0 {
+                    let mut ql = [0u8; 128];
+                    ql.copy_from_slice(&ch[0..128]);
+                    let mut qh = [0u8; 64];
+                    qh.copy_from_slice(&ch[128..192]);
+                    let mut scales = [0i8; 16];
+                    for (i, &b) in ch[192..208].iter().enumerate() {
+                        scales[i] = b as i8;
+                    }
+                    let d = u16::from_le_bytes([ch[208], ch[209]]);
+                    blocks.push(BlockQ6K { ql, qh, scales, d });
+                }
+                Ok(Self::Q6K { rows, cols, blocks })
             }
             WeightFormat::Nvfp4Gguf if cols.is_multiple_of(QK_NVFP4) => {
                 let bpr = cols / QK_NVFP4;
@@ -213,6 +300,16 @@ impl WeightMatrix {
                 cols,
                 data: data[start_row * cols..(start_row + count) * cols].to_vec(),
             }),
+            Self::F16 { data, .. } => Ok(Self::F16 {
+                rows: count,
+                cols,
+                data: data[start_row * cols..(start_row + count) * cols].to_vec(),
+            }),
+            Self::Bf16 { data, .. } => Ok(Self::Bf16 {
+                rows: count,
+                cols,
+                data: data[start_row * cols..(start_row + count) * cols].to_vec(),
+            }),
             Self::Q8_0 { blocks, .. } => {
                 let bpr = cols / QK_8_0;
                 Ok(Self::Q8_0 {
@@ -224,6 +321,14 @@ impl WeightMatrix {
             Self::Q4K { blocks, .. } => {
                 let bpr = cols / QK_K;
                 Ok(Self::Q4K {
+                    rows: count,
+                    cols,
+                    blocks: blocks[start_row * bpr..(start_row + count) * bpr].to_vec(),
+                })
+            }
+            Self::Q6K { blocks, .. } => {
+                let bpr = cols / QK_K;
+                Ok(Self::Q6K {
                     rows: count,
                     cols,
                     blocks: blocks[start_row * bpr..(start_row + count) * bpr].to_vec(),
@@ -253,6 +358,22 @@ impl WeightMatrix {
             Self::F32 { data, .. } => {
                 out[..cols].copy_from_slice(&data[row * cols..(row + 1) * cols]);
             }
+            Self::F16 { data, .. } => {
+                for (dst, &bits) in out[..cols]
+                    .iter_mut()
+                    .zip(&data[row * cols..(row + 1) * cols])
+                {
+                    *dst = f16::from_bits(bits).to_f32();
+                }
+            }
+            Self::Bf16 { data, .. } => {
+                for (dst, &bits) in out[..cols]
+                    .iter_mut()
+                    .zip(&data[row * cols..(row + 1) * cols])
+                {
+                    *dst = bf16::from_bits(bits).to_f32();
+                }
+            }
             Self::Q8_0 { blocks, .. } => {
                 let bpr = cols / QK_8_0;
                 let row_blocks = &blocks[row * bpr..(row + 1) * bpr];
@@ -263,6 +384,15 @@ impl WeightMatrix {
                 }
             }
             Self::Q4K { blocks, .. } => {
+                let bpr = cols / QK_K;
+                let row_blocks = &blocks[row * bpr..(row + 1) * bpr];
+                let mut tmp = [0.0f32; QK_K];
+                for (bi, blk) in row_blocks.iter().enumerate() {
+                    blk.dequantize_block(&mut tmp)?;
+                    out[bi * QK_K..(bi + 1) * QK_K].copy_from_slice(&tmp);
+                }
+            }
+            Self::Q6K { blocks, .. } => {
                 let bpr = cols / QK_K;
                 let row_blocks = &blocks[row * bpr..(row + 1) * bpr];
                 let mut tmp = [0.0f32; QK_K];
@@ -306,6 +436,40 @@ impl WeightMatrix {
                     *dst = mm.dot_f32(&data[r * cols..(r + 1) * cols], x, scratch)?;
                 }
             }
+            Self::F16 { data, .. } => {
+                let mut tmp = [0.0f32; 256];
+                for (r, dst) in out[..rows].iter_mut().enumerate() {
+                    let row = &data[r * cols..(r + 1) * cols];
+                    let mut acc = 0.0f32;
+                    let mut c = 0usize;
+                    while c < cols {
+                        let chunk = (cols - c).min(256);
+                        for i in 0..chunk {
+                            tmp[i] = f16::from_bits(row[c + i]).to_f32();
+                        }
+                        acc += mm.dot_f32(&tmp[..chunk], &x[c..c + chunk], scratch)?;
+                        c += chunk;
+                    }
+                    *dst = acc;
+                }
+            }
+            Self::Bf16 { data, .. } => {
+                let mut tmp = [0.0f32; 256];
+                for (r, dst) in out[..rows].iter_mut().enumerate() {
+                    let row = &data[r * cols..(r + 1) * cols];
+                    let mut acc = 0.0f32;
+                    let mut c = 0usize;
+                    while c < cols {
+                        let chunk = (cols - c).min(256);
+                        for i in 0..chunk {
+                            tmp[i] = bf16::from_bits(row[c + i]).to_f32();
+                        }
+                        acc += mm.dot_f32(&tmp[..chunk], &x[c..c + chunk], scratch)?;
+                        c += chunk;
+                    }
+                    *dst = acc;
+                }
+            }
             Self::Q8_0 { blocks, .. } => {
                 let bpr = cols / QK_8_0;
                 for (r, dst) in out[..rows].iter_mut().enumerate() {
@@ -319,6 +483,19 @@ impl WeightMatrix {
                 let q8_slice = &scratch.q8k_buf[..bpr];
                 for (r, dst) in out[..rows].iter_mut().enumerate() {
                     *dst = mm.dot_q4k_q8k(&blocks[r * bpr..(r + 1) * bpr], q8_slice, &mut dummy)?;
+                }
+            }
+            Self::Q6K { blocks, .. } => {
+                let bpr = cols / QK_K;
+                let mut tmp = [0.0f32; QK_K];
+                for (r, dst) in out[..rows].iter_mut().enumerate() {
+                    let row_blocks = &blocks[r * bpr..(r + 1) * bpr];
+                    let mut acc = 0.0f32;
+                    for (bi, blk) in row_blocks.iter().enumerate() {
+                        blk.dequantize_block(&mut tmp)?;
+                        acc += mm.dot_f32(&tmp, &x[bi * QK_K..(bi + 1) * QK_K], scratch)?;
+                    }
+                    *dst = acc;
                 }
             }
             Self::Nvfp4 { blocks, .. } => {
@@ -460,7 +637,12 @@ fn load_model_weights(
         &["output.weight".into(), "lm_head.weight".into()],
     )? {
         Some((_, mat)) => mat,
-        None if cfg.tie_word_embeddings => embed.clone(),
+        None if cfg.tie_word_embeddings
+            || (embed.rows() == cfg.vocab_size as usize
+                && embed.cols() == cfg.hidden_size as usize) =>
+        {
+            embed.clone()
+        }
         None => {
             return Err(RuntimeError::MissingTensor(
                 "output.weight | lm_head.weight".into(),
@@ -1027,6 +1209,7 @@ fn apply_rope_heads(
     head_dim: usize,
     pos: usize,
     rope: RopeCache<'_>,
+    rope_neox: bool,
 ) {
     let half_d = head_dim / 2;
     for h in 0..num_heads {
@@ -1040,10 +1223,15 @@ fn apply_rope_heads(
                 let angle = (pos as f32) * freq;
                 (angle.cos(), angle.sin())
             };
-            let x0 = hv[i];
-            let x1 = hv[i + half_d];
-            hv[i] = x0 * c - x1 * s;
-            hv[i + half_d] = x0 * s + x1 * c;
+            let (idx0, idx1) = if rope_neox {
+                (i, i + half_d)
+            } else {
+                (2 * i, 2 * i + 1)
+            };
+            let x0 = hv[idx0];
+            let x1 = hv[idx1];
+            hv[idx0] = x0 * c - x1 * s;
+            hv[idx1] = x0 * s + x1 * c;
         }
     }
 }
@@ -1157,8 +1345,8 @@ fn run_token_forward(
                     precomputed_len: precomputed_rope,
                     theta: cfg.rope_theta,
                 };
-                apply_rope_heads(&mut work.q[..q_dim], num_heads, head_dim, pos, rope);
-                apply_rope_heads(&mut work.k[..kv_dim], num_kv_heads, head_dim, pos, rope);
+                apply_rope_heads(&mut work.q[..q_dim], num_heads, head_dim, pos, rope, cfg.rope_neox);
+                apply_rope_heads(&mut work.k[..kv_dim], num_kv_heads, head_dim, pos, rope, cfg.rope_neox);
 
                 let window = match cfg.layer_kinds[l] {
                     LayerKind::SlidingWindowAttention { window } => window as usize,
@@ -2076,6 +2264,523 @@ impl DecodeBackend for CudaGraphBackend {
         Err(RuntimeError::CudaUnavailable(
             "CUDA graph dispatch requires an active device context".into(),
         ))
+    }
+}
+
+fn mat_to_gpu_desc(mat: &WeightMatrix, name: &str) -> Result<GpuTensorDesc, RuntimeError> {
+    let (fmt, bytes) = mat.as_gpu_slice().ok_or_else(|| {
+        RuntimeError::InvalidArgument(format!("tensor {name} cannot be represented for GPU upload"))
+    })?;
+    Ok(GpuTensorDesc::from_bytes(bytes, mat.rows(), mat.cols(), fmt))
+}
+
+pub struct GpuDenseModel {
+    cfg: ModelConfig,
+    handle: Mutex<GpuModelHandle>,
+    slot_seq_lens: Vec<usize>,
+    max_slots: usize,
+    kv_max_seq: usize,
+}
+
+impl GpuDenseModel {
+    pub fn from_tensor_source(
+        source: &dyn TensorSource,
+        cfg: ModelConfig,
+        max_slots: usize,
+    ) -> Result<Self, RuntimeError> {
+        if cfg.arch != ArchitectureKind::DenseTransformer {
+            return Err(RuntimeError::CudaUnavailable(
+                "GPU dense backend supports DenseTransformer models only".into(),
+            ));
+        }
+        if cfg.head_dim == 0
+            || cfg.head_dim > 256
+            || !cfg.head_dim.is_multiple_of(2)
+            || cfg.num_kv_heads == 0
+            || !cfg.num_heads.is_multiple_of(cfg.num_kv_heads)
+            || cfg.hidden_size == 0
+            || cfg.vocab_size == 0
+        {
+            return Err(RuntimeError::InvalidArgument(
+                "invalid dense geometry for GpuDenseModel".into(),
+            ));
+        }
+
+        let dev = probe_cuda_device(0).ok_or_else(|| {
+            RuntimeError::CudaUnavailable("no CUDA device available for GpuDenseModel".into())
+        })?;
+
+        let kv_max_seq = (cfg.max_seq_len as usize).clamp(1, 4096);
+        let q_dim = (cfg.num_heads * cfg.head_dim) as usize;
+        let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
+        let hidden = cfg.hidden_size as usize;
+        let head_dim = cfg.head_dim as usize;
+        let kv_per_slot = (cfg.num_layers as u64) * (kv_max_seq as u64) * (kv_dim as u64) * 8;
+        let free_vram = dev.free_vram_bytes;
+        let max_fit = if kv_per_slot > 0 && free_vram > 0 {
+            ((free_vram / 3) / kv_per_slot)
+                .saturating_sub(1)
+                .clamp(1, 8) as usize
+        } else {
+            1
+        };
+        let gpu_slots = max_slots.clamp(1, max_fit);
+
+        let (_, embed) = load_tensor_candidates(
+            source,
+            &[
+                "token_embd.weight".into(),
+                "tok_embd.weight".into(),
+                "model.embed_tokens.weight".into(),
+            ],
+        )?;
+        let output_norm = load_f32_vec_candidates(
+            source,
+            &["output_norm.weight".into(), "model.norm.weight".into()],
+        )?;
+        if output_norm.len() != hidden {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "output_norm length {} != hidden_size {hidden}",
+                output_norm.len()
+            )));
+        }
+
+        let (lm_head_opt, tied_lm_head) = match try_load_tensor_candidates(
+            source,
+            &["output.weight".into(), "lm_head.weight".into()],
+        )? {
+            Some((_, mat)) => (Some(mat), false),
+            None if cfg.tie_word_embeddings
+                || (embed.rows() == cfg.vocab_size as usize && embed.cols() == hidden) =>
+            {
+                (None, true)
+            }
+            None => {
+                return Err(RuntimeError::MissingTensor(
+                    "output.weight | lm_head.weight".into(),
+                ));
+            }
+        };
+
+        if embed.cols() != hidden || embed.rows() < cfg.vocab_size as usize {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "embed shape ({}, {}) incompatible with vocab {} hidden {hidden}",
+                embed.rows(),
+                embed.cols(),
+                cfg.vocab_size
+            )));
+        }
+        let (lm_rows, lm_cols) = match &lm_head_opt {
+            Some(mat) => (mat.rows(), mat.cols()),
+            None => (embed.rows(), embed.cols()),
+        };
+        if lm_rows != cfg.vocab_size as usize || lm_cols != hidden {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "lm_head shape ({lm_rows}, {lm_cols}) != ({}, {hidden})",
+                cfg.vocab_size
+            )));
+        }
+
+        let embed_desc = mat_to_gpu_desc(&embed, "embed")?;
+        let lm_desc = match &lm_head_opt {
+            Some(mat) => Some(mat_to_gpu_desc(mat, "lm_head")?),
+            None => None,
+        };
+
+        let gpu_cfg = GpuModelConfig {
+            num_layers: cfg.num_layers,
+            vocab_size: cfg.vocab_size,
+            hidden_size: cfg.hidden_size,
+            intermediate_size: cfg.intermediate_size,
+            num_heads: cfg.num_heads,
+            num_kv_heads: cfg.num_kv_heads,
+            head_dim: cfg.head_dim,
+            max_seq_len: kv_max_seq as u32,
+            max_slots: gpu_slots as u32,
+            rope_neox: u32::from(cfg.rope_neox),
+            rms_norm_eps: cfg.rms_norm_eps,
+            rope_theta: cfg.rope_theta,
+        };
+
+        let mut handle = GpuModelHandle::create(
+            &gpu_cfg,
+            &embed_desc,
+            &output_norm,
+            lm_desc.as_ref(),
+            tied_lm_head,
+        )?;
+        drop(embed);
+        drop(output_norm);
+        drop(lm_head_opt);
+
+        for l in 0..cfg.num_layers as usize {
+            let kind = cfg.layer_kinds.get(l).copied().ok_or_else(|| {
+                RuntimeError::InvalidPlan(format!("layer_kinds missing layer {l}"))
+            })?;
+            let window = match kind {
+                LayerKind::FullAttention => 0u32,
+                LayerKind::SlidingWindowAttention { window } => window,
+                LayerKind::GatedDeltaNet { .. } => {
+                    return Err(RuntimeError::CudaUnavailable(format!(
+                        "GpuDenseModel does not support GatedDeltaNet at layer {l}"
+                    )));
+                }
+            };
+
+            let attn_norm = load_f32_vec_candidates(
+                source,
+                &[
+                    format!("blk.{l}.attn_norm.weight"),
+                    format!("model.layers.{l}.input_layernorm.weight"),
+                ],
+            )?;
+            let ffn_norm = load_f32_vec_candidates(
+                source,
+                &[
+                    format!("blk.{l}.ffn_norm.weight"),
+                    format!("blk.{l}.post_attention_norm.weight"),
+                    format!("model.layers.{l}.post_attention_layernorm.weight"),
+                ],
+            )?;
+            if attn_norm.len() != hidden || ffn_norm.len() != hidden {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "layer {l} norm lengths ({}, {}) != hidden_size {hidden}",
+                    attn_norm.len(),
+                    ffn_norm.len()
+                )));
+            }
+
+            let (q_proj, k_proj, v_proj) = if let Some((_, q_mat)) = try_load_tensor_candidates(
+                source,
+                &[
+                    format!("blk.{l}.attn_q.weight"),
+                    format!("model.layers.{l}.self_attn.q_proj.weight"),
+                ],
+            )? {
+                let (_, k_mat) = load_tensor_candidates(
+                    source,
+                    &[
+                        format!("blk.{l}.attn_k.weight"),
+                        format!("model.layers.{l}.self_attn.k_proj.weight"),
+                    ],
+                )?;
+                let (_, v_mat) = load_tensor_candidates(
+                    source,
+                    &[
+                        format!("blk.{l}.attn_v.weight"),
+                        format!("model.layers.{l}.self_attn.v_proj.weight"),
+                    ],
+                )?;
+                (q_mat, k_mat, v_mat)
+            } else {
+                let (_, fused) = load_tensor_candidates(
+                    source,
+                    &[
+                        format!("blk.{l}.attn_qkv.weight"),
+                        format!("model.layers.{l}.self_attn.qkv_proj.weight"),
+                    ],
+                )?;
+                let q_mat = fused.slice_rows(0, q_dim)?;
+                let k_mat = fused.slice_rows(q_dim, kv_dim)?;
+                let v_mat = fused.slice_rows(q_dim + kv_dim, kv_dim)?;
+                (q_mat, k_mat, v_mat)
+            };
+
+            let (_, o_proj) = load_tensor_candidates(
+                source,
+                &[
+                    format!("blk.{l}.attn_output.weight"),
+                    format!("model.layers.{l}.self_attn.o_proj.weight"),
+                ],
+            )?;
+            if q_proj.rows() != q_dim
+                || q_proj.cols() != hidden
+                || k_proj.rows() != kv_dim
+                || k_proj.cols() != hidden
+                || v_proj.rows() != kv_dim
+                || v_proj.cols() != hidden
+                || o_proj.rows() != hidden
+                || o_proj.cols() != q_dim
+            {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "layer {l} attention projection shape mismatch"
+                )));
+            }
+
+            let q_bias = try_load_f32_vec_candidates(
+                source,
+                &[
+                    format!("blk.{l}.attn_q.bias"),
+                    format!("model.layers.{l}.self_attn.q_proj.bias"),
+                ],
+            )?;
+            let k_bias = try_load_f32_vec_candidates(
+                source,
+                &[
+                    format!("blk.{l}.attn_k.bias"),
+                    format!("model.layers.{l}.self_attn.k_proj.bias"),
+                ],
+            )?;
+            let v_bias = try_load_f32_vec_candidates(
+                source,
+                &[
+                    format!("blk.{l}.attn_v.bias"),
+                    format!("model.layers.{l}.self_attn.v_proj.bias"),
+                ],
+            )?;
+            let q_norm = try_load_f32_vec_candidates(
+                source,
+                &[
+                    format!("blk.{l}.attn_q_norm.weight"),
+                    format!("model.layers.{l}.self_attn.q_norm.weight"),
+                ],
+            )?;
+            let k_norm = try_load_f32_vec_candidates(
+                source,
+                &[
+                    format!("blk.{l}.attn_k_norm.weight"),
+                    format!("model.layers.{l}.self_attn.k_norm.weight"),
+                ],
+            )?;
+            if q_bias.as_ref().is_some_and(|b| b.len() != q_dim)
+                || k_bias.as_ref().is_some_and(|b| b.len() != kv_dim)
+                || v_bias.as_ref().is_some_and(|b| b.len() != kv_dim)
+                || q_norm.as_ref().is_some_and(|n| n.len() != head_dim)
+                || k_norm.as_ref().is_some_and(|n| n.len() != head_dim)
+            {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "layer {l} optional attention bias/norm length mismatch"
+                )));
+            }
+
+            let (_, gate_proj) = load_tensor_candidates(
+                source,
+                &[
+                    format!("blk.{l}.ffn_gate.weight"),
+                    format!("model.layers.{l}.mlp.gate_proj.weight"),
+                ],
+            )?;
+            let (_, up_proj) = load_tensor_candidates(
+                source,
+                &[
+                    format!("blk.{l}.ffn_up.weight"),
+                    format!("model.layers.{l}.mlp.up_proj.weight"),
+                ],
+            )?;
+            let (_, down_proj) = load_tensor_candidates(
+                source,
+                &[
+                    format!("blk.{l}.ffn_down.weight"),
+                    format!("model.layers.{l}.mlp.down_proj.weight"),
+                ],
+            )?;
+            if gate_proj.cols() != hidden
+                || up_proj.cols() != hidden
+                || up_proj.rows() != gate_proj.rows()
+                || down_proj.rows() != hidden
+                || down_proj.cols() != gate_proj.rows()
+            {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "layer {l} MLP projection shape mismatch"
+                )));
+            }
+
+            let upload = GpuLayerUpload {
+                layer_idx: l as u32,
+                window,
+                attn_norm: &attn_norm,
+                ffn_norm: &ffn_norm,
+                q_proj: mat_to_gpu_desc(&q_proj, "q_proj")?,
+                k_proj: mat_to_gpu_desc(&k_proj, "k_proj")?,
+                v_proj: mat_to_gpu_desc(&v_proj, "v_proj")?,
+                o_proj: mat_to_gpu_desc(&o_proj, "o_proj")?,
+                q_bias: q_bias.as_deref(),
+                k_bias: k_bias.as_deref(),
+                v_bias: v_bias.as_deref(),
+                q_norm: q_norm.as_deref(),
+                k_norm: k_norm.as_deref(),
+                gate_proj: mat_to_gpu_desc(&gate_proj, "gate_proj")?,
+                up_proj: mat_to_gpu_desc(&up_proj, "up_proj")?,
+                down_proj: mat_to_gpu_desc(&down_proj, "down_proj")?,
+            };
+            handle.upload_layer(&upload)?;
+        }
+
+        Ok(Self {
+            cfg,
+            handle: Mutex::new(handle),
+            slot_seq_lens: vec![0; gpu_slots],
+            max_slots: gpu_slots,
+            kv_max_seq,
+        })
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        "cuda-gpu"
+    }
+
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    pub fn kv_max_seq(&self) -> usize {
+        self.kv_max_seq
+    }
+
+    pub fn slot_seq_len(&self, slot: usize) -> Result<usize, RuntimeError> {
+        self.slot_seq_lens
+            .get(slot)
+            .copied()
+            .ok_or_else(|| RuntimeError::InvalidArgument(format!("slot {slot} out of bounds")))
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        if slot >= self.max_slots {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "slot {slot} >= max_slots {}",
+                self.max_slots
+            )));
+        }
+        let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        guard.reset_slot(slot as u32)?;
+        self.slot_seq_lens[slot] = 0;
+        Ok(())
+    }
+
+    pub fn step_into(
+        &mut self,
+        slot: usize,
+        token: u32,
+        use_graph: bool,
+        out_logits: Option<&mut [f32]>,
+    ) -> Result<(u32, StepTimingsNs), RuntimeError> {
+        if slot >= self.max_slots {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "slot {slot} >= max_slots {}",
+                self.max_slots
+            )));
+        }
+        let pos = self.slot_seq_lens[slot];
+        if pos >= self.kv_max_seq {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "position {pos} >= kv_max_seq {}",
+                self.kv_max_seq
+            )));
+        }
+        if token >= self.cfg.vocab_size {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "token {token} >= vocab_size {}",
+                self.cfg.vocab_size
+            )));
+        }
+        let vocab = self.cfg.vocab_size as usize;
+        let logits_slice = match out_logits {
+            Some(buf) => {
+                if buf.len() < vocab {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "out_logits len {} < vocab_size {vocab}",
+                        buf.len()
+                    )));
+                }
+                Some(&mut buf[..vocab])
+            }
+            None => None,
+        };
+
+        let t0 = Instant::now();
+        let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        let (next_tok, gpu_ns) = guard.step(
+            slot as u32,
+            token as i32,
+            pos as i32,
+            use_graph,
+            logits_slice,
+            None,
+        )?;
+        self.slot_seq_lens[slot] = pos + 1;
+        let compute_ns = t0.elapsed().as_nanos() as u64;
+        Ok((
+            next_tok,
+            StepTimingsNs {
+                host_submit_ns: 0,
+                compute_ns,
+                gpu_compute_ns: Some(gpu_ns),
+            },
+        ))
+    }
+
+    pub fn decode_greedy_loop(
+        &mut self,
+        slot: usize,
+        first_token: u32,
+        steps: u32,
+        use_graph: bool,
+    ) -> Result<(Vec<u32>, f64), RuntimeError> {
+        if slot >= self.max_slots {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "slot {slot} >= max_slots {}",
+                self.max_slots
+            )));
+        }
+        let start_pos = self.slot_seq_lens[slot];
+        if start_pos + (steps as usize) > self.kv_max_seq {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "start_pos {start_pos} + steps {steps} > kv_max_seq {}",
+                self.kv_max_seq
+            )));
+        }
+        if first_token >= self.cfg.vocab_size {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "first_token {first_token} >= vocab_size {}",
+                self.cfg.vocab_size
+            )));
+        }
+        let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        let (tokens, total_ms) = guard.decode_greedy_loop(
+            slot as u32,
+            first_token as i32,
+            start_pos as i32,
+            steps,
+            use_graph,
+        )?;
+        self.slot_seq_lens[slot] = start_pos + (steps as usize);
+        Ok((tokens, total_ms))
+    }
+
+    pub fn hidden_states(&self, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tokens.len() > self.kv_max_seq {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "hidden_states len {} > kv_max_seq {}",
+                tokens.len(),
+                self.kv_max_seq
+            )));
+        }
+        let hidden = self.cfg.hidden_size as usize;
+        let scratch_slot = self.max_slots as u32;
+        let mut out = vec![0.0f32; tokens.len() * hidden];
+        let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
+        guard.reset_slot(scratch_slot)?;
+        for (pos, &tok) in tokens.iter().enumerate() {
+            if tok >= self.cfg.vocab_size {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "token {tok} >= vocab_size {}",
+                    self.cfg.vocab_size
+                )));
+            }
+            guard.step(
+                scratch_slot,
+                tok as i32,
+                pos as i32,
+                false,
+                None,
+                Some(&mut out[pos * hidden..(pos + 1) * hidden]),
+            )?;
+        }
+        guard.reset_slot(scratch_slot)?;
+        Ok(out)
     }
 }
 

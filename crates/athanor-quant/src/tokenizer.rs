@@ -227,10 +227,18 @@ impl Tokenizer {
             .kv_metadata()
             .get("tokenizer.ggml.bos_token_id")
             .and_then(GgufMetaValue::as_u32);
-        let eos_id = archive
+        let mut eos_id = archive
             .kv_metadata()
             .get("tokenizer.ggml.eos_token_id")
             .and_then(GgufMetaValue::as_u32);
+        if eos_id.is_none() {
+            for name in ["<|im_end|>", "<|eot_id|>", "<|endoftext|>", "</s>", "<eos>"] {
+                if let Some(&id) = str_to_id.get(name) {
+                    eos_id = Some(id);
+                    break;
+                }
+            }
+        }
 
         let mut special_ids = HashSet::new();
         let mut added_tokens = Vec::new();
@@ -246,8 +254,20 @@ impl Tokenizer {
                 added_tokens.push((s.clone(), e));
             }
         }
-        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+        for (idx, tok) in tokens.iter().enumerate() {
+            let is_ctrl = (tok.starts_with("<|") && tok.ends_with("|>") && tok.len() >= 4)
+                || tok == "<s>"
+                || tok == "</s>"
+                || tok == "<bos>"
+                || tok == "<eos>"
+                || tok == "<unk>";
+            if is_ctrl && special_ids.insert(idx as u32) {
+                added_tokens.push((tok.clone(), idx as u32));
+            }
+        }
+        added_tokens.sort_by_key(|item| item.1);
         added_tokens.dedup_by(|a, b| a.1 == b.1);
+        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
 
         let mut merges = HashMap::new();
         if let Some(merge_lines) = archive.kv_string_array("tokenizer.ggml.merges") {
@@ -340,6 +360,19 @@ impl Tokenizer {
     }
 
     fn encode_bpe_segment(&self, seg: &str, out: &mut Vec<u32>) {
+        if seg.is_empty() {
+            return;
+        }
+        if self.byte_level {
+            for chunk in split_byte_level_chunks(seg) {
+                self.encode_single_chunk(chunk, out);
+            }
+        } else {
+            self.encode_single_chunk(seg, out);
+        }
+    }
+
+    fn encode_single_chunk(&self, seg: &str, out: &mut Vec<u32>) {
         if seg.is_empty() {
             return;
         }
@@ -607,3 +640,76 @@ fn gpt2_char_to_byte(ch: char) -> Option<u8> {
     }
     None
 }
+
+fn split_byte_level_chunks(seg: &str) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut i = 0usize;
+    let bytes = seg.as_bytes();
+    while i < seg.len() {
+        let ch = seg[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        if ch == ' ' && i + 1 < seg.len() {
+            let next_ch = seg[i + 1..].chars().next().unwrap();
+            if !next_ch.is_whitespace() {
+                let mut end = i + 1 + next_ch.len_utf8();
+                let want_alnum = next_ch.is_alphanumeric();
+                while end < seg.len() {
+                    let c = seg[end..].chars().next().unwrap();
+                    if want_alnum {
+                        if !c.is_alphanumeric() {
+                            break;
+                        }
+                    } else if c.is_whitespace() || c.is_alphanumeric() {
+                        break;
+                    }
+                    end += c.len_utf8();
+                }
+                chunks.push(&seg[i..end]);
+                i = end;
+                continue;
+            }
+        }
+        if ch.is_alphanumeric() {
+            let mut end = i + ch_len;
+            while end < seg.len() {
+                let c = seg[end..].chars().next().unwrap();
+                if !c.is_alphanumeric() {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            chunks.push(&seg[i..end]);
+            i = end;
+        } else if ch.is_whitespace() {
+            let mut end = i + ch_len;
+            while end < seg.len() {
+                let c = seg[end..].chars().next().unwrap();
+                if !c.is_whitespace() {
+                    break;
+                }
+                if c == ' ' && end + 1 < bytes.len() {
+                    let after = seg[end + 1..].chars().next().unwrap();
+                    if !after.is_whitespace() {
+                        break;
+                    }
+                }
+                end += c.len_utf8();
+            }
+            chunks.push(&seg[i..end]);
+            i = end;
+        } else {
+            let mut end = i + ch_len;
+            while end < seg.len() {
+                let c = seg[end..].chars().next().unwrap();
+                if c.is_whitespace() || c.is_alphanumeric() {
+                    break;
+                }
+                end += c.len_utf8();
+            }
+            chunks.push(&seg[i..end]);
+            i = end;
+        }
+    }
+    chunks
+}
+

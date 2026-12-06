@@ -562,6 +562,7 @@ fn oracle_tiny_gguf_and_safetensors_end_to_end_parity() {
         head_dim: 64,
         rms_norm_eps: 1e-6,
         rope_theta: 10_000.0,
+        rope_neox: true,
         max_seq_len: 128,
         layer_kinds: vec![LayerKind::FullAttention],
         moe: None,
