@@ -813,7 +813,13 @@ fn run_generation_sync(
 
         if let Some(auto) = automaton.as_ref()
             && auto.is_accepting()
-            && matches!(auto.accepted_bytes().last(), Some(b'}' | b']'))
+            && matches!(
+                auto.accepted_bytes()
+                    .iter()
+                    .rev()
+                    .find(|b| !b.is_ascii_whitespace()),
+                Some(b'}' | b']')
+            )
         {
             stop_reason = StopReason::Eos;
             break;

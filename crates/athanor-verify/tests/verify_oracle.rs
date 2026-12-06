@@ -10,8 +10,8 @@ use athanor_verify::bench_guard::{
 use athanor_verify::kernel_check::{CellOutcome, CellRunConfig, CellSpec, CellTracker};
 use athanor_verify::parity::{
     CalibrationBand, GeometryManifest, KL_NOISE, KL_WRONG, KvQualityGate, LayerTap, MarginClause,
-    Verdict, compare_activation_dirs, compare_logits, cosine_similarity, kl_divergence, rel_l2,
-    softmax_f64, total_variation, ulps_between,
+    Verdict, compare_activation_dirs, compare_hidden_states, compare_logits, cosine_similarity,
+    kl_divergence, rel_l2, softmax_f64, total_variation, ulps_between,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -1263,4 +1263,20 @@ fn oracle_bench_guard_and_cell_tracker() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].0, "layer0.attn");
     assert_eq!(items[0].1, vec![1.0, 2.0]);
+}
+
+#[test]
+fn hidden_states_vector_parity_verdicts() {
+    let base = vec![1.0f32, -2.0, 3.5, 0.25];
+    let exact = compare_hidden_states(&base, &[1.0, -2.0001, 3.5, 0.2501]).unwrap();
+    assert_eq!(exact.verdict, Verdict::Match);
+    assert!(exact.cosine_sim > 0.9999);
+
+    let drift = compare_hidden_states(&base, &[0.95, -2.05, 3.4, 0.45]).unwrap();
+    assert_eq!(drift.verdict, Verdict::Drift);
+    assert!(drift.cosine_sim >= 0.97 && drift.cosine_sim < 0.999);
+
+    let wrong = compare_hidden_states(&base, &[-1.0, 2.0, -3.5, 0.25]).unwrap();
+    assert_eq!(wrong.verdict, Verdict::Wrong);
+    assert!(compare_hidden_states(&base, &[1.0, f32::NAN, 3.5, 0.25]).is_err());
 }

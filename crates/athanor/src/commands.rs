@@ -31,7 +31,8 @@ use athanor_verify::bench_guard::{
 };
 use athanor_verify::kernel_check::{CellRunConfig, CellSpec, CellTracker};
 use athanor_verify::parity::{
-    CalibrationBand, GeometryManifest, Verdict, compare_activation_dirs, compare_logits,
+    CalibrationBand, GeometryManifest, Verdict, compare_activation_dirs, compare_hidden_states,
+    compare_logits,
 };
 use serde_json::json;
 use std::fmt::Write as _;
@@ -267,7 +268,13 @@ pub fn run_once(
                 }
                 if let Some(auto) = automaton.as_ref()
                     && auto.is_accepting()
-                    && matches!(auto.accepted_bytes().last(), Some(b'}' | b']'))
+                    && matches!(
+                        auto.accepted_bytes()
+                            .iter()
+                            .rev()
+                            .find(|b| !b.is_ascii_whitespace()),
+                        Some(b'}' | b']')
+                    )
                 {
                     break;
                 }
@@ -576,8 +583,7 @@ pub fn parity_cmd(
 
         let logits_parity =
             compare_logits(&cpu_pre.logits, &gpu_pre.logits, &CalibrationBand::default(), 0)?;
-        let hidden_parity =
-            compare_logits(&cpu_hidden, &gpu_hidden, &CalibrationBand::default(), 0)?;
+        let hidden_parity = compare_hidden_states(&cpu_hidden, &gpu_hidden)?;
 
         let steps = 8u32;
         let (cpu_tokens, _) = cpu_model.decode_greedy_loop(0, cpu_pre.next_token, steps, false)?;
@@ -1511,8 +1517,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
                 let prompt = [1u32, 2, 3, 4];
                 let cpu_h = cpu_m.hidden_states(&prompt).map_err(|e| e.to_string())?;
                 let gpu_h = gpu_m.hidden_states(&prompt).map_err(|e| e.to_string())?;
-                let h_rep = compare_logits(&cpu_h, &gpu_h, &CalibrationBand::default(), 0)
-                    .map_err(|e| e.to_string())?;
+                let h_rep = compare_hidden_states(&cpu_h, &gpu_h).map_err(|e| e.to_string())?;
                 if h_rep.verdict != Verdict::Match {
                     return Err(format!("dense hidden_states verdict != Match: {h_rep:?}"));
                 }

@@ -628,6 +628,56 @@ pub fn compare_logits(
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HiddenParityReport {
+    pub verdict: Verdict,
+    pub cosine_sim: f64,
+    pub rel_l2: f64,
+    pub max_abs_diff: f32,
+    pub len: usize,
+}
+
+pub fn compare_hidden_states(
+    ref_vals: &[f32],
+    cand_vals: &[f32],
+) -> Result<HiddenParityReport, VerifyError> {
+    if ref_vals.is_empty() || ref_vals.len() != cand_vals.len() {
+        return Err(VerifyError::ParityError(format!(
+            "hidden state length mismatch: {} vs {}",
+            ref_vals.len(),
+            cand_vals.len()
+        )));
+    }
+    let mut max_abs_diff = 0.0f32;
+    for (idx, (&r, &c)) in ref_vals.iter().zip(cand_vals.iter()).enumerate() {
+        if !r.is_finite() || !c.is_finite() {
+            return Err(VerifyError::ParityError(format!(
+                "non-finite value encountered in hidden states at index {idx}"
+            )));
+        }
+        let d = (r - c).abs();
+        if d > max_abs_diff {
+            max_abs_diff = d;
+        }
+    }
+    let cosine_sim = cosine_similarity(ref_vals, cand_vals);
+    let rel_l2 = rel_l2(ref_vals, cand_vals);
+    let verdict = if !cosine_sim.is_finite() || !rel_l2.is_finite() || cosine_sim < 0.97 {
+        Verdict::Wrong
+    } else if cosine_sim < 0.999 || rel_l2 > 1e-2 {
+        Verdict::Drift
+    } else {
+        Verdict::Match
+    };
+    Ok(HiddenParityReport {
+        verdict,
+        cosine_sim,
+        rel_l2,
+        max_abs_diff,
+        len: ref_vals.len(),
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KvQualityGate {
     pub min_cosine: f64,
