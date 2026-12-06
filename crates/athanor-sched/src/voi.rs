@@ -257,3 +257,307 @@ impl VoiController {
         }
     }
 }
+
+/// Discounted conjugate Beta(alpha, beta) posterior over conditional token acceptance.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConjugateBeta {
+    pub alpha: f64,
+    pub beta: f64,
+}
+
+impl ConjugateBeta {
+    pub fn from_prior(mean: f64, strength: f64) -> Self {
+        let p = mean.clamp(0.01, 0.99);
+        let s = strength.max(0.5);
+        Self {
+            alpha: p * s,
+            beta: (1.0 - p) * s,
+        }
+    }
+
+    #[inline]
+    pub fn mean(&self) -> f64 {
+        let denom = self.alpha + self.beta;
+        if denom > 0.0 { self.alpha / denom } else { 0.5 }
+    }
+
+    pub fn observe(&mut self, accepted: bool, decay: f64, cap: f64) {
+        let d = decay.clamp(0.5, 0.9999);
+        self.alpha = self.alpha * d + if accepted { 1.0 } else { 0.0 };
+        self.beta = self.beta * d + if accepted { 0.0 } else { 1.0 };
+        let sum = self.alpha + self.beta;
+        if sum > cap {
+            let scale = cap / sum;
+            self.alpha *= scale;
+            self.beta *= scale;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpecArbiterPlan {
+    PlainDecode,
+    AutomatonForced { count: usize },
+    DFlash1Hop { verify_width: usize },
+    DFlashPlusSuffix { verify_width: usize, dflash_k: usize, suffix_k: usize },
+    DFlash2Hop { verify_width: usize },
+    SuffixOnly { verify_width: usize },
+}
+
+/// Bayesian Value-of-Information speculative arbiter maximizing E[accepted_tokens] / E[round_ms]
+/// across captured CUDA graph widths {1, 4, 8, 12, 16}.
+const DEFAULT_VERIFY_MS: [f64; 5] = [2.25, 2.75, 3.45, 4.10, 4.75];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BayesianVoiArbiter {
+    pub dflash_pos_post: [ConjugateBeta; 14],
+    pub suffix_pos_post: [ConjugateBeta; 15],
+    pub dflash_round_ms: f64,
+    pub verify_ms: [f64; 5], // widths [1, 4, 8, 12, 16]
+    #[serde(default)]
+    pub has_obs: [bool; 5],
+    #[serde(default)]
+    pub has_dflash_obs: bool,
+    pub posterior_decay: f64,
+    pub two_hop_conf_threshold: f64,
+}
+
+impl Default for BayesianVoiArbiter {
+    fn default() -> Self {
+        let df_priors = [
+            0.90, 0.82, 0.74, 0.67, 0.61, 0.55, 0.50,
+            0.46, 0.42, 0.38, 0.35, 0.32, 0.30, 0.28,
+        ];
+        let mut dflash_pos_post = [ConjugateBeta::from_prior(0.5, 4.0); 14];
+        for (i, &p) in df_priors.iter().enumerate() {
+            dflash_pos_post[i] = ConjugateBeta::from_prior(p, 4.0);
+        }
+        let mut suffix_pos_post = [ConjugateBeta::from_prior(0.65, 3.0); 15];
+        for (i, slot) in suffix_pos_post.iter_mut().enumerate() {
+            let prior = (0.78 - 0.035 * (i as f64)).clamp(0.25, 0.88);
+            *slot = ConjugateBeta::from_prior(prior, 3.0);
+        }
+        Self {
+            dflash_pos_post,
+            suffix_pos_post,
+            dflash_round_ms: 0.72,
+            verify_ms: DEFAULT_VERIFY_MS,
+            has_obs: [false; 5],
+            has_dflash_obs: false,
+            posterior_decay: 0.94,
+            two_hop_conf_threshold: 0.22,
+        }
+    }
+}
+
+impl BayesianVoiArbiter {
+    pub fn width_cost_ms(&self, width: usize) -> f64 {
+        match width {
+            0..=1 => self.verify_ms[0],
+            2..=4 => self.verify_ms[1],
+            5..=8 => self.verify_ms[2],
+            9..=12 => self.verify_ms[3],
+            _ => self.verify_ms[4],
+        }
+    }
+
+    pub fn update_step_cost(&mut self, width: usize, verify_ms: f64, dflash_ms: Option<f64>) {
+        if verify_ms.is_finite() && verify_ms > 0.0 {
+            let idx = match width {
+                0..=1 => 0,
+                2..=4 => 1,
+                5..=8 => 2,
+                9..=12 => 3,
+                _ => 4,
+            };
+            if self.has_obs[idx] {
+                self.verify_ms[idx] = 0.85 * self.verify_ms[idx] + 0.15 * verify_ms;
+            } else {
+                self.verify_ms[idx] = verify_ms;
+                self.has_obs[idx] = true;
+            }
+            let (obs_sum, def_sum) = self
+                .verify_ms
+                .iter()
+                .zip(DEFAULT_VERIFY_MS)
+                .zip(self.has_obs)
+                .filter(|((_, _), seen)| *seen)
+                .fold((0.0_f64, 0.0_f64), |(o, d), ((cur, def), _)| (o + *cur, d + def));
+            if def_sum > 0.0 {
+                let scale = obs_sum / def_sum;
+                for ((cur, def), seen) in self
+                    .verify_ms
+                    .iter_mut()
+                    .zip(DEFAULT_VERIFY_MS)
+                    .zip(self.has_obs)
+                {
+                    if !seen {
+                        *cur = def * scale;
+                    }
+                }
+            }
+        }
+        if let Some(df) = dflash_ms
+            && df.is_finite()
+            && df > 0.0
+        {
+            if self.has_dflash_obs {
+                self.dflash_round_ms = 0.85 * self.dflash_round_ms + 0.15 * df;
+            } else {
+                self.dflash_round_ms = df;
+                self.has_dflash_obs = true;
+            }
+        }
+    }
+
+    pub fn observe_dflash_round(&mut self, drafted: usize, accepted: usize) {
+        let cap = 32.0;
+        for i in 0..drafted.min(self.dflash_pos_post.len()) {
+            if i < accepted {
+                self.dflash_pos_post[i].observe(true, self.posterior_decay, cap);
+            } else if i == accepted {
+                self.dflash_pos_post[i].observe(false, self.posterior_decay, cap);
+                break;
+            }
+        }
+    }
+
+    pub fn observe_suffix_round(&mut self, drafted: usize, accepted: usize) {
+        let cap = 32.0;
+        for i in 0..drafted.min(self.suffix_pos_post.len()) {
+            if i < accepted {
+                self.suffix_pos_post[i].observe(true, self.posterior_decay, cap);
+            } else if i == accepted {
+                self.suffix_pos_post[i].observe(false, self.posterior_decay, cap);
+                break;
+            }
+        }
+    }
+
+    pub fn expected_dflash_tokens(&self, k: usize, slot_probs: Option<&[f32]>) -> f64 {
+        let mut expected = 1.0;
+        let mut surv = 1.0;
+        for i in 0..k.min(self.dflash_pos_post.len()) {
+            let post_p = self.dflash_pos_post[i].mean();
+            let eff_p = if let Some(sp) = slot_probs
+                && i < sp.len()
+                && sp[i].is_finite()
+            {
+                let obs = (sp[i] as f64).clamp(0.05, 0.99);
+                0.5 * post_p + 0.5 * obs
+            } else {
+                post_p
+            };
+            surv *= eff_p;
+            expected += surv;
+        }
+        expected
+    }
+
+    pub fn choose_pre_draft(
+        &self,
+        forced_automaton_tokens: usize,
+        suffix_only_k: usize,
+        allow_dflash: bool,
+    ) -> SpecArbiterPlan {
+        if forced_automaton_tokens >= 2 {
+            return SpecArbiterPlan::AutomatonForced {
+                count: forced_automaton_tokens.min(15),
+            };
+        }
+        let plain_rate = 1.0 / self.verify_ms[0].max(1e-3);
+        let mut best_rate = plain_rate;
+        let mut best_plan = SpecArbiterPlan::PlainDecode;
+
+        if suffix_only_k > 0 {
+            let mut surv = 1.0;
+            let mut exp_tok = 1.0;
+            for i in 0..suffix_only_k.min(15) {
+                surv *= self.suffix_pos_post[i].mean();
+                exp_tok += surv;
+            }
+            let width = (suffix_only_k + 1).clamp(1, 16);
+            let snapped = snap_width(width);
+            let rate = exp_tok / self.width_cost_ms(snapped).max(1e-3);
+            if rate > best_rate * 1.02 {
+                best_rate = rate;
+                best_plan = SpecArbiterPlan::SuffixOnly { verify_width: snapped };
+            }
+        }
+
+        if allow_dflash {
+            let exp_df = self.expected_dflash_tokens(7, None);
+            let df_rate = exp_df / (self.verify_ms[2] + self.dflash_round_ms).max(1e-3);
+            if df_rate > best_rate {
+                return SpecArbiterPlan::DFlash1Hop { verify_width: 8 };
+            }
+        }
+        best_plan
+    }
+
+    pub fn choose_post_dflash1(
+        &self,
+        slot_probs: &[f32],
+        suffix_extend_k: usize,
+        allow_two_hop: bool,
+    ) -> SpecArbiterPlan {
+        let mut prod_p = 1.0;
+        for &p in slot_probs.iter().take(7) {
+            if p.is_finite() {
+                prod_p *= (p as f64).clamp(0.05, 1.0);
+            }
+        }
+
+        let exp_7 = self.expected_dflash_tokens(7, Some(slot_probs));
+        let mut best_rate = exp_7 / (self.verify_ms[2] + self.dflash_round_ms).max(1e-3);
+        let mut best_plan = SpecArbiterPlan::DFlash1Hop { verify_width: 8 };
+
+        if suffix_extend_k >= 2 {
+            let use_suf = suffix_extend_k.min(8);
+            let target_w = snap_width(8 + use_suf);
+            let avail_suf = target_w.saturating_sub(8);
+            let mut surv = 1.0;
+            for &p in slot_probs.iter().take(7) {
+                surv *= (p as f64).clamp(0.05, 0.99);
+            }
+            let mut exp_ext = exp_7;
+            for i in 0..avail_suf.min(15) {
+                surv *= self.suffix_pos_post[i].mean();
+                exp_ext += surv;
+            }
+            let rate_ext = exp_ext / (self.width_cost_ms(target_w) + self.dflash_round_ms).max(1e-3);
+            if rate_ext > best_rate * 1.02 {
+                best_rate = rate_ext;
+                best_plan = SpecArbiterPlan::DFlashPlusSuffix {
+                    verify_width: target_w,
+                    dflash_k: 7,
+                    suffix_k: avail_suf,
+                };
+            }
+        }
+
+        if allow_two_hop && prod_p >= self.two_hop_conf_threshold {
+            let exp_14 = self.expected_dflash_tokens(14, Some(slot_probs));
+            let rate_2hop = exp_14 / (self.verify_ms[4] + 2.0 * self.dflash_round_ms).max(1e-3);
+            if rate_2hop > best_rate * 1.03 {
+                return SpecArbiterPlan::DFlash2Hop { verify_width: 16 };
+            }
+        }
+
+        best_plan
+    }
+}
+
+fn snap_width(w: usize) -> usize {
+    if w <= 1 {
+        1
+    } else if w <= 4 {
+        4
+    } else if w <= 8 {
+        8
+    } else if w <= 12 {
+        12
+    } else {
+        16
+    }
+}

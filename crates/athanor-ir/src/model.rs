@@ -71,6 +71,34 @@ pub struct GdnDefaults {
     pub conv_width: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Qwen4HyperConnConfig {
+    pub hc_count: u32,
+    pub hc_lowrank: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QsaConfig {
+    pub partial_rotary_factor: f32,
+    pub output_gate_sigmoid: bool,
+    pub indexer_n_heads: u32,
+    pub indexer_kv_heads: u32,
+    pub indexer_head_dim: u32,
+    pub indexer_compress_ratio: u32,
+    pub indexer_budget: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PleConfig {
+    pub layer_id: u32,
+    pub ngram_size: u32,
+    pub heads_per_ngram: u32,
+    pub split_ngram_parts: u32,
+    pub conv_kernel_size: u32,
+    pub conv_dilation: u32,
+    pub embed_dim: u32,
+}
+
 fn default_rope_neox() -> bool {
     true
 }
@@ -97,9 +125,21 @@ pub struct ModelConfig {
     pub bos_token_id: Option<u32>,
     pub eos_token_ids: Vec<u32>,
     pub gdn_defaults: Option<GdnDefaults>,
+    #[serde(default)]
+    pub qwen4_hc: Option<Qwen4HyperConnConfig>,
+    #[serde(default)]
+    pub qsa: Option<QsaConfig>,
+    #[serde(default)]
+    pub ple: Option<PleConfig>,
 }
 
 impl ModelConfig {
+    pub fn is_qwen4_moe(&self) -> bool {
+        self.model_type == "qwen4_moe"
+            || self.model_type == "qwen4_moe_text"
+            || self.qwen4_hc.is_some()
+    }
+
     pub fn kv_layer_count(&self) -> usize {
         self.layer_kinds
             .iter()
@@ -119,9 +159,9 @@ impl ModelConfig {
             serde_json::from_str(raw).map_err(|e| IrError::InvalidConfig(e.to_string()))?;
         let text = root.get("text_config").unwrap_or(&root);
 
-        let model_type = text
+        let model_type = root
             .get("model_type")
-            .or_else(|| root.get("model_type"))
+            .or_else(|| text.get("model_type"))
             .and_then(Value::as_str)
             .unwrap_or("llama")
             .to_string();
@@ -149,8 +189,10 @@ impl ModelConfig {
             .get("rms_norm_eps")
             .and_then(Value::as_f64)
             .unwrap_or(1e-6) as f32;
+        let rope_params = text.get("rope_parameters").or_else(|| text.get("rope_scaling"));
         let rope_theta = text
             .get("rope_theta")
+            .or_else(|| rope_params.and_then(|rp| rp.get("rope_theta")))
             .and_then(Value::as_f64)
             .unwrap_or(10_000.0) as f32;
         let max_seq_len = text
@@ -243,6 +285,87 @@ impl ModelConfig {
             None
         };
 
+        let qwen4_hc = text
+            .get("hc_count")
+            .and_then(Value::as_u64)
+            .map(|hc| Qwen4HyperConnConfig {
+                hc_count: hc as u32,
+                hc_lowrank: text
+                    .get("hc_lowrank")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(256),
+            });
+
+        let qsa = text
+            .get("indexer_n_heads")
+            .and_then(Value::as_u64)
+            .map(|inh| QsaConfig {
+                partial_rotary_factor: text
+                    .get("partial_rotary_factor")
+                    .or_else(|| rope_params.and_then(|rp| rp.get("partial_rotary_factor")))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0) as f32,
+                output_gate_sigmoid: text
+                    .get("output_gate_type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s == "sigmoid"),
+                indexer_n_heads: inh as u32,
+                indexer_kv_heads: text
+                    .get("indexer_kv_heads")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(1),
+                indexer_head_dim: text
+                    .get("indexer_head_dim")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(128),
+                indexer_compress_ratio: text
+                    .get("indexer_compress_ratio")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(4),
+                indexer_budget: text
+                    .get("indexer_budget")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(2048),
+            });
+
+        let ple = text
+            .get("ngram_vocab_size_base")
+            .and_then(Value::as_u64)
+            .map(|_| PleConfig {
+                layer_id: 1,
+                ngram_size: text
+                    .get("ngram_size")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(3),
+                heads_per_ngram: text
+                    .get("heads_per_ngram")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(8),
+                split_ngram_parts: text
+                    .get("split_ngram_parts")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(128),
+                conv_kernel_size: text
+                    .get("ple_conv_kernel_size")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(4),
+                conv_dilation: 3,
+                embed_dim: text
+                    .get("ple_embed_dim")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(hidden_size),
+            });
+
         let sliding_window = text
             .get("sliding_window")
             .and_then(Value::as_u64)
@@ -280,6 +403,9 @@ impl ModelConfig {
             bos_token_id,
             eos_token_ids,
             gdn_defaults,
+            qwen4_hc,
+            qsa,
+            ple,
         })
     }
 
@@ -450,6 +576,9 @@ impl ModelConfig {
             bos_token_id,
             eos_token_ids,
             gdn_defaults,
+            qwen4_hc: None,
+            qsa: None,
+            ple: None,
         })
     }
 
@@ -474,6 +603,9 @@ impl ModelConfig {
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             gdn_defaults: None,
+            qwen4_hc: None,
+            qsa: None,
+            ple: None,
         }
     }
 
@@ -504,6 +636,9 @@ impl ModelConfig {
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             gdn_defaults: None,
+            qwen4_hc: None,
+            qsa: None,
+            ple: None,
         }
     }
 
@@ -542,6 +677,80 @@ impl ModelConfig {
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             gdn_defaults: Some(gdn),
+            qwen4_hc: None,
+            qsa: None,
+            ple: None,
+        }
+    }
+
+    pub fn qwen4_35b_a3b() -> Self {
+        let gdn = GdnDefaults {
+            qk_heads: 16,
+            value_heads: 32,
+            state_dim: 128,
+            conv_width: 3,
+        };
+        let mut layer_kinds = Vec::with_capacity(40);
+        for l in 0..40 {
+            if (l + 1) % 4 == 0 {
+                layer_kinds.push(LayerKind::FullAttention);
+            } else {
+                layer_kinds.push(LayerKind::GatedDeltaNet {
+                    qk_heads: gdn.qk_heads,
+                    value_heads: gdn.value_heads,
+                    state_dim: gdn.state_dim,
+                    conv_width: gdn.conv_width,
+                });
+            }
+        }
+        Self {
+            arch: ArchitectureKind::HybridAttentionGdn,
+            model_type: "qwen4_moe".into(),
+            vocab_size: 248_320,
+            hidden_size: 2048,
+            intermediate_size: 8192,
+            num_layers: 40,
+            num_heads: 16,
+            num_kv_heads: 2,
+            head_dim: 256,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000_000.0,
+            rope_neox: true,
+            max_seq_len: 1_048_576,
+            layer_kinds,
+            moe: Some(MoeConfig {
+                num_experts: 256,
+                num_experts_per_tok: 8,
+                moe_intermediate_size: 512,
+                shared_expert_intermediate_size: Some(512),
+                norm_topk_prob: true,
+            }),
+            tie_word_embeddings: false,
+            bos_token_id: Some(248_044),
+            eos_token_ids: vec![248_044, 248_046],
+            gdn_defaults: Some(gdn),
+            qwen4_hc: Some(Qwen4HyperConnConfig {
+                hc_count: 4,
+                hc_lowrank: 256,
+            }),
+            qsa: Some(QsaConfig {
+                partial_rotary_factor: 0.25,
+                output_gate_sigmoid: true,
+                indexer_n_heads: 4,
+                indexer_kv_heads: 1,
+                indexer_head_dim: 128,
+                indexer_compress_ratio: 4,
+                indexer_budget: 2048,
+            }),
+            ple: Some(PleConfig {
+                layer_id: 1,
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                split_ngram_parts: 128,
+                conv_kernel_size: 4,
+                conv_dilation: 3,
+                embed_dim: 2048,
+            }),
         }
     }
 }

@@ -1,0 +1,3317 @@
+use crate::engine::RuntimeError;
+use crate::qwen4::dflash::DFlash2Module;
+use crate::qwen4::weights::{AttnBranchWeights, QuantLinear, QuantSwiGlu, Qwen4Kernels, Qwen4Weights};
+use crate::qwen4::{
+    CapturedRoundGraph, LmHeadMode, QWEN4_QSA_SPLITS, QWEN4_T_MAX, Qwen4Dims, Qwen4Engine,
+    Qwen4Options, Qwen4Profile, Qwen4RunStats, SpecMode,
+};
+use athanor_quant::ple::{NgramHistory, PLE_TOKEN_BYTES};
+use athanor_quant::ptx::LinearEpilogue;
+use athanor_quant::{
+    CudaBuffer, CudaDriverContext, CudaEvent, CudaPinnedBuf, CudaStream, HostPleStore, QuantError,
+};
+use athanor_sched::voi::SpecArbiterPlan;
+use std::sync::Arc;
+use std::time::Instant;
+
+pub struct Qwen4State {
+    pub gdn_state_arena: CudaBuffer,
+    pub gdn_state_scale: CudaBuffer,
+    pub gdn_conv_states: CudaBuffer,
+    pub gdn_trace_decay: CudaBuffer,
+    pub gdn_trace_k: CudaBuffer,
+    pub gdn_trace_delta: CudaBuffer,
+    pub gdn_trace_conv: CudaBuffer,
+    pub gdn_layer_table: CudaBuffer,
+    pub gdn_state_stride: usize,
+    pub gdn_scale_stride: usize,
+    pub gdn_conv_stride: usize,
+    pub gdn_tr_decay_stride: usize,
+    pub gdn_tr_kd_stride: usize,
+    pub gdn_tr_conv_stride: usize,
+    pub ple_conv_state: CudaBuffer,
+    pub ple_fp8_dev: CudaBuffer,
+    pub ple_bf16_dev: CudaBuffer,
+    pub ple_k_dev: CudaBuffer,
+    pub ple_v_dev: CudaBuffer,
+    pub ple_u_dev: CudaBuffer,
+    pub ple_c_dev: CudaBuffer,
+    pub qsa_kv_k: Vec<CudaBuffer>,
+    pub qsa_kv_v: Vec<CudaBuffer>,
+    pub qsa_kv_scale_k: Vec<CudaBuffer>,
+    pub qsa_kv_scale_v: Vec<CudaBuffer>,
+    pub qsa_raw_ik: Vec<CudaBuffer>,
+    pub qsa_pooled_k: Vec<CudaBuffer>,
+    pub qsa_scores: CudaBuffer,
+    pub qsa_sel_blocks: CudaBuffer,
+    pub qsa_sel_counts: CudaBuffer,
+    pub qsa_splitk_o: CudaBuffer,
+    pub qsa_splitk_m: CudaBuffer,
+    pub qsa_splitk_l: CudaBuffer,
+    pub max_blocks: usize,
+    pub tok_ids_dev: CudaBuffer,
+    pub r: CudaBuffer,
+    pub xn: CudaBuffer,
+    pub gr_r: CudaBuffer,
+    pub gr_inj: CudaBuffer,
+    pub x: CudaBuffer,
+    pub qkv: CudaBuffer,
+    pub z: CudaBuffer,
+    pub g_a: CudaBuffer,
+    pub g_b: CudaBuffer,
+    pub g_out: CudaBuffer,
+    pub beta_out: CudaBuffer,
+    pub gdn_y: CudaBuffer,
+    pub q_gate: CudaBuffer,
+    pub k_in: CudaBuffer,
+    pub v_in: CudaBuffer,
+    pub iqk: CudaBuffer,
+    pub q_rot: CudaBuffer,
+    pub gate_buf: CudaBuffer,
+    pub iq_rot: CudaBuffer,
+    pub qsa_y: CudaBuffer,
+    pub router_logits: CudaBuffer,
+    pub topk_ids: CudaBuffer,
+    pub topk_weights: CudaBuffer,
+    pub shared_scale: CudaBuffer,
+    pub uniq_ids: CudaBuffer,
+    pub tok_mask: CudaBuffer,
+    pub tok_weights: CudaBuffer,
+    pub tok_kslots: CudaBuffer,
+    pub uniq_count: CudaBuffer,
+    pub moe_h: CudaBuffer,
+    pub shared_h: CudaBuffer,
+    pub shared_y: CudaBuffer,
+    pub y_accum: CudaBuffer,
+    pub final_h: CudaBuffer,
+    pub h_norm: CudaBuffer,
+    pub h_sketch: CudaBuffer,
+    pub best_packed: CudaBuffer,
+    pub surv_clusters: CudaBuffer,
+    pub surv_counts: CudaBuffer,
+    pub target_argmax: CudaBuffer,
+    pub emitted_tokens: CudaBuffer,
+    pub scb_accept: CudaBuffer,
+    pub scb_next_tok: CudaBuffer,
+    pub scb_pos: CudaBuffer,
+    pub tap_buf: CudaBuffer,
+    pub tmp_tap: CudaBuffer,
+    pub ple_pinned: CudaPinnedBuf,
+    pub scb_pinned: CudaPinnedBuf,
+    pub ple_history: NgramHistory,
+    pub total_vram_bytes: usize,
+}
+
+impl Qwen4State {
+    pub fn allocate(
+        ctx: &Arc<CudaDriverContext>,
+        stream: &CudaStream,
+        weights: &Qwen4Weights,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+    ) -> Result<Self, RuntimeError> {
+        let g_layers = dims.gdn_layer_count;
+        let state_elem = if opts.gdn_state.is_fp16() { 2 } else { 4 };
+        let gdn_state_stride = dims.gdn_v_heads * dims.gdn_head_dim * dims.gdn_head_dim * state_elem;
+        let gdn_scale_stride = dims.gdn_v_heads * 8 * dims.gdn_head_dim * 4;
+        let gdn_conv_stride = 3 * dims.gdn_d_tot * 2;
+        let gdn_tr_decay_stride = QWEN4_T_MAX * dims.gdn_v_heads * 4;
+        let gdn_tr_kd_stride = QWEN4_T_MAX * dims.gdn_v_heads * dims.gdn_head_dim * 4;
+        let gdn_tr_conv_stride = QWEN4_T_MAX * dims.gdn_d_tot * 2;
+
+        let gdn_state_arena = ctx.alloc(g_layers * gdn_state_stride)?;
+        let gdn_state_scale = ctx.alloc(g_layers * gdn_scale_stride)?;
+        let gdn_conv_states = ctx.alloc(g_layers * gdn_conv_stride)?;
+        let gdn_trace_decay = ctx.alloc(g_layers * gdn_tr_decay_stride)?;
+        let gdn_trace_k = ctx.alloc(g_layers * gdn_tr_kd_stride)?;
+        let gdn_trace_delta = ctx.alloc(g_layers * gdn_tr_kd_stride)?;
+        let gdn_trace_conv = ctx.alloc(g_layers * gdn_tr_conv_stride)?;
+        let gdn_layer_table = ctx.alloc(g_layers * 7 * 8)?;
+
+        // Configure ChronoState-L2 persisting L2 cache window sized cleanly to hardware/RTX5090 budget.
+        let l2_cap_bytes = opts.l2_cap_mb * 1024 * 1024;
+        let pin_bytes = gdn_state_arena
+            .bytes
+            .min(ctx.info.persisting_l2_max_bytes)
+            .min(l2_cap_bytes);
+        if pin_bytes > 0 {
+            ctx.set_persisting_l2_cache_size(pin_bytes)?;
+            stream.set_l2_persisting_window(gdn_state_arena.dev_ptr(), pin_bytes, 1.0)?;
+        }
+
+        let mut table_host = vec![0u64; g_layers * 7];
+        for l in 0..g_layers {
+            let base = l * 7;
+            table_host[base] = gdn_state_arena.slice_ptr(l * gdn_state_stride);
+            table_host[base + 1] = gdn_state_scale.slice_ptr(l * gdn_scale_stride);
+            table_host[base + 2] = gdn_trace_decay.slice_ptr(l * gdn_tr_decay_stride);
+            table_host[base + 3] = gdn_trace_k.slice_ptr(l * gdn_tr_kd_stride);
+            table_host[base + 4] = gdn_trace_delta.slice_ptr(l * gdn_tr_kd_stride);
+            table_host[base + 5] = gdn_conv_states.slice_ptr(l * gdn_conv_stride);
+            table_host[base + 6] = gdn_trace_conv.slice_ptr(l * gdn_tr_conv_stride);
+        }
+        gdn_layer_table.htod_async(&table_host, stream)?;
+
+        let sh_dim = dims.hc_count * dims.hidden_size;
+        let q_layers = dims.qsa_layer_count;
+        let kv_elem = if opts.kv_cache.is_int8() { 1 } else { 2 };
+        let kv_bytes = opts.max_seq_len * dims.num_kv_heads * dims.head_dim * kv_elem;
+        let kv_sc_bytes = opts.max_seq_len * dims.num_kv_heads * 4;
+        let max_blocks = opts.max_seq_len.div_ceil(dims.idx_compress_ratio).max(1);
+        let raw_ik_bytes = opts.max_seq_len * dims.idx_head_dim * 2;
+        let pooled_k_bytes = max_blocks * dims.idx_head_dim * 4;
+
+        let mut qsa_kv_k = Vec::with_capacity(q_layers);
+        let mut qsa_kv_v = Vec::with_capacity(q_layers);
+        let mut qsa_kv_scale_k = Vec::with_capacity(q_layers);
+        let mut qsa_kv_scale_v = Vec::with_capacity(q_layers);
+        let mut qsa_raw_ik = Vec::with_capacity(q_layers);
+        let mut qsa_pooled_k = Vec::with_capacity(q_layers);
+        for _ in 0..q_layers {
+            qsa_kv_k.push(ctx.alloc(kv_bytes)?);
+            qsa_kv_v.push(ctx.alloc(kv_bytes)?);
+            qsa_kv_scale_k.push(ctx.alloc(kv_sc_bytes.max(16))?);
+            qsa_kv_scale_v.push(ctx.alloc(kv_sc_bytes.max(16))?);
+            qsa_raw_ik.push(ctx.alloc(raw_ik_bytes)?);
+            qsa_pooled_k.push(ctx.alloc(pooled_k_bytes)?);
+        }
+
+        let max_unique = QWEN4_T_MAX * dims.top_k;
+        let split_elems = QWEN4_T_MAX * dims.num_heads * QWEN4_QSA_SPLITS;
+        let ple_pinned = ctx.alloc_pinned(QWEN4_T_MAX * PLE_TOKEN_BYTES)?;
+        let scb_pinned = ctx.alloc_pinned(64 * 4)?;
+
+        let mut st = Self {
+            gdn_state_arena,
+            gdn_state_scale,
+            gdn_conv_states,
+            gdn_trace_decay,
+            gdn_trace_k,
+            gdn_trace_delta,
+            gdn_trace_conv,
+            gdn_layer_table,
+            gdn_state_stride,
+            gdn_scale_stride,
+            gdn_conv_stride,
+            gdn_tr_decay_stride,
+            gdn_tr_kd_stride,
+            gdn_tr_conv_stride,
+            ple_conv_state: ctx.alloc(9 * sh_dim * 2)?,
+            ple_fp8_dev: ctx.alloc(QWEN4_T_MAX * PLE_TOKEN_BYTES)?,
+            ple_bf16_dev: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
+            ple_k_dev: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
+            ple_v_dev: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
+            ple_u_dev: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
+            ple_c_dev: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
+            qsa_kv_k,
+            qsa_kv_v,
+            qsa_kv_scale_k,
+            qsa_kv_scale_v,
+            qsa_raw_ik,
+            qsa_pooled_k,
+            qsa_scores: ctx.alloc(QWEN4_T_MAX * max_blocks * 4)?,
+            qsa_sel_blocks: ctx.alloc(QWEN4_T_MAX * 512 * 4)?,
+            qsa_sel_counts: ctx.alloc(QWEN4_T_MAX * 4)?,
+            qsa_splitk_o: ctx.alloc(split_elems * dims.head_dim * 4)?,
+            qsa_splitk_m: ctx.alloc(split_elems * 4)?,
+            qsa_splitk_l: ctx.alloc(split_elems * 4)?,
+            max_blocks,
+            tok_ids_dev: ctx.alloc(QWEN4_T_MAX * 4)?,
+            r: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
+            xn: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
+            gr_r: ctx.alloc(QWEN4_T_MAX * dims.hc_lowrank * 2)?,
+            gr_inj: ctx.alloc(QWEN4_T_MAX * dims.hc_count * 4)?,
+            x: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
+            qkv: ctx.alloc(QWEN4_T_MAX * dims.gdn_d_tot * 2)?,
+            z: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * dims.gdn_head_dim * 2)?,
+            g_a: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * 2)?,
+            g_b: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * 2)?,
+            g_out: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * 4)?,
+            beta_out: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * 4)?,
+            gdn_y: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * dims.gdn_head_dim * 2)?,
+            q_gate: ctx.alloc(QWEN4_T_MAX * dims.num_heads * dims.head_dim * 2 * 2)?,
+            k_in: ctx.alloc(QWEN4_T_MAX * dims.num_kv_heads * dims.head_dim * 2)?,
+            v_in: ctx.alloc(QWEN4_T_MAX * dims.num_kv_heads * dims.head_dim * 2)?,
+            iqk: ctx.alloc(
+                QWEN4_T_MAX * (dims.idx_q_heads + dims.idx_kv_heads) * dims.idx_head_dim * 2,
+            )?,
+            q_rot: ctx.alloc(QWEN4_T_MAX * dims.num_heads * dims.head_dim * 2)?,
+            gate_buf: ctx.alloc(QWEN4_T_MAX * dims.num_heads * dims.head_dim * 2)?,
+            iq_rot: ctx.alloc(QWEN4_T_MAX * dims.idx_q_heads * dims.idx_head_dim * 2)?,
+            qsa_y: ctx.alloc(QWEN4_T_MAX * dims.num_heads * dims.head_dim * 2)?,
+            router_logits: ctx.alloc(QWEN4_T_MAX * dims.num_experts * 4)?,
+            topk_ids: ctx.alloc(QWEN4_T_MAX * dims.top_k * 4)?,
+            topk_weights: ctx.alloc(QWEN4_T_MAX * dims.top_k * 4)?,
+            shared_scale: ctx.alloc(QWEN4_T_MAX * 4)?,
+            uniq_ids: ctx.alloc(max_unique * 4)?,
+            tok_mask: ctx.alloc(max_unique * 4)?,
+            tok_weights: ctx.alloc(max_unique * QWEN4_T_MAX * 4)?,
+            tok_kslots: ctx.alloc(max_unique * QWEN4_T_MAX * 4)?,
+            uniq_count: ctx.alloc(4)?,
+            moe_h: ctx.alloc(max_unique * QWEN4_T_MAX * dims.moe_inter * 2)?,
+            shared_h: ctx.alloc(QWEN4_T_MAX * dims.shared_inter * 2)?,
+            shared_y: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
+            y_accum: ctx.alloc(QWEN4_T_MAX * dims.top_k * dims.hidden_size * 4)?,
+            final_h: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
+            h_norm: ctx.alloc(QWEN4_T_MAX * 4)?,
+            h_sketch: ctx.alloc(QWEN4_T_MAX * 16 * 4)?,
+            best_packed: ctx.alloc(QWEN4_T_MAX * 8)?,
+            surv_clusters: ctx.alloc(QWEN4_T_MAX * (weights.hypercone.n_clusters as usize) * 4)?,
+            surv_counts: ctx.alloc(QWEN4_T_MAX * 4)?,
+            target_argmax: ctx.alloc(QWEN4_T_MAX * 4)?,
+            emitted_tokens: ctx.alloc(QWEN4_T_MAX * 4)?,
+            scb_accept: ctx.alloc(4)?,
+            scb_next_tok: ctx.alloc(4)?,
+            scb_pos: ctx.alloc(4)?,
+            tap_buf: ctx.alloc(QWEN4_T_MAX * 5 * dims.hidden_size * 2)?,
+            tmp_tap: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
+            ple_pinned,
+            scb_pinned,
+            ple_history: NgramHistory::new(dims.eos_token_id as i32),
+            total_vram_bytes: 0,
+        };
+        st.total_vram_bytes = st.sum_bytes();
+        st.reset(ctx, stream, dims)?;
+        stream.sync()?;
+        Ok(st)
+    }
+
+    fn sum_bytes(&self) -> usize {
+        let mut total = self.gdn_state_arena.bytes
+            + self.gdn_state_scale.bytes
+            + self.gdn_conv_states.bytes
+            + self.gdn_trace_decay.bytes
+            + self.gdn_trace_k.bytes
+            + self.gdn_trace_delta.bytes
+            + self.gdn_trace_conv.bytes
+            + self.gdn_layer_table.bytes
+            + self.ple_conv_state.bytes
+            + self.ple_fp8_dev.bytes
+            + self.ple_bf16_dev.bytes
+            + self.ple_k_dev.bytes
+            + self.ple_v_dev.bytes
+            + self.ple_u_dev.bytes
+            + self.ple_c_dev.bytes
+            + self.qsa_scores.bytes
+            + self.qsa_sel_blocks.bytes
+            + self.qsa_sel_counts.bytes
+            + self.qsa_splitk_o.bytes
+            + self.qsa_splitk_m.bytes
+            + self.qsa_splitk_l.bytes
+            + self.tok_ids_dev.bytes
+            + self.r.bytes
+            + self.xn.bytes
+            + self.gr_r.bytes
+            + self.gr_inj.bytes
+            + self.x.bytes
+            + self.qkv.bytes
+            + self.z.bytes
+            + self.g_a.bytes
+            + self.g_b.bytes
+            + self.g_out.bytes
+            + self.beta_out.bytes
+            + self.gdn_y.bytes
+            + self.q_gate.bytes
+            + self.k_in.bytes
+            + self.v_in.bytes
+            + self.iqk.bytes
+            + self.q_rot.bytes
+            + self.gate_buf.bytes
+            + self.iq_rot.bytes
+            + self.qsa_y.bytes
+            + self.router_logits.bytes
+            + self.topk_ids.bytes
+            + self.topk_weights.bytes
+            + self.shared_scale.bytes
+            + self.uniq_ids.bytes
+            + self.tok_mask.bytes
+            + self.tok_weights.bytes
+            + self.tok_kslots.bytes
+            + self.uniq_count.bytes
+            + self.moe_h.bytes
+            + self.shared_h.bytes
+            + self.shared_y.bytes
+            + self.y_accum.bytes
+            + self.final_h.bytes
+            + self.h_norm.bytes
+            + self.h_sketch.bytes
+            + self.best_packed.bytes
+            + self.surv_clusters.bytes
+            + self.surv_counts.bytes
+            + self.target_argmax.bytes
+            + self.emitted_tokens.bytes
+            + self.scb_accept.bytes
+            + self.scb_next_tok.bytes
+            + self.scb_pos.bytes
+            + self.tap_buf.bytes
+            + self.tmp_tap.bytes;
+        for b in self
+            .qsa_kv_k
+            .iter()
+            .chain(&self.qsa_kv_v)
+            .chain(&self.qsa_kv_scale_k)
+            .chain(&self.qsa_kv_scale_v)
+            .chain(&self.qsa_raw_ik)
+            .chain(&self.qsa_pooled_k)
+        {
+            total += b.bytes;
+        }
+        total
+    }
+
+    pub fn reset(
+        &mut self,
+        _ctx: &CudaDriverContext,
+        stream: &CudaStream,
+        dims: &Qwen4Dims,
+    ) -> Result<(), RuntimeError> {
+        self.ple_history = NgramHistory::new(dims.eos_token_id as i32);
+        self.gdn_state_arena
+            .memset_zero_async(self.gdn_state_arena.bytes, stream)?;
+        let ones = vec![1.0f32; self.gdn_state_scale.bytes / 4];
+        self.gdn_state_scale.htod_async(&ones, stream)?;
+        stream.sync()?;
+        self.gdn_conv_states
+            .memset_zero_async(self.gdn_conv_states.bytes, stream)?;
+        self.ple_conv_state
+            .memset_zero_async(self.ple_conv_state.bytes, stream)?;
+        self.y_accum.memset_zero_async(self.y_accum.bytes, stream)?;
+        self.scb_accept.memset_zero_async(4, stream)?;
+        self.scb_next_tok.memset_zero_async(4, stream)?;
+        self.scb_pos.memset_zero_async(4, stream)?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_linear(
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    mat: &QuantLinear,
+    x: u64,
+    out: u64,
+    aux: u64,
+    x_streams: u64,
+    t_count: usize,
+    epi: LinearEpilogue,
+    pdl: bool,
+) -> Result<(), RuntimeError> {
+    let t_u = t_count as u32;
+    match mat {
+        QuantLinear::Bf16 { w, rows, cols } => {
+            if t_count != 1 || epi != LinearEpilogue::StoreBf16 {
+                return Err(RuntimeError::InvalidArgument(
+                    "BF16 linear only supported for T=1 StoreBf16".into(),
+                ));
+            }
+            let mut xp = x;
+            let mut wp = w.dev_ptr();
+            let mut yp = out;
+            let mut n_u = *rows;
+            let mut c_u = *cols;
+            let gx = n_u.div_ceil(8);
+            let smem = c_u * 4;
+            let mut params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(wp).cast(),
+                std::ptr::addr_of_mut!(yp).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+            ];
+            // SAFETY: gemv_bf16_t1_bf16 matches cols * 4 SMEM and out[rows] BF16.
+            unsafe {
+                kernels.gemv_bf16_t1_bf16.launch(
+                    (gx, 1, 1),
+                    (128, 1, 1),
+                    smem,
+                    stream,
+                    pdl,
+                    &mut params,
+                )?;
+            }
+        }
+        QuantLinear::Fp8 {
+            w,
+            scales,
+            rows,
+            cols,
+        } => {
+            let mut xp = x;
+            let mut wp = w.dev_ptr();
+            let mut sp = scales.dev_ptr();
+            let mut op = out;
+            let mut ap = aux;
+            let mut xs = x_streams;
+            let mut n_u = *rows;
+            let mut c_u = *cols;
+            if t_count == 1 {
+                let func = match epi {
+                    LinearEpilogue::StoreBf16 => &kernels.gemv_fp8_t1_bf16,
+                    LinearEpilogue::StoreF32 => &kernels.gemv_fp8_t1_f32,
+                    LinearEpilogue::GrScatterAdd => &kernels.gemv_fp8_t1_gr_scatter,
+                    LinearEpilogue::SharedScaleAdd => &kernels.gemv_fp8_t1_shared_add,
+                    LinearEpilogue::SwiGluPair => &kernels.gemv_fp8_t1_swiglu,
+                };
+                let gx = n_u.div_ceil(if epi == LinearEpilogue::SwiGluPair { 4 } else { 8 });
+                let smem = c_u * 4;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                ];
+                // SAFETY: gemv_fp8_t1_* matches cols * 4 SMEM and validated PTX param layout.
+                unsafe {
+                    func.launch((gx, 1, 1), (128, 1, 1), smem, stream, pdl, &mut params)?;
+                }
+            } else {
+                let func = match epi {
+                    LinearEpilogue::StoreBf16 => &kernels.linear_fp8_bf16,
+                    LinearEpilogue::StoreF32 => &kernels.linear_fp8_f32,
+                    LinearEpilogue::GrScatterAdd => &kernels.linear_fp8_gr_scatter,
+                    LinearEpilogue::SharedScaleAdd => &kernels.linear_fp8_shared_add,
+                    LinearEpilogue::SwiGluPair => &kernels.linear_fp8_swiglu,
+                };
+                let mut t_reg = t_u;
+                let gx = n_u.div_ceil(4);
+                let gy = t_u.div_ceil(8);
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                ];
+                // SAFETY: linear_fp8_* matches static SMEM and batched dimensions [t_u, rows].
+                unsafe {
+                    func.launch((gx, gy, 1), (128, 1, 1), 0, stream, pdl, &mut params)?;
+                }
+            }
+        }
+        QuantLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            rows,
+            cols,
+            use_hadamard,
+        } => {
+            let mut xp = x;
+            let mut wp = packed.dev_ptr();
+            let mut sp = scales.dev_ptr();
+            let mut s2p = scale2.dev_ptr();
+            let mut op = out;
+            let mut ap = aux;
+            let mut xs = x_streams;
+            let mut n_u = *rows;
+            let mut c_u = *cols;
+            let mut had_u = *use_hadamard;
+            if t_count == 1 {
+                let func = match epi {
+                    LinearEpilogue::StoreBf16 => &kernels.gemv_nvfp4_t1_bf16,
+                    LinearEpilogue::StoreF32 => &kernels.gemv_nvfp4_t1_f32,
+                    LinearEpilogue::GrScatterAdd => &kernels.gemv_nvfp4_t1_gr_scatter,
+                    LinearEpilogue::SharedScaleAdd => &kernels.gemv_nvfp4_t1_shared_add,
+                    LinearEpilogue::SwiGluPair => &kernels.gemv_nvfp4_t1_swiglu,
+                };
+                let gx = n_u.div_ceil(if epi == LinearEpilogue::SwiGluPair { 4 } else { 8 });
+                let smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(s2p).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                ];
+                // SAFETY: gemv_nvfp4_t1 requires 16 + cols*2 + max(cols-2048,0)*4 B dynamic SMEM.
+                unsafe {
+                    func.launch((gx, 1, 1), (128, 1, 1), smem, stream, pdl, &mut params)?;
+                }
+            } else {
+                let func = match epi {
+                    LinearEpilogue::StoreBf16 => &kernels.linear_nvfp4_bf16,
+                    LinearEpilogue::StoreF32 => &kernels.linear_nvfp4_f32,
+                    LinearEpilogue::GrScatterAdd => &kernels.linear_nvfp4_gr_scatter,
+                    LinearEpilogue::SharedScaleAdd => &kernels.linear_nvfp4_shared_add,
+                    LinearEpilogue::SwiGluPair => &kernels.linear_nvfp4_swiglu,
+                };
+                let mut t_reg = t_u;
+                let gx = n_u.div_ceil(4);
+                let gy = t_u.div_ceil(8);
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(s2p).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                ];
+                // SAFETY: linear_nvfp4_* uses static SMEM and batched grid (ceil(n/4), ceil(t/8)).
+                unsafe {
+                    func.launch((gx, gy, 1), (128, 1, 1), 0, stream, pdl, &mut params)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn launch_linear_4way_nvfp4(
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    projs: [(&QuantLinear, u64); 4],
+    x: u64,
+    t_count: usize,
+    pdl: bool,
+) -> Result<bool, RuntimeError> {
+    let mut wp = [0u64; 4];
+    let mut ws = [0u64; 4];
+    let mut s2 = [0u64; 4];
+    let mut outs = [0u64; 4];
+    let mut ns = [0u32; 4];
+    let mut ends = [0u32; 4];
+    let mut cols_ref = None;
+    let mut had_ref = None;
+    let mut acc_cta = 0u32;
+    let rows_per_cta = if t_count == 1 { 8u32 } else { 4u32 };
+    for (i, &(mat, out_p)) in projs.iter().enumerate() {
+        let QuantLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            rows,
+            cols,
+            use_hadamard,
+        } = mat
+        else {
+            return Ok(false);
+        };
+        if let Some(c0) = cols_ref {
+            if c0 != *cols || had_ref != Some(*use_hadamard) {
+                return Ok(false);
+            }
+        } else {
+            cols_ref = Some(*cols);
+            had_ref = Some(*use_hadamard);
+        }
+        wp[i] = packed.dev_ptr();
+        ws[i] = scales.dev_ptr();
+        s2[i] = scale2.dev_ptr();
+        outs[i] = out_p;
+        ns[i] = *rows;
+        acc_cta += (*rows).div_ceil(rows_per_cta);
+        ends[i] = acc_cta;
+    }
+    if acc_cta == 0 {
+        return Ok(true);
+    }
+    let mut xp = x;
+    let mut c_u = cols_ref.unwrap_or(0);
+    let mut had_u = had_ref.unwrap_or(0);
+    let mut t_u = t_count as u32;
+    let [mut wp0, mut wp1, mut wp2, mut wp3] = wp;
+    let [mut ws0, mut ws1, mut ws2, mut ws3] = ws;
+    let [mut s20, mut s21, mut s22, mut s23] = s2;
+    let [mut o0, mut o1, mut o2, mut o3] = outs;
+    let [mut n0, mut n1, mut n2, mut n3] = ns;
+    let [mut e0, mut e1, mut e2, mut e3] = ends;
+    if t_count == 1 {
+        let smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+        let mut params = [
+            std::ptr::addr_of_mut!(xp).cast(),
+            std::ptr::addr_of_mut!(wp0).cast(),
+            std::ptr::addr_of_mut!(ws0).cast(),
+            std::ptr::addr_of_mut!(s20).cast(),
+            std::ptr::addr_of_mut!(o0).cast(),
+            std::ptr::addr_of_mut!(n0).cast(),
+            std::ptr::addr_of_mut!(e0).cast(),
+            std::ptr::addr_of_mut!(wp1).cast(),
+            std::ptr::addr_of_mut!(ws1).cast(),
+            std::ptr::addr_of_mut!(s21).cast(),
+            std::ptr::addr_of_mut!(o1).cast(),
+            std::ptr::addr_of_mut!(n1).cast(),
+            std::ptr::addr_of_mut!(e1).cast(),
+            std::ptr::addr_of_mut!(wp2).cast(),
+            std::ptr::addr_of_mut!(ws2).cast(),
+            std::ptr::addr_of_mut!(s22).cast(),
+            std::ptr::addr_of_mut!(o2).cast(),
+            std::ptr::addr_of_mut!(n2).cast(),
+            std::ptr::addr_of_mut!(e2).cast(),
+            std::ptr::addr_of_mut!(wp3).cast(),
+            std::ptr::addr_of_mut!(ws3).cast(),
+            std::ptr::addr_of_mut!(s23).cast(),
+            std::ptr::addr_of_mut!(o3).cast(),
+            std::ptr::addr_of_mut!(n3).cast(),
+            std::ptr::addr_of_mut!(e3).cast(),
+            std::ptr::addr_of_mut!(c_u).cast(),
+            std::ptr::addr_of_mut!(had_u).cast(),
+        ];
+        // SAFETY: linear_nvfp4_4way_t1 shares gemv_nvfp4_t1 SMEM and bounds across 4 segments.
+        unsafe {
+            kernels
+                .linear_nvfp4_4way_t1
+                .launch((acc_cta, 1, 1), (128, 1, 1), smem, stream, pdl, &mut params)?;
+        }
+    } else {
+        let mut params = [
+            std::ptr::addr_of_mut!(xp).cast(),
+            std::ptr::addr_of_mut!(wp0).cast(),
+            std::ptr::addr_of_mut!(ws0).cast(),
+            std::ptr::addr_of_mut!(s20).cast(),
+            std::ptr::addr_of_mut!(o0).cast(),
+            std::ptr::addr_of_mut!(n0).cast(),
+            std::ptr::addr_of_mut!(e0).cast(),
+            std::ptr::addr_of_mut!(wp1).cast(),
+            std::ptr::addr_of_mut!(ws1).cast(),
+            std::ptr::addr_of_mut!(s21).cast(),
+            std::ptr::addr_of_mut!(o1).cast(),
+            std::ptr::addr_of_mut!(n1).cast(),
+            std::ptr::addr_of_mut!(e1).cast(),
+            std::ptr::addr_of_mut!(wp2).cast(),
+            std::ptr::addr_of_mut!(ws2).cast(),
+            std::ptr::addr_of_mut!(s22).cast(),
+            std::ptr::addr_of_mut!(o2).cast(),
+            std::ptr::addr_of_mut!(n2).cast(),
+            std::ptr::addr_of_mut!(e2).cast(),
+            std::ptr::addr_of_mut!(wp3).cast(),
+            std::ptr::addr_of_mut!(ws3).cast(),
+            std::ptr::addr_of_mut!(s23).cast(),
+            std::ptr::addr_of_mut!(o3).cast(),
+            std::ptr::addr_of_mut!(n3).cast(),
+            std::ptr::addr_of_mut!(e3).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(c_u).cast(),
+            std::ptr::addr_of_mut!(had_u).cast(),
+        ];
+        // SAFETY: linear_nvfp4_4way_t8 uses static 8224 B SMEM across (acc_cta, ceil(t/8), 1).
+        unsafe {
+            kernels.linear_nvfp4_4way_t8.launch(
+                (acc_cta, t_u.div_ceil(8), 1),
+                (128, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut params,
+            )?;
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn launch_swiglu(
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    mat: &QuantSwiGlu,
+    x: u64,
+    out: u64,
+    t_count: usize,
+    pdl: bool,
+) -> Result<(), RuntimeError> {
+    let t_u = t_count as u32;
+    match mat {
+        QuantSwiGlu::Fp8 {
+            w,
+            scales,
+            inter,
+            cols,
+        } => {
+            let mut xp = x;
+            let mut wp = w.dev_ptr();
+            let mut sp = scales.dev_ptr();
+            let mut op = out;
+            let mut ap = 0u64;
+            let mut xs = 0u64;
+            let mut n_u = *inter;
+            let mut c_u = *cols;
+            if t_count == 1 {
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                ];
+                // SAFETY: gemv_fp8_t1_swiglu reads [2*inter, cols] FP8 pairs and writes out[inter].
+                unsafe {
+                    kernels.gemv_fp8_t1_swiglu.launch(
+                        (n_u.div_ceil(4), 1, 1),
+                        (128, 1, 1),
+                        c_u * 4,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            } else {
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                ];
+                // SAFETY: linear_fp8_swiglu writes out[t_u, inter].
+                unsafe {
+                    kernels.linear_fp8_swiglu.launch(
+                        (n_u.div_ceil(4), t_u.div_ceil(8), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            }
+        }
+        QuantSwiGlu::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            inter,
+            cols,
+            use_hadamard,
+        } => {
+            let mut xp = x;
+            let mut wp = packed.dev_ptr();
+            let mut sp = scales.dev_ptr();
+            let mut s2p = scale2.dev_ptr();
+            let mut op = out;
+            let mut ap = 0u64;
+            let mut xs = 0u64;
+            let mut n_u = *inter;
+            let mut c_u = *cols;
+            let mut had_u = *use_hadamard;
+            if t_count == 1 {
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(s2p).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                ];
+                let smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+                // SAFETY: gemv_nvfp4_t1_swiglu reads dual scale2 [sc2_gate, sc2_up] at s2p.
+                unsafe {
+                    kernels.gemv_nvfp4_t1_swiglu.launch(
+                        (n_u.div_ceil(4), 1, 1),
+                        (128, 1, 1),
+                        smem,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            } else {
+                let mut t_reg = t_u;
+                let mut params = [
+                    std::ptr::addr_of_mut!(xp).cast(),
+                    std::ptr::addr_of_mut!(wp).cast(),
+                    std::ptr::addr_of_mut!(sp).cast(),
+                    std::ptr::addr_of_mut!(s2p).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(xs).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(c_u).cast(),
+                    std::ptr::addr_of_mut!(had_u).cast(),
+                ];
+                // SAFETY: linear_nvfp4_swiglu writes out[t_u, inter].
+                unsafe {
+                    kernels.linear_nvfp4_swiglu.launch(
+                        (n_u.div_ceil(4), t_u.div_ceil(8), 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Qwen4Engine {
+    #[allow(clippy::too_many_arguments)]
+    fn record_forward_batch(
+        ctx: &CudaDriverContext,
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        weights: &Qwen4Weights,
+        state: &Qwen4State,
+        dflash: Option<&DFlash2Module>,
+        ple_store: Option<&HostPleStore>,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        t_count: usize,
+        write_in_place: bool,
+        start_pos: u32,
+        scb_pos_ptr: u64,
+        mut prof: Option<&mut Qwen4Profile>,
+    ) -> Result<(), RuntimeError> {
+        let t_u = t_count as u32;
+        let h_u = dims.hidden_size as u32;
+        let s_u = dims.hc_count as u32;
+        let sh_u = (dims.hc_count * dims.hidden_size) as u32;
+        let lr_u = dims.hc_lowrank as u32;
+        let eps_f = dims.rms_norm_eps;
+        let add_one_f = 1.0f32;
+        let w_stride_u = dims.hidden_size as u32;
+        let pdl = opts.use_pdl && ctx.info.cc_major >= 9;
+
+        let ple_scale = ple_store.map(|p| p.params().weight_scale).unwrap_or(1.0);
+        let timed = prof.is_some();
+        let make_ev = || -> Result<Option<(CudaEvent, CudaEvent)>, QuantError> {
+            if timed {
+                Ok(Some((ctx.new_event(false)?, ctx.new_event(false)?)))
+            } else {
+                Ok(None)
+            }
+        };
+        let ev_emb = make_ev()?;
+        let ev_stage0 = make_ev()?;
+        let ev_stage1 = make_ev()?;
+        if let Some((ref s, _)) = ev_emb {
+            s.record(stream)?;
+        }
+
+        let mut tok_p = state.tok_ids_dev.dev_ptr();
+        let mut emb_p = weights.embed_tokens.dev_ptr();
+        let mut r_p = state.r.dev_ptr();
+        let mut t_reg = t_u;
+        let mut h_reg = h_u;
+        let mut s_reg = s_u;
+        let mut emb_params = [
+            std::ptr::addr_of_mut!(tok_p).cast(),
+            std::ptr::addr_of_mut!(emb_p).cast(),
+            std::ptr::addr_of_mut!(r_p).cast(),
+            std::ptr::addr_of_mut!(t_reg).cast(),
+            std::ptr::addr_of_mut!(h_reg).cast(),
+            std::ptr::addr_of_mut!(s_reg).cast(),
+        ];
+        // SAFETY: tok_ids_dev holds t_u u32 IDs and R holds [t_u, 4, hidden] BF16.
+        unsafe {
+            kernels.embed_gather_4stream.launch(
+                (t_u, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut emb_params,
+            )?;
+        }
+        if let Some((ref s, ref e)) = ev_emb
+            && let Some(ref mut p) = prof
+        {
+            e.record(stream)?;
+            e.sync()?;
+            p.embed_ple_ms += s.elapsed_ms(e)? as f64;
+        }
+
+        let target_layers = dflash.map(|d| d.target_layer_ids.as_slice()).unwrap_or(&[]);
+        let n_taps = target_layers.len() as u32;
+
+        for l in 0..dims.num_layers {
+            let lw = &weights.layers[l];
+            if !opts.ple_post_mlp
+                && let Some(ref ple) = lw.ple
+            {
+                Self::launch_ple_block(
+                    stream,
+                    kernels,
+                    ple,
+                    state,
+                    ple_scale,
+                    t_count,
+                    dims,
+                    write_in_place,
+                    pdl,
+                )?;
+            }
+
+            if let Some((ref s, _)) = ev_stage0 {
+                s.record(stream)?;
+            }
+            Self::launch_gr_mix(
+                stream,
+                kernels,
+                &lw.attn_hc,
+                state,
+                t_count,
+                h_u,
+                s_u,
+                sh_u,
+                lr_u,
+                w_stride_u,
+                add_one_f,
+                eps_f,
+                true,
+            )?;
+            if let Some((ref s, ref e)) = ev_stage0
+                && let Some(ref mut p) = prof
+            {
+                e.record(stream)?;
+                e.sync()?;
+                p.gr_mix_ms += s.elapsed_ms(e)? as f64;
+            }
+
+            if let Some((ref s, _)) = ev_stage0 {
+                s.record(stream)?;
+            }
+            match &lw.attn {
+                AttnBranchWeights::Gdn(gdn) => {
+                    let g_idx = dims.gdn_index_of_layer[l].expect("gdn index");
+                    Self::launch_gdn_branch(
+                        stream,
+                        kernels,
+                        gdn,
+                        state,
+                        g_idx,
+                        dims,
+                        opts,
+                        t_count,
+                        write_in_place,
+                        pdl,
+                    )?;
+                    if let Some((ref s, ref e)) = ev_stage0
+                        && let Some(ref mut p) = prof
+                    {
+                        e.record(stream)?;
+                        e.sync()?;
+                        p.gdn_ms += s.elapsed_ms(e)? as f64;
+                    }
+                }
+                AttnBranchWeights::Qsa(qsa) => {
+                    let q_idx = dims.qsa_index_of_layer[l].expect("qsa index");
+                    Self::launch_qsa_branch(
+                        stream,
+                        kernels,
+                        qsa,
+                        weights,
+                        state,
+                        q_idx,
+                        dims,
+                        opts,
+                        t_count,
+                        start_pos,
+                        scb_pos_ptr,
+                        pdl,
+                    )?;
+                    if let Some((ref s, ref e)) = ev_stage0
+                        && let Some(ref mut p) = prof
+                    {
+                        e.record(stream)?;
+                        e.sync()?;
+                        p.qsa_ms += s.elapsed_ms(e)? as f64;
+                    }
+                }
+            }
+
+            if let Some((ref s, _)) = ev_stage0 {
+                s.record(stream)?;
+            }
+            Self::launch_gr_mix(
+                stream,
+                kernels,
+                &lw.mlp_hc,
+                state,
+                t_count,
+                h_u,
+                s_u,
+                sh_u,
+                lr_u,
+                w_stride_u,
+                add_one_f,
+                eps_f,
+                true,
+            )?;
+            if let Some((ref s, ref e)) = ev_stage0
+                && let Some(ref mut p) = prof
+            {
+                e.record(stream)?;
+                e.sync()?;
+                p.gr_mix_ms += s.elapsed_ms(e)? as f64;
+            }
+
+            if let Some((ref s, _)) = ev_stage1 {
+                s.record(stream)?;
+            }
+            Self::launch_moe_branch(stream, kernels, &lw.moe, state, dims, opts, t_count, pdl)?;
+            if let Some((ref s, ref e)) = ev_stage1
+                && let Some(ref mut p) = prof
+            {
+                e.record(stream)?;
+                e.sync()?;
+                p.moe_ms += s.elapsed_ms(e)? as f64;
+            }
+
+            if opts.ple_post_mlp
+                && let Some(ref ple) = lw.ple
+            {
+                Self::launch_ple_block(
+                    stream,
+                    kernels,
+                    ple,
+                    state,
+                    ple_scale,
+                    t_count,
+                    dims,
+                    write_in_place,
+                    pdl,
+                )?;
+            }
+
+            if let Some(tap_idx) = target_layers.iter().position(|&tl| tl == l) {
+                let mut tap_scale = opts.dflash_tap_scale;
+                let mut tmp_p = state.tmp_tap.dev_ptr();
+                let mut col_p = [
+                    std::ptr::addr_of_mut!(r_p).cast(),
+                    std::ptr::addr_of_mut!(tmp_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(h_reg).cast(),
+                    std::ptr::addr_of_mut!(s_reg).cast(),
+                    std::ptr::addr_of_mut!(tap_scale).cast(),
+                ];
+                // SAFETY: gr_collapse_streams reduces R[t_u, 4, h_u] into tmp_tap[t_u, h_u].
+                unsafe {
+                    kernels.gr_collapse_streams.launch(
+                        (h_u.div_ceil(256), t_u, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut col_p,
+                    )?;
+                }
+
+                let mut tap_p = state.tap_buf.dev_ptr();
+                let mut tap_i_u = tap_idx as u32;
+                let mut ntaps_u = n_taps;
+                let mut cap_params = [
+                    std::ptr::addr_of_mut!(tmp_p).cast(),
+                    std::ptr::addr_of_mut!(tap_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(tap_i_u).cast(),
+                    std::ptr::addr_of_mut!(ntaps_u).cast(),
+                    std::ptr::addr_of_mut!(h_reg).cast(),
+                ];
+                // SAFETY: dflash_capture_tap stores BF16 pairs into tap_buf[t, tap_idx, h_dim].
+                unsafe {
+                    kernels.dflash_capture_tap.launch(
+                        (h_u.div_ceil(512), t_u, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut cap_params,
+                    )?;
+                }
+            }
+        }
+
+        Self::launch_gr_mix(
+            stream,
+            kernels,
+            &weights.final_mixer,
+            state,
+            t_count,
+            h_u,
+            s_u,
+            sh_u,
+            lr_u,
+            w_stride_u,
+            add_one_f,
+            eps_f,
+            false,
+        )?;
+
+        if let Some((ref s, _)) = ev_stage0 {
+            s.record(stream)?;
+        }
+        Self::launch_lm_head(stream, kernels, weights, state, dims, opts, t_count)?;
+        if let Some((ref s, ref e)) = ev_stage0
+            && let Some(ref mut p) = prof
+        {
+            e.record(stream)?;
+            e.sync()?;
+            p.lm_head_ms += s.elapsed_ms(e)? as f64;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gr_mix(
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        hc: &crate::qwen4::weights::GrMixerWeights,
+        state: &Qwen4State,
+        t_count: usize,
+        mut h_u: u32,
+        mut s_u: u32,
+        mut sh_u: u32,
+        mut lr_u: u32,
+        mut w_stride_u: u32,
+        mut add_one_f: f32,
+        mut eps_f: f32,
+        with_inject: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut r_p = state.r.dev_ptr();
+        let mut hn_p = hc.hc_norm.dev_ptr();
+        let mut xn_p = state.xn.dev_ptr();
+        let mut t_reg = t_count as u32;
+        let mut norm_params = [
+            std::ptr::addr_of_mut!(r_p).cast(),
+            std::ptr::addr_of_mut!(hn_p).cast(),
+            std::ptr::addr_of_mut!(xn_p).cast(),
+            std::ptr::addr_of_mut!(t_reg).cast(),
+            std::ptr::addr_of_mut!(h_u).cast(),
+            std::ptr::addr_of_mut!(s_u).cast(),
+            std::ptr::addr_of_mut!(w_stride_u).cast(),
+            std::ptr::addr_of_mut!(add_one_f).cast(),
+            std::ptr::addr_of_mut!(eps_f).cast(),
+        ];
+        // SAFETY: gr_norm_grouped normalizes R[t_reg, s_u, h_u] -> xn.
+        unsafe {
+            kernels.gr_norm_grouped.launch(
+                (t_reg * s_u, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut norm_params,
+            )?;
+        }
+
+        let mut gr_r_p = state.gr_r.dev_ptr();
+        let mut gr_i_p = state.gr_inj.dev_ptr();
+        let down_rows = if with_inject { lr_u + s_u } else { lr_u };
+        match &hc.down_w {
+            crate::qwen4::weights::GrMatrix::Bf16(dw) => {
+                let mut dw_p = dw.dev_ptr();
+                let mut iw_p = hc
+                    .inj_w
+                    .as_ref()
+                    .map(CudaBuffer::dev_ptr)
+                    .unwrap_or_else(|| dw.dev_ptr());
+                let mut down_params = [
+                    std::ptr::addr_of_mut!(xn_p).cast(),
+                    std::ptr::addr_of_mut!(dw_p).cast(),
+                    std::ptr::addr_of_mut!(iw_p).cast(),
+                    std::ptr::addr_of_mut!(gr_r_p).cast(),
+                    std::ptr::addr_of_mut!(gr_i_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(sh_u).cast(),
+                    std::ptr::addr_of_mut!(lr_u).cast(),
+                    std::ptr::addr_of_mut!(s_u).cast(),
+                ];
+                if t_reg == 1 {
+                    // SAFETY: gr_down_silu_inject_t1 launches 8 warps/row across [0..down_rows).
+                    unsafe {
+                        kernels.gr_down_silu_inject_t1.launch(
+                            (down_rows, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut down_params,
+                        )?;
+                    }
+                } else {
+                    // SAFETY: gr_down_silu_inject_batch streams weights once per T_CHUNK=8 tile across 8 warps/row.
+                    unsafe {
+                        kernels.gr_down_silu_inject_batch.launch(
+                            (down_rows, t_reg.div_ceil(8), 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut down_params,
+                        )?;
+                    }
+                }
+            }
+            crate::qwen4::weights::GrMatrix::Fp8 { w, scales } => {
+                let mut dw_p = w.dev_ptr();
+                let mut ds_p = scales.dev_ptr();
+                let mut iw_p = hc
+                    .inj_w
+                    .as_ref()
+                    .map(CudaBuffer::dev_ptr)
+                    .unwrap_or_else(|| w.dev_ptr());
+                let mut down_params = [
+                    std::ptr::addr_of_mut!(xn_p).cast(),
+                    std::ptr::addr_of_mut!(dw_p).cast(),
+                    std::ptr::addr_of_mut!(ds_p).cast(),
+                    std::ptr::addr_of_mut!(iw_p).cast(),
+                    std::ptr::addr_of_mut!(gr_r_p).cast(),
+                    std::ptr::addr_of_mut!(gr_i_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(sh_u).cast(),
+                    std::ptr::addr_of_mut!(lr_u).cast(),
+                    std::ptr::addr_of_mut!(s_u).cast(),
+                ];
+                if t_reg == 1 {
+                    // SAFETY: gr_down_silu_inject_fp8_t1 launches 8 warps/row across [0..down_rows).
+                    unsafe {
+                        kernels.gr_down_silu_inject_fp8_t1.launch(
+                            (down_rows, 1, 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut down_params,
+                        )?;
+                    }
+                } else {
+                    // SAFETY: gr_down_silu_inject_fp8_batch streams FP8 weights once per T_CHUNK=8 tile across 8 warps/row.
+                    unsafe {
+                        kernels.gr_down_silu_inject_fp8_batch.launch(
+                            (down_rows, t_reg.div_ceil(8), 1),
+                            (256, 1, 1),
+                            0,
+                            stream,
+                            false,
+                            &mut down_params,
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let mut x_p = if with_inject {
+            state.x.dev_ptr()
+        } else {
+            state.final_h.dev_ptr()
+        };
+        match &hc.up_perm {
+            crate::qwen4::weights::GrMatrix::Bf16(up) => {
+                let mut up_p = up.dev_ptr();
+                let mut up_params = [
+                    std::ptr::addr_of_mut!(xn_p).cast(),
+                    std::ptr::addr_of_mut!(gr_r_p).cast(),
+                    std::ptr::addr_of_mut!(up_p).cast(),
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                    std::ptr::addr_of_mut!(lr_u).cast(),
+                    std::ptr::addr_of_mut!(s_u).cast(),
+                ];
+                if t_reg == 1 {
+                    let up_smem = lr_u * 4;
+                    // SAFETY: gr_up_mix_reduce_t1 uses lowrank*4 B SMEM and emits single-token output.
+                    unsafe {
+                        kernels.gr_up_mix_reduce_t1.launch(
+                            (h_u.div_ceil(4), 1, 1),
+                            (128, 1, 1),
+                            up_smem,
+                            stream,
+                            false,
+                            &mut up_params,
+                        )?;
+                    }
+                } else {
+                    let up_smem = t_reg.min(8) * lr_u * 4;
+                    // SAFETY: gr_up_mix_reduce_batch uses min(t_reg, 8) * lowrank * 4 B SMEM cleanly across CHUNK=8.
+                    unsafe {
+                        kernels.gr_up_mix_reduce_batch.launch(
+                            (h_u.div_ceil(4), t_reg.div_ceil(8), 1),
+                            (128, 1, 1),
+                            up_smem,
+                            stream,
+                            false,
+                            &mut up_params,
+                        )?;
+                    }
+                }
+            }
+            crate::qwen4::weights::GrMatrix::Fp8 { w, scales } => {
+                let mut up_p = w.dev_ptr();
+                let mut us_p = scales.dev_ptr();
+                let mut up_params = [
+                    std::ptr::addr_of_mut!(xn_p).cast(),
+                    std::ptr::addr_of_mut!(gr_r_p).cast(),
+                    std::ptr::addr_of_mut!(up_p).cast(),
+                    std::ptr::addr_of_mut!(us_p).cast(),
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                    std::ptr::addr_of_mut!(lr_u).cast(),
+                    std::ptr::addr_of_mut!(s_u).cast(),
+                ];
+                if t_reg == 1 {
+                    let up_smem = lr_u * 4;
+                    // SAFETY: gr_up_mix_reduce_fp8_t1 uses lowrank*4 B SMEM and emits single-token output.
+                    unsafe {
+                        kernels.gr_up_mix_reduce_fp8_t1.launch(
+                            (h_u.div_ceil(4), 1, 1),
+                            (128, 1, 1),
+                            up_smem,
+                            stream,
+                            false,
+                            &mut up_params,
+                        )?;
+                    }
+                } else {
+                    let up_smem = t_reg.min(8) * lr_u * 4;
+                    // SAFETY: gr_up_mix_reduce_fp8_batch uses min(t_reg, 8) * lowrank * 4 B SMEM cleanly across CHUNK=8.
+                    unsafe {
+                        kernels.gr_up_mix_reduce_fp8_batch.launch(
+                            (h_u.div_ceil(4), t_reg.div_ceil(8), 1),
+                            (128, 1, 1),
+                            up_smem,
+                            stream,
+                            false,
+                            &mut up_params,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_ple_block(
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        ple: &crate::qwen4::weights::PleWeights,
+        state: &Qwen4State,
+        mut weight_scale: f32,
+        t_count: usize,
+        dims: &Qwen4Dims,
+        write_state: bool,
+        pdl: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut t_u = t_count as u32;
+        let mut h_u = dims.hidden_size as u32;
+        let mut s_u = dims.hc_count as u32;
+        let mut sh_u = h_u * s_u;
+        let mut total_elems = t_u * h_u;
+        let mut fp8_p = state.ple_fp8_dev.dev_ptr();
+        let mut bf16_p = state.ple_bf16_dev.dev_ptr();
+        let mut dq_params = [
+            std::ptr::addr_of_mut!(fp8_p).cast(),
+            std::ptr::addr_of_mut!(bf16_p).cast(),
+            std::ptr::addr_of_mut!(total_elems).cast(),
+            std::ptr::addr_of_mut!(weight_scale).cast(),
+        ];
+        // SAFETY: ple_fp8_dev and ple_bf16_dev hold t_u * h_u elements.
+        unsafe {
+            kernels.ple_dequant_fp8.launch(
+                (total_elems.div_ceil(1024), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut dq_params,
+            )?;
+        }
+
+        launch_linear(
+            stream,
+            kernels,
+            &ple.key_proj,
+            bf16_p,
+            state.ple_k_dev.dev_ptr(),
+            0,
+            0,
+            t_count,
+            LinearEpilogue::StoreBf16,
+            pdl,
+        )?;
+        launch_linear(
+            stream,
+            kernels,
+            &ple.value_proj,
+            bf16_p,
+            state.ple_v_dev.dev_ptr(),
+            0,
+            0,
+            t_count,
+            LinearEpilogue::StoreBf16,
+            pdl,
+        )?;
+
+        let mut r_p = state.r.dev_ptr();
+        let mut kp_p = state.ple_k_dev.dev_ptr();
+        let mut vp_p = state.ple_v_dev.dev_ptr();
+        let mut nk_p = ple.norm_key_p1.dev_ptr();
+        let mut nq_p = ple.norm_query_p1.dev_ptr();
+        let mut nc_p = ple.norm_conv_p1.dev_ptr();
+        let mut u_p = state.ple_u_dev.dev_ptr();
+        let mut c_p = state.ple_c_dev.dev_ptr();
+        let mut eps_f = dims.rms_norm_eps;
+        let mut gv_params = [
+            std::ptr::addr_of_mut!(r_p).cast(),
+            std::ptr::addr_of_mut!(kp_p).cast(),
+            std::ptr::addr_of_mut!(vp_p).cast(),
+            std::ptr::addr_of_mut!(nk_p).cast(),
+            std::ptr::addr_of_mut!(nq_p).cast(),
+            std::ptr::addr_of_mut!(nc_p).cast(),
+            std::ptr::addr_of_mut!(u_p).cast(),
+            std::ptr::addr_of_mut!(c_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(h_u).cast(),
+            std::ptr::addr_of_mut!(s_u).cast(),
+            std::ptr::addr_of_mut!(eps_f).cast(),
+        ];
+        // SAFETY: ple_gate_gv_conv_norm sizes match sh_u and pre-offset norms.
+        unsafe {
+            kernels.ple_gate_gv_conv_norm.launch(
+                (t_u * s_u, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut gv_params,
+            )?;
+        }
+
+        let mut cw_p = ple.conv_w.dev_ptr();
+        let mut cs_p = state.ple_conv_state.dev_ptr();
+        let mut ocs_p = state.ple_conv_state.dev_ptr();
+        let mut ws_u = u32::from(write_state);
+        let mut conv_params = [
+            std::ptr::addr_of_mut!(r_p).cast(),
+            std::ptr::addr_of_mut!(u_p).cast(),
+            std::ptr::addr_of_mut!(c_p).cast(),
+            std::ptr::addr_of_mut!(cw_p).cast(),
+            std::ptr::addr_of_mut!(cs_p).cast(),
+            std::ptr::addr_of_mut!(ocs_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(sh_u).cast(),
+            std::ptr::addr_of_mut!(ws_u).cast(),
+        ];
+        // SAFETY: ple_dilated_conv_inject updates R[t, sh_dim] and optionally 9-frame ring.
+        unsafe {
+            kernels.ple_dilated_conv_inject.launch(
+                (sh_u.div_ceil(256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut conv_params,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_gdn_branch(
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        gdn: &crate::qwen4::weights::GdnLayerWeights,
+        state: &Qwen4State,
+        g_idx: usize,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        t_count: usize,
+        write_in_place: bool,
+        pdl: bool,
+    ) -> Result<(), RuntimeError> {
+        let x_p = state.x.dev_ptr();
+        let mut qkv_p = state.qkv.dev_ptr();
+        let mut z_p = state.z.dev_ptr();
+        let mut ga_p = state.g_a.dev_ptr();
+        let mut gb_p = state.g_b.dev_ptr();
+        if !launch_linear_4way_nvfp4(
+            stream,
+            kernels,
+            [
+                (&gdn.in_proj_qkv, qkv_p),
+                (&gdn.in_proj_z, z_p),
+                (&gdn.in_proj_a, ga_p),
+                (&gdn.in_proj_b, gb_p),
+            ],
+            x_p,
+            t_count,
+            pdl,
+        )? {
+            launch_linear(
+                stream,
+                kernels,
+                &gdn.in_proj_qkv,
+                x_p,
+                qkv_p,
+                0,
+                0,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+            launch_linear(
+                stream,
+                kernels,
+                &gdn.in_proj_z,
+                x_p,
+                z_p,
+                0,
+                0,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+            launch_linear(
+                stream,
+                kernels,
+                &gdn.in_proj_a,
+                x_p,
+                ga_p,
+                0,
+                0,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+            launch_linear(
+                stream,
+                kernels,
+                &gdn.in_proj_b,
+                x_p,
+                gb_p,
+                0,
+                0,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+        }
+
+        let mut t_u = t_count as u32;
+        let mut dtot_u = dims.gdn_d_tot as u32;
+        let mut wip_u = u32::from(write_in_place);
+        let mut cw_p = gdn.conv_w.dev_ptr();
+        let mut cstate_p = state
+            .gdn_conv_states
+            .slice_ptr(g_idx * state.gdn_conv_stride);
+        let mut tr_conv_p = state
+            .gdn_trace_conv
+            .slice_ptr(g_idx * state.gdn_tr_conv_stride);
+        let mut conv_params = [
+            std::ptr::addr_of_mut!(qkv_p).cast(),
+            std::ptr::addr_of_mut!(cw_p).cast(),
+            std::ptr::addr_of_mut!(cstate_p).cast(),
+            std::ptr::addr_of_mut!(qkv_p).cast(),
+            std::ptr::addr_of_mut!(tr_conv_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(dtot_u).cast(),
+            std::ptr::addr_of_mut!(wip_u).cast(),
+        ];
+        // SAFETY: Each thread processes independent column d across t_count frames in-place safely.
+        unsafe {
+            kernels.gdn_conv4_silu.launch(
+                (dtot_u.div_ceil(256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut conv_params,
+            )?;
+        }
+
+        let mut vh_u = dims.gdn_v_heads as u32;
+        let mut qkh_u = dims.gdn_qk_heads as u32;
+        let mut dtb_p = gdn.dt_bias.dev_ptr();
+        let mut alog_p = gdn.a_log.dev_ptr();
+        let mut go_p = state.g_out.dev_ptr();
+        let mut bo_p = state.beta_out.dev_ptr();
+        let mut gate_params = [
+            std::ptr::addr_of_mut!(ga_p).cast(),
+            std::ptr::addr_of_mut!(gb_p).cast(),
+            std::ptr::addr_of_mut!(dtb_p).cast(),
+            std::ptr::addr_of_mut!(alog_p).cast(),
+            std::ptr::addr_of_mut!(go_p).cast(),
+            std::ptr::addr_of_mut!(bo_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(vh_u).cast(),
+        ];
+        // SAFETY: gdn_gating computes scalar decays [t_u, v_heads] from BF16 inputs.
+        unsafe {
+            kernels.gdn_gating.launch(
+                ((t_u * vh_u).div_ceil(256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut gate_params,
+            )?;
+        }
+
+        let mut st_p = state
+            .gdn_state_arena
+            .slice_ptr(g_idx * state.gdn_state_stride);
+        let mut sc_p = state
+            .gdn_state_scale
+            .slice_ptr(g_idx * state.gdn_scale_stride);
+        let mut gy_p = state.gdn_y.dev_ptr();
+        let mut tr_d_p = state
+            .gdn_trace_decay
+            .slice_ptr(g_idx * state.gdn_tr_decay_stride);
+        let mut tr_k_p = state.gdn_trace_k.slice_ptr(g_idx * state.gdn_tr_kd_stride);
+        let mut tr_del_p = state
+            .gdn_trace_delta
+            .slice_ptr(g_idx * state.gdn_tr_kd_stride);
+        let mut no_fork = u32::MAX;
+        let mut no_rest = u32::MAX;
+        let rec_fn = if opts.gdn_state.is_fp16() {
+            &kernels.gdn_recurrent_chronostate16
+        } else {
+            &kernels.gdn_recurrent_fp32
+        };
+        let mut rec_params = [
+            std::ptr::addr_of_mut!(qkv_p).cast(),
+            std::ptr::addr_of_mut!(go_p).cast(),
+            std::ptr::addr_of_mut!(bo_p).cast(),
+            std::ptr::addr_of_mut!(st_p).cast(),
+            std::ptr::addr_of_mut!(sc_p).cast(),
+            std::ptr::addr_of_mut!(gy_p).cast(),
+            std::ptr::addr_of_mut!(tr_d_p).cast(),
+            std::ptr::addr_of_mut!(tr_k_p).cast(),
+            std::ptr::addr_of_mut!(tr_del_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(qkh_u).cast(),
+            std::ptr::addr_of_mut!(vh_u).cast(),
+            std::ptr::addr_of_mut!(wip_u).cast(),
+            std::ptr::addr_of_mut!(no_fork).cast(),
+            std::ptr::addr_of_mut!(no_rest).cast(),
+        ];
+        // SAFETY: ChronoState-L2 Split-GDN-16 recurrence buffers match layer g_idx slice bounds.
+        unsafe {
+            rec_fn.launch((vh_u, 16, 1), (32, 1, 1), 0, stream, false, &mut rec_params)?;
+        }
+
+        let mut nw_p = gdn.norm_w.dev_ptr();
+        let mut eps_f = dims.rms_norm_eps;
+        let mut on_params = [
+            std::ptr::addr_of_mut!(gy_p).cast(),
+            std::ptr::addr_of_mut!(z_p).cast(),
+            std::ptr::addr_of_mut!(nw_p).cast(),
+            std::ptr::addr_of_mut!(gy_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(vh_u).cast(),
+            std::ptr::addr_of_mut!(eps_f).cast(),
+        ];
+        // SAFETY: gdn_out_norm_sigmoid normalizes per head CTA [128] in-place cleanly.
+        unsafe {
+            kernels.gdn_out_norm_sigmoid.launch(
+                (t_u * vh_u, 1, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                false,
+                &mut on_params,
+            )?;
+        }
+
+        let r_p = state.r.dev_ptr();
+        let inj_p = state.gr_inj.dev_ptr();
+        launch_linear(
+            stream,
+            kernels,
+            &gdn.out_proj,
+            gy_p,
+            r_p,
+            inj_p,
+            r_p,
+            t_count,
+            LinearEpilogue::GrScatterAdd,
+            pdl,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_qsa_branch(
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        qsa: &crate::qwen4::weights::QsaLayerWeights,
+        weights: &Qwen4Weights,
+        state: &Qwen4State,
+        q_idx: usize,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        t_count: usize,
+        start_pos: u32,
+        scb_pos_ptr: u64,
+        pdl: bool,
+    ) -> Result<(), RuntimeError> {
+        let x_p = state.x.dev_ptr();
+        let qg_p = state.q_gate.dev_ptr();
+        let k_p = state.k_in.dev_ptr();
+        let v_p = state.v_in.dev_ptr();
+        let iqk_p = state.iqk.dev_ptr();
+        if !launch_linear_4way_nvfp4(
+            stream,
+            kernels,
+            [
+                (&qsa.q_proj, qg_p),
+                (&qsa.k_proj, k_p),
+                (&qsa.v_proj, v_p),
+                (&qsa.index_qk_proj, iqk_p),
+            ],
+            x_p,
+            t_count,
+            pdl,
+        )? {
+            launch_linear(
+                stream,
+                kernels,
+                &qsa.q_proj,
+                x_p,
+                qg_p,
+                0,
+                0,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+            launch_linear(
+                stream,
+                kernels,
+                &qsa.k_proj,
+                x_p,
+                k_p,
+                0,
+                0,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+            launch_linear(
+                stream,
+                kernels,
+                &qsa.v_proj,
+                x_p,
+                v_p,
+                0,
+                0,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+            launch_linear(
+                stream,
+                kernels,
+                &qsa.index_qk_proj,
+                x_p,
+                iqk_p,
+                0,
+                0,
+                t_count,
+                LinearEpilogue::StoreBf16,
+                pdl,
+            )?;
+        }
+
+        let mut qg_r = qg_p;
+        let mut kin_r = k_p;
+        let mut vin_r = v_p;
+        let mut iqk_r = iqk_p;
+        let mut qnp_r = qsa.q_norm_p1.dev_ptr();
+        let mut knp_r = qsa.k_norm_p1.dev_ptr();
+        let mut iqnp_r = qsa.idx_q_norm_p1.dev_ptr();
+        let mut rope_r = weights.qsa_rope_inv_freq.dev_ptr();
+        let mut qrot_r = state.q_rot.dev_ptr();
+        let mut gate_r = state.gate_buf.dev_ptr();
+        let mut kvk_r = state.qsa_kv_k[q_idx].dev_ptr();
+        let mut kvv_r = state.qsa_kv_v[q_idx].dev_ptr();
+        let mut kvsk_r = state.qsa_kv_scale_k[q_idx].dev_ptr();
+        let mut kvsv_r = state.qsa_kv_scale_v[q_idx].dev_ptr();
+        let mut iqrot_r = state.iq_rot.dev_ptr();
+        let mut raw_ik_r = state.qsa_raw_ik[q_idx].dev_ptr();
+        let mut scb_p = scb_pos_ptr;
+        let mut t_u = t_count as u32;
+        let mut spos_u = start_pos;
+        let mut n_q_u = dims.num_heads as u32;
+        let mut n_kv_u = dims.num_kv_heads as u32;
+        let mut n_idx_u = dims.idx_q_heads as u32;
+        let mut rot_u = dims.rotary_dim as u32;
+        let mut kv_i8_u = u32::from(opts.kv_cache.is_int8());
+        let mut eps_b = dims.rms_norm_eps.to_bits();
+        let qk_grid_x = n_q_u + 2 * n_kv_u + n_idx_u + 1;
+
+        let mut qk_params = [
+            std::ptr::addr_of_mut!(qg_r).cast(),
+            std::ptr::addr_of_mut!(kin_r).cast(),
+            std::ptr::addr_of_mut!(vin_r).cast(),
+            std::ptr::addr_of_mut!(iqk_r).cast(),
+            std::ptr::addr_of_mut!(qnp_r).cast(),
+            std::ptr::addr_of_mut!(knp_r).cast(),
+            std::ptr::addr_of_mut!(iqnp_r).cast(),
+            std::ptr::addr_of_mut!(rope_r).cast(),
+            std::ptr::addr_of_mut!(qrot_r).cast(),
+            std::ptr::addr_of_mut!(gate_r).cast(),
+            std::ptr::addr_of_mut!(kvk_r).cast(),
+            std::ptr::addr_of_mut!(kvv_r).cast(),
+            std::ptr::addr_of_mut!(kvsk_r).cast(),
+            std::ptr::addr_of_mut!(kvsv_r).cast(),
+            std::ptr::addr_of_mut!(iqrot_r).cast(),
+            std::ptr::addr_of_mut!(raw_ik_r).cast(),
+            std::ptr::addr_of_mut!(scb_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(spos_u).cast(),
+            std::ptr::addr_of_mut!(n_q_u).cast(),
+            std::ptr::addr_of_mut!(n_kv_u).cast(),
+            std::ptr::addr_of_mut!(n_idx_u).cast(),
+            std::ptr::addr_of_mut!(rot_u).cast(),
+            std::ptr::addr_of_mut!(kv_i8_u).cast(),
+            std::ptr::addr_of_mut!(eps_b).cast(),
+        ];
+        // SAFETY: QSA QK norm/RoPE/KV append parameters and grid planes match PTX contract.
+        unsafe {
+            kernels.qsa_qk_norm_rope_kv_append.launch(
+                (qk_grid_x, t_u, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut qk_params,
+            )?;
+        }
+
+        let mut kln_r = qsa.idx_k_norm_p1.dev_ptr();
+        let mut pooled_r = state.qsa_pooled_k[q_idx].dev_ptr();
+        let mut scores_r = state.qsa_scores.dev_ptr();
+        let mut max_blks_u = state.max_blocks as u32;
+        let idx_gx = max_blks_u.div_ceil(4);
+        let mut idx_params = [
+            std::ptr::addr_of_mut!(raw_ik_r).cast(),
+            std::ptr::addr_of_mut!(kln_r).cast(),
+            std::ptr::addr_of_mut!(rope_r).cast(),
+            std::ptr::addr_of_mut!(pooled_r).cast(),
+            std::ptr::addr_of_mut!(iqrot_r).cast(),
+            std::ptr::addr_of_mut!(scores_r).cast(),
+            std::ptr::addr_of_mut!(scb_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(spos_u).cast(),
+            std::ptr::addr_of_mut!(n_idx_u).cast(),
+            std::ptr::addr_of_mut!(rot_u).cast(),
+            std::ptr::addr_of_mut!(max_blks_u).cast(),
+            std::ptr::addr_of_mut!(eps_b).cast(),
+        ];
+        // SAFETY: qsa_indexer_update_and_score computes block scores up to max_blocks.
+        unsafe {
+            kernels.qsa_indexer_update_and_score.launch(
+                (idx_gx, t_u, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                false,
+                &mut idx_params,
+            )?;
+        }
+
+        let mut sel_r = state.qsa_sel_blocks.dev_ptr();
+        let mut cnt_r = state.qsa_sel_counts.dev_ptr();
+        let mut top_params = [
+            std::ptr::addr_of_mut!(scores_r).cast(),
+            std::ptr::addr_of_mut!(sel_r).cast(),
+            std::ptr::addr_of_mut!(cnt_r).cast(),
+            std::ptr::addr_of_mut!(scb_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(spos_u).cast(),
+            std::ptr::addr_of_mut!(max_blks_u).cast(),
+        ];
+        // SAFETY: qsa_indexer_top512 selects <= 512 blocks per token t_u.
+        unsafe {
+            kernels.qsa_indexer_top512.launch(
+                (t_u, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut top_params,
+            )?;
+        }
+
+        let mut o_r = state.qsa_splitk_o.dev_ptr();
+        let mut m_r = state.qsa_splitk_m.dev_ptr();
+        let mut l_r = state.qsa_splitk_l.dev_ptr();
+        let mut splits_u = QWEN4_QSA_SPLITS as u32;
+        let mut attn_sc = 1.0f32 / (dims.head_dim as f32).sqrt();
+        let mut sk_params = [
+            std::ptr::addr_of_mut!(qrot_r).cast(),
+            std::ptr::addr_of_mut!(kvk_r).cast(),
+            std::ptr::addr_of_mut!(kvv_r).cast(),
+            std::ptr::addr_of_mut!(kvsk_r).cast(),
+            std::ptr::addr_of_mut!(kvsv_r).cast(),
+            std::ptr::addr_of_mut!(sel_r).cast(),
+            std::ptr::addr_of_mut!(cnt_r).cast(),
+            std::ptr::addr_of_mut!(o_r).cast(),
+            std::ptr::addr_of_mut!(m_r).cast(),
+            std::ptr::addr_of_mut!(l_r).cast(),
+            std::ptr::addr_of_mut!(scb_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(spos_u).cast(),
+            std::ptr::addr_of_mut!(n_q_u).cast(),
+            std::ptr::addr_of_mut!(n_kv_u).cast(),
+            std::ptr::addr_of_mut!(splits_u).cast(),
+            std::ptr::addr_of_mut!(kv_i8_u).cast(),
+            std::ptr::addr_of_mut!(attn_sc).cast(),
+        ];
+        // SAFETY: Split-K buffers match [t_u, n_q_u, splits_u, 256] F32 contract.
+        unsafe {
+            kernels.qsa_attention_splitk.launch(
+                (splits_u, n_q_u, t_u),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut sk_params,
+            )?;
+        }
+
+        let mut qsay_r = state.qsa_y.dev_ptr();
+        let mut merge_params = [
+            std::ptr::addr_of_mut!(o_r).cast(),
+            std::ptr::addr_of_mut!(m_r).cast(),
+            std::ptr::addr_of_mut!(l_r).cast(),
+            std::ptr::addr_of_mut!(gate_r).cast(),
+            std::ptr::addr_of_mut!(qsay_r).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(n_q_u).cast(),
+            std::ptr::addr_of_mut!(splits_u).cast(),
+        ];
+        // SAFETY: qsa_attention_merge_sigmoid writes gated BF16 output qsa_y[t_u, n_q_u, 256].
+        unsafe {
+            kernels.qsa_attention_merge_sigmoid.launch(
+                (n_q_u, t_u, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut merge_params,
+            )?;
+        }
+
+        let r_p = state.r.dev_ptr();
+        let inj_p = state.gr_inj.dev_ptr();
+        launch_linear(
+            stream,
+            kernels,
+            &qsa.o_proj,
+            qsay_r,
+            r_p,
+            inj_p,
+            r_p,
+            t_count,
+            LinearEpilogue::GrScatterAdd,
+            pdl,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_moe_branch(
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        moe: &crate::qwen4::weights::MoeLayerWeights,
+        state: &Qwen4State,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        t_count: usize,
+        pdl: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut x_p = state.x.dev_ptr();
+        let mut rl_p = state.router_logits.dev_ptr();
+        launch_linear(
+            stream,
+            kernels,
+            &moe.router_gate,
+            x_p,
+            rl_p,
+            0,
+            0,
+            t_count,
+            LinearEpilogue::StoreF32,
+            pdl,
+        )?;
+
+        let mut sgw_p = moe.shared_gate_w.dev_ptr();
+        let mut tids_p = state.topk_ids.dev_ptr();
+        let mut tw_p = state.topk_weights.dev_ptr();
+        let mut ssc_p = state.shared_scale.dev_ptr();
+        let mut t_u = t_count as u32;
+        let mut ne_u = dims.num_experts as u32;
+        let mut tk_u = dims.top_k as u32;
+        let mut h_u = dims.hidden_size as u32;
+        let mut norm_pk_u = u32::from(opts.norm_topk_prob);
+        let mut rt_params = [
+            std::ptr::addr_of_mut!(rl_p).cast(),
+            std::ptr::addr_of_mut!(x_p).cast(),
+            std::ptr::addr_of_mut!(sgw_p).cast(),
+            std::ptr::addr_of_mut!(tids_p).cast(),
+            std::ptr::addr_of_mut!(tw_p).cast(),
+            std::ptr::addr_of_mut!(ssc_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(ne_u).cast(),
+            std::ptr::addr_of_mut!(tk_u).cast(),
+            std::ptr::addr_of_mut!(h_u).cast(),
+            std::ptr::addr_of_mut!(norm_pk_u).cast(),
+        ];
+        // SAFETY: moe_route_and_shared_gate sizes match [t_u, num_experts/top_k].
+        unsafe {
+            kernels.moe_route_and_shared_gate.launch(
+                (t_u, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut rt_params,
+            )?;
+        }
+
+        launch_swiglu(
+            stream,
+            kernels,
+            &moe.shared_gate_up,
+            x_p,
+            state.shared_h.dev_ptr(),
+            t_count,
+            pdl,
+        )?;
+        launch_linear(
+            stream,
+            kernels,
+            &moe.shared_down,
+            state.shared_h.dev_ptr(),
+            state.shared_y.dev_ptr(),
+            0,
+            0,
+            t_count,
+            LinearEpilogue::StoreBf16,
+            pdl,
+        )?;
+
+        let mut inter_u = dims.moe_inter as u32;
+        let mut gup_p = moe.gate_up_packed.dev_ptr();
+        let mut gus_p = moe.gate_up_scales.dev_ptr();
+        let mut gs2_p = moe.gate_scale2.dev_ptr();
+        let mut us2_p = moe.up_scale2.dev_ptr();
+        let mut dnp_p = moe.down_packed.dev_ptr();
+        let mut dns_p = moe.down_scales.dev_ptr();
+        let mut ds2_p = moe.down_scale2.dev_ptr();
+        let mut moeh_p = state.moe_h.dev_ptr();
+        let mut yacc_p = state.y_accum.dev_ptr();
+
+        if t_count == 1 {
+            let mut up_params = [
+                std::ptr::addr_of_mut!(x_p).cast(),
+                std::ptr::addr_of_mut!(tids_p).cast(),
+                std::ptr::addr_of_mut!(gup_p).cast(),
+                std::ptr::addr_of_mut!(gus_p).cast(),
+                std::ptr::addr_of_mut!(gs2_p).cast(),
+                std::ptr::addr_of_mut!(us2_p).cast(),
+                std::ptr::addr_of_mut!(moeh_p).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+                std::ptr::addr_of_mut!(inter_u).cast(),
+            ];
+            // SAFETY: moe_up_swiglu_nvfp4_t1 processes 4 rows/CTA with SMEM = hidden_size * 2 bytes.
+            unsafe {
+                kernels.moe_up_swiglu_nvfp4_t1.launch(
+                    (inter_u.div_ceil(4), tk_u, 1),
+                    (128, 1, 1),
+                    h_u * 2,
+                    stream,
+                    false,
+                    &mut up_params,
+                )?;
+            }
+            let mut dn_params = [
+                std::ptr::addr_of_mut!(moeh_p).cast(),
+                std::ptr::addr_of_mut!(tids_p).cast(),
+                std::ptr::addr_of_mut!(tw_p).cast(),
+                std::ptr::addr_of_mut!(dnp_p).cast(),
+                std::ptr::addr_of_mut!(dns_p).cast(),
+                std::ptr::addr_of_mut!(ds2_p).cast(),
+                std::ptr::addr_of_mut!(yacc_p).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+                std::ptr::addr_of_mut!(inter_u).cast(),
+            ];
+            // SAFETY: moe_down_combine_nvfp4_t1 processes 8 rows/CTA with SMEM = inter_dim * 2 bytes.
+            unsafe {
+                kernels.moe_down_combine_nvfp4_t1.launch(
+                    (h_u.div_ceil(8), tk_u, 1),
+                    (128, 1, 1),
+                    inter_u * 2,
+                    stream,
+                    false,
+                    &mut dn_params,
+                )?;
+            }
+        } else {
+            let mut uid_p = state.uniq_ids.dev_ptr();
+            let mut tmask_p = state.tok_mask.dev_ptr();
+            let mut uwt_p = state.tok_weights.dev_ptr();
+            let mut uks_p = state.tok_kslots.dev_ptr();
+            let mut ucnt_p = state.uniq_count.dev_ptr();
+            let mut cmp_params = [
+                std::ptr::addr_of_mut!(tids_p).cast(),
+                std::ptr::addr_of_mut!(tw_p).cast(),
+                std::ptr::addr_of_mut!(uid_p).cast(),
+                std::ptr::addr_of_mut!(tmask_p).cast(),
+                std::ptr::addr_of_mut!(uwt_p).cast(),
+                std::ptr::addr_of_mut!(uks_p).cast(),
+                std::ptr::addr_of_mut!(ucnt_p).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(tk_u).cast(),
+                std::ptr::addr_of_mut!(ne_u).cast(),
+            ];
+            // SAFETY: moe_compact_unique reduces [t_u, top_k] into unique expert arrays.
+            unsafe {
+                kernels.moe_compact_unique.launch(
+                    (1, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    false,
+                    &mut cmp_params,
+                )?;
+            }
+            let max_u = t_u * tk_u;
+            let mut up_params = [
+                std::ptr::addr_of_mut!(x_p).cast(),
+                std::ptr::addr_of_mut!(uid_p).cast(),
+                std::ptr::addr_of_mut!(tmask_p).cast(),
+                std::ptr::addr_of_mut!(ucnt_p).cast(),
+                std::ptr::addr_of_mut!(gup_p).cast(),
+                std::ptr::addr_of_mut!(gus_p).cast(),
+                std::ptr::addr_of_mut!(gs2_p).cast(),
+                std::ptr::addr_of_mut!(us2_p).cast(),
+                std::ptr::addr_of_mut!(moeh_p).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+                std::ptr::addr_of_mut!(inter_u).cast(),
+            ];
+            // SAFETY: moe_up_swiglu_nvfp4_dedup stages K_SLICE=512 (8192 B) or MonoSlot (h_u * 2 B).
+            unsafe {
+                kernels.moe_up_swiglu_nvfp4_dedup.launch(
+                    (inter_u.div_ceil(4), max_u, 1),
+                    (128, 1, 1),
+                    8192.max(h_u * 2),
+                    stream,
+                    false,
+                    &mut up_params,
+                )?;
+            }
+            let mut dn_params = [
+                std::ptr::addr_of_mut!(moeh_p).cast(),
+                std::ptr::addr_of_mut!(uid_p).cast(),
+                std::ptr::addr_of_mut!(tmask_p).cast(),
+                std::ptr::addr_of_mut!(uwt_p).cast(),
+                std::ptr::addr_of_mut!(uks_p).cast(),
+                std::ptr::addr_of_mut!(ucnt_p).cast(),
+                std::ptr::addr_of_mut!(dnp_p).cast(),
+                std::ptr::addr_of_mut!(dns_p).cast(),
+                std::ptr::addr_of_mut!(ds2_p).cast(),
+                std::ptr::addr_of_mut!(yacc_p).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+                std::ptr::addr_of_mut!(inter_u).cast(),
+                std::ptr::addr_of_mut!(tk_u).cast(),
+            ];
+            // SAFETY: moe_down_combine_nvfp4_dedup writes deterministic per-(t, k_slot) slices.
+            unsafe {
+                kernels.moe_down_combine_nvfp4_dedup.launch(
+                    (h_u.div_ceil(8), max_u, 1),
+                    (128, 1, 1),
+                    8192,
+                    stream,
+                    false,
+                    &mut dn_params,
+                )?;
+            }
+        }
+
+        let mut r_p = state.r.dev_ptr();
+        let mut sy_p = state.shared_y.dev_ptr();
+        let mut inj_p = state.gr_inj.dev_ptr();
+        let mut s_u = dims.hc_count as u32;
+        let mut fin_params = [
+            std::ptr::addr_of_mut!(r_p).cast(),
+            std::ptr::addr_of_mut!(yacc_p).cast(),
+            std::ptr::addr_of_mut!(sy_p).cast(),
+            std::ptr::addr_of_mut!(ssc_p).cast(),
+            std::ptr::addr_of_mut!(inj_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(h_u).cast(),
+            std::ptr::addr_of_mut!(s_u).cast(),
+            std::ptr::addr_of_mut!(tk_u).cast(),
+        ];
+        // SAFETY: moe_shared_and_gr_finalize deterministically reduces y_accum[t, 0..top_k] and shared_y.
+        unsafe {
+            kernels.moe_shared_and_gr_finalize.launch(
+                (h_u.div_ceil(256), t_u, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut fin_params,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn launch_lm_head(
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        weights: &Qwen4Weights,
+        state: &Qwen4State,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        t_count: usize,
+    ) -> Result<(), RuntimeError> {
+        let mut fh_p = state.final_h.dev_ptr();
+        let mut bp_p = state.best_packed.dev_ptr();
+        let mut scnt_p = state.surv_counts.dev_ptr();
+        let mut t_u = t_count as u32;
+        let mut v_u = dims.vocab_size as u32;
+        let mut h_u = dims.hidden_size as u32;
+
+        let mut init_params = [
+            std::ptr::addr_of_mut!(bp_p).cast(),
+            std::ptr::addr_of_mut!(scnt_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+        ];
+        // SAFETY: hypercone_init_best resets best_packed[t_u] and surv_counts[t_u].
+        unsafe {
+            kernels.hypercone_init_best.launch(
+                (1, 1, 1),
+                (64, 1, 1),
+                0,
+                stream,
+                false,
+                &mut init_params,
+            )?;
+        }
+
+        match (opts.lm_head_mode, &weights.lm_head) {
+            (LmHeadMode::HyperCone, QuantLinear::Bf16 { w, .. }) if t_count == 1 => {
+                let hc = &weights.hypercone;
+                let mut rad_p = hc.rademacher_signs.dev_ptr();
+                let mut hn_p = state.h_norm.dev_ptr();
+                let mut hsk_p = state.h_sketch.dev_ptr();
+                let mut sk_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(rad_p).cast(),
+                    std::ptr::addr_of_mut!(hn_p).cast(),
+                    std::ptr::addr_of_mut!(hsk_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: hypercone_sketch_and_norm fills h_norm[t_u] and h_sketch[t_u, 16].
+                unsafe {
+                    kernels.hypercone_sketch_and_norm.launch(
+                        (t_u, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut sk_params,
+                    )?;
+                }
+
+                let mut lmw_p = w.dev_ptr();
+                let mut hot_p = hc.hot_ids.dev_ptr();
+                let mut n_hot_u = hc.n_hot;
+                let mut hot_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(lmw_p).cast(),
+                    std::ptr::addr_of_mut!(hot_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(n_hot_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: hypercone_hot_bf16 establishes exact lower bound tau_t over hot rows.
+                unsafe {
+                    kernels.hypercone_hot_bf16.launch(
+                        (n_hot_u.div_ceil(4), t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut hot_params,
+                    )?;
+                }
+
+                let mut cen_p = hc.centroids_bf16.dev_ptr();
+                let mut rad_c_p = hc.rad.dev_ptr();
+                let mut invmu_p = hc.inv_mu_norm.dev_ptr();
+                let mut cmin_p = hc.c_min.dev_ptr();
+                let mut cmax_p = hc.c_max.dev_ptr();
+                let mut rperp_p = hc.r_perp_max.dev_ptr();
+                let mut sclu_p = state.surv_clusters.dev_ptr();
+                let mut n_clu_u = hc.n_clusters;
+                let mut scr_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(hn_p).cast(),
+                    std::ptr::addr_of_mut!(cen_p).cast(),
+                    std::ptr::addr_of_mut!(rad_c_p).cast(),
+                    std::ptr::addr_of_mut!(invmu_p).cast(),
+                    std::ptr::addr_of_mut!(cmin_p).cast(),
+                    std::ptr::addr_of_mut!(cmax_p).cast(),
+                    std::ptr::addr_of_mut!(rperp_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(sclu_p).cast(),
+                    std::ptr::addr_of_mut!(scnt_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(n_clu_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: hypercone_screen_cones appends cluster IDs whose dual bound >= tau_t.
+                unsafe {
+                    kernels.hypercone_screen_cones.launch(
+                        (n_clu_u, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut scr_params,
+                    )?;
+                }
+
+                let mut cst_p = hc.cluster_starts.dev_ptr();
+                let mut cln_p = hc.cluster_lens.dev_ptr();
+                let mut sid_p = hc.sorted_ids.dev_ptr();
+                let mut cs_u = hc.cluster_size;
+                let eval_gx = (n_clu_u * cs_u).div_ceil(4);
+                let mut ev_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(lmw_p).cast(),
+                    std::ptr::addr_of_mut!(sclu_p).cast(),
+                    std::ptr::addr_of_mut!(scnt_p).cast(),
+                    std::ptr::addr_of_mut!(cst_p).cast(),
+                    std::ptr::addr_of_mut!(cln_p).cast(),
+                    std::ptr::addr_of_mut!(sid_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(n_clu_u).cast(),
+                    std::ptr::addr_of_mut!(cs_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: hypercone_eval_surviving_bf16 evaluates all surviving cluster rows.
+                unsafe {
+                    kernels.hypercone_eval_surviving_bf16.launch(
+                        (eval_gx, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut ev_params,
+                    )?;
+                }
+            }
+            (
+                LmHeadMode::HyperCone,
+                QuantLinear::Nvfp4 {
+                    packed,
+                    scales,
+                    scale2,
+                    ..
+                },
+            ) if t_count == 1 => {
+                let hc = &weights.hypercone;
+                let mut rad_p = hc.rademacher_signs.dev_ptr();
+                let mut hn_p = state.h_norm.dev_ptr();
+                let mut hsk_p = state.h_sketch.dev_ptr();
+                let mut sk_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(rad_p).cast(),
+                    std::ptr::addr_of_mut!(hn_p).cast(),
+                    std::ptr::addr_of_mut!(hsk_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: hypercone_sketch_and_norm fills h_norm[t_u] and h_sketch[t_u, 16].
+                unsafe {
+                    kernels.hypercone_sketch_and_norm.launch(
+                        (t_u, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut sk_params,
+                    )?;
+                }
+
+                let mut lmp_p = packed.dev_ptr();
+                let mut lms_p = scales.dev_ptr();
+                let mut lm2_p = scale2.dev_ptr();
+                let mut hot_p = hc.hot_ids.dev_ptr();
+                let mut n_hot_u = hc.n_hot;
+                let mut hot_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(lmp_p).cast(),
+                    std::ptr::addr_of_mut!(lms_p).cast(),
+                    std::ptr::addr_of_mut!(lm2_p).cast(),
+                    std::ptr::addr_of_mut!(hot_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(n_hot_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: hypercone_hot_nvfp4 establishes lower bound tau_t over NVFP4 hot rows.
+                unsafe {
+                    kernels.hypercone_hot_nvfp4.launch(
+                        (n_hot_u.div_ceil(4), t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut hot_params,
+                    )?;
+                }
+
+                let mut cen_p = hc.centroids_bf16.dev_ptr();
+                let mut rad_c_p = hc.rad.dev_ptr();
+                let mut invmu_p = hc.inv_mu_norm.dev_ptr();
+                let mut cmin_p = hc.c_min.dev_ptr();
+                let mut cmax_p = hc.c_max.dev_ptr();
+                let mut rperp_p = hc.r_perp_max.dev_ptr();
+                let mut sclu_p = state.surv_clusters.dev_ptr();
+                let mut n_clu_u = hc.n_clusters;
+                let mut scr_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(hn_p).cast(),
+                    std::ptr::addr_of_mut!(cen_p).cast(),
+                    std::ptr::addr_of_mut!(rad_c_p).cast(),
+                    std::ptr::addr_of_mut!(invmu_p).cast(),
+                    std::ptr::addr_of_mut!(cmin_p).cast(),
+                    std::ptr::addr_of_mut!(cmax_p).cast(),
+                    std::ptr::addr_of_mut!(rperp_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(sclu_p).cast(),
+                    std::ptr::addr_of_mut!(scnt_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(n_clu_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: hypercone_screen_cones screens cones matching NVFP4 dequantized bounds.
+                unsafe {
+                    kernels.hypercone_screen_cones.launch(
+                        (n_clu_u, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut scr_params,
+                    )?;
+                }
+
+                let mut cst_p = hc.cluster_starts.dev_ptr();
+                let mut cln_p = hc.cluster_lens.dev_ptr();
+                let mut sid_p = hc.sorted_ids.dev_ptr();
+                let mut cs_u = hc.cluster_size;
+                let eval_gx = (n_clu_u * cs_u).div_ceil(4);
+                let mut ev_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(lmp_p).cast(),
+                    std::ptr::addr_of_mut!(lms_p).cast(),
+                    std::ptr::addr_of_mut!(lm2_p).cast(),
+                    std::ptr::addr_of_mut!(sclu_p).cast(),
+                    std::ptr::addr_of_mut!(scnt_p).cast(),
+                    std::ptr::addr_of_mut!(cst_p).cast(),
+                    std::ptr::addr_of_mut!(cln_p).cast(),
+                    std::ptr::addr_of_mut!(sid_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(n_clu_u).cast(),
+                    std::ptr::addr_of_mut!(cs_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: hypercone_eval_surviving_nvfp4 evaluates surviving clusters in NVFP4.
+                unsafe {
+                    kernels.hypercone_eval_surviving_nvfp4.launch(
+                        (eval_gx, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        false,
+                        &mut ev_params,
+                    )?;
+                }
+            }
+            (_, QuantLinear::Bf16 { w, .. }) => {
+                let mut lmw_p = w.dev_ptr();
+                let mut full_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(lmw_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                let full_smem = 8 * h_u * 2;
+                // SAFETY: TensorCone-MMA lm_head_full_argmax_bf16 streams vocab once across zero-padded CHUNK_T=8 SMEM.
+                unsafe {
+                    kernels.lm_head_full_argmax_bf16.launch(
+                        (216, t_u.div_ceil(8), 1),
+                        (128, 1, 1),
+                        full_smem,
+                        stream,
+                        false,
+                        &mut full_params,
+                    )?;
+                }
+            }
+            (
+                _,
+                QuantLinear::Nvfp4 {
+                    packed,
+                    scales,
+                    scale2,
+                    ..
+                },
+            ) => {
+                let mut lmp_p = packed.dev_ptr();
+                let mut lms_p = scales.dev_ptr();
+                let mut lm2_p = scale2.dev_ptr();
+                let mut full_params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(lmp_p).cast(),
+                    std::ptr::addr_of_mut!(lms_p).cast(),
+                    std::ptr::addr_of_mut!(lm2_p).cast(),
+                    std::ptr::addr_of_mut!(bp_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                let full_smem = t_u.min(8) * h_u * 2;
+                // SAFETY: FluxCone-Batch lm_head_full_argmax_nvfp4 streams vocab once across CHUNK_T=8.
+                unsafe {
+                    kernels.lm_head_full_argmax_nvfp4.launch(
+                        (216, t_u.div_ceil(8), 1),
+                        (128, 1, 1),
+                        full_smem,
+                        stream,
+                        false,
+                        &mut full_params,
+                    )?;
+                }
+            }
+            (_, QuantLinear::Fp8 { .. }) => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head must be bf16 or nvfp4".into(),
+                ));
+            }
+        }
+
+        let mut arg_p = state.target_argmax.dev_ptr();
+        let mut unpk_params = [
+            std::ptr::addr_of_mut!(bp_p).cast(),
+            std::ptr::addr_of_mut!(arg_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+        ];
+        // SAFETY: lm_head_unpack_argmax unpacks t_u argmax token IDs.
+        unsafe {
+            kernels.lm_head_unpack_argmax.launch(
+                (1, 1, 1),
+                (64, 1, 1),
+                0,
+                stream,
+                false,
+                &mut unpk_params,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn gather_ple_to_pinned(&mut self, tokens: &[u32], advance: bool) -> Result<(), RuntimeError> {
+        let Some(ref store) = self.ple_store else {
+            return Ok(());
+        };
+        let i32_toks: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let needed_rows = tokens.len() * athanor_quant::ple::PLE_NGRAM_HEADS;
+        let mut stack_rows = [0u64; QWEN4_T_MAX * athanor_quant::ple::PLE_NGRAM_HEADS];
+        let mut heap_rows;
+        let row_ids: &mut [u64] = if needed_rows <= stack_rows.len() {
+            &mut stack_rows[..needed_rows]
+        } else {
+            heap_rows = vec![0u64; needed_rows];
+            &mut heap_rows
+        };
+        let bytes = self.state.ple_pinned.as_mut_slice();
+        let next_hist = store.gather_tokens(
+            &i32_toks,
+            self.state.ple_history,
+            row_ids,
+            &mut bytes[..tokens.len() * PLE_TOKEN_BYTES],
+        )?;
+        if advance {
+            self.state.ple_history = next_hist;
+        }
+        Ok(())
+    }
+
+    pub fn prefill(&mut self, prompt_ids: &[u32]) -> Result<u32, RuntimeError> {
+        if prompt_ids.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "prefill requires at least one token".into(),
+            ));
+        }
+        self.ctx.make_current()?;
+        if self.seq_pos + prompt_ids.len() >= self.opts.max_seq_len {
+            return Err(RuntimeError::InvalidArgument(
+                "prompt exceeds max_seq_len".into(),
+            ));
+        }
+
+        let mut last_pred = 0u32;
+        for chunk in prompt_ids.chunks(QWEN4_T_MAX) {
+            self.gather_ple_to_pinned(chunk, true)?;
+            if self.ple_store.is_some() {
+                // SAFETY: ple_pinned holds at least chunk.len() * PLE_TOKEN_BYTES bytes.
+                unsafe {
+                    self.stream.htod_ptr_async(
+                        self.state.ple_fp8_dev.dev_ptr(),
+                        self.state.ple_pinned.as_ptr(),
+                        chunk.len() * PLE_TOKEN_BYTES,
+                    )?;
+                }
+            }
+            self.state.tok_ids_dev.htod_async(chunk, &self.stream)?;
+            Self::record_forward_batch(
+                &self.ctx,
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &self.state,
+                self.dflash.as_ref(),
+                self.ple_store.as_ref(),
+                &self.dims,
+                &self.opts,
+                chunk.len(),
+                true,
+                self.seq_pos as u32,
+                0,
+                None,
+            )?;
+            if let Some(ref df) = self.dflash
+                && self.opts.spec_mode != SpecMode::Off
+            {
+                df.ingest_context_taps(
+                    &self.stream,
+                    &self.kernels,
+                    self.state.tap_buf.dev_ptr(),
+                    chunk.len(),
+                    0,
+                    self.seq_pos as u32,
+                )?;
+            }
+            let mut out_args = vec![0u32; chunk.len()];
+            self.state.target_argmax.dtoh_async(&mut out_args, &self.stream)?;
+            self.stream.sync()?;
+            last_pred = out_args[chunk.len() - 1];
+            self.seq_pos += chunk.len();
+        }
+
+        self.state.scb_next_tok.htod_async(&[last_pred], &self.stream)?;
+        self.state
+            .scb_pos
+            .htod_async(&[self.seq_pos as u32], &self.stream)?;
+        self.stream.sync()?;
+        Ok(last_pred)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_t1_round(
+        ctx: &CudaDriverContext,
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        weights: &Qwen4Weights,
+        state: &mut Qwen4State,
+        dflash: Option<&DFlash2Module>,
+        ple_store: Option<&HostPleStore>,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        mut prof: Option<&mut Qwen4Profile>,
+    ) -> Result<(), RuntimeError> {
+        if ple_store.is_some() {
+            // SAFETY: ple_pinned hosts the current token's gathered FP8 PLE embedding.
+            unsafe {
+                stream.htod_ptr_async(
+                    state.ple_fp8_dev.dev_ptr(),
+                    state.ple_pinned.as_ptr(),
+                    PLE_TOKEN_BYTES,
+                )?;
+            }
+        }
+        stream.dtod_copy_async(&state.tok_ids_dev, &state.scb_next_tok, 4)?;
+        Self::record_forward_batch(
+            ctx,
+            stream,
+            kernels,
+            weights,
+            state,
+            dflash,
+            ple_store,
+            dims,
+            opts,
+            1,
+            true,
+            0,
+            state.scb_pos.dev_ptr(),
+            prof.as_deref_mut(),
+        )?;
+        if let Some(df) = dflash
+            && opts.spec_mode != SpecMode::Off
+        {
+            df.ingest_context_taps(
+                stream,
+                kernels,
+                state.tap_buf.dev_ptr(),
+                1,
+                state.scb_pos.dev_ptr(),
+                0,
+            )?;
+        }
+        Self::launch_verify_greedy_and_roll(stream, kernels, state, 1)?;
+        // SAFETY: scb_pinned holds 256 bytes; offset 4 receives u32 next_tok after verify.
+        unsafe {
+            stream.dtoh_ptr_async(
+                state.scb_pinned.as_mut_slice()[4..8].as_mut_ptr().cast(),
+                state.scb_next_tok.dev_ptr(),
+                4,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_spec_round(
+        ctx: &CudaDriverContext,
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        weights: &Qwen4Weights,
+        state: &mut Qwen4State,
+        df: &DFlash2Module,
+        ple_store: Option<&HostPleStore>,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        block_size: usize,
+        mut prof: Option<&mut Qwen4Profile>,
+    ) -> Result<(), RuntimeError> {
+        if ple_store.is_some() {
+            // SAFETY: ple_pinned holds [block_size, PLE_TOKEN_BYTES] gathered on host.
+            unsafe {
+                stream.htod_ptr_async(
+                    state.ple_fp8_dev.dev_ptr(),
+                    state.ple_pinned.as_ptr(),
+                    block_size * PLE_TOKEN_BYTES,
+                )?;
+            }
+        }
+        stream.dtod_copy_async(&state.tok_ids_dev, &df.draft_tokens, block_size * 4)?;
+
+        Self::record_forward_batch(
+            ctx,
+            stream,
+            kernels,
+            weights,
+            state,
+            Some(df),
+            ple_store,
+            dims,
+            opts,
+            block_size,
+            false,
+            0,
+            state.scb_pos.dev_ptr(),
+            prof.as_deref_mut(),
+        )?;
+
+        let ev_c = if prof.is_some() {
+            Some((ctx.new_event(false)?, ctx.new_event(false)?))
+        } else {
+            None
+        };
+        if let Some((ref s, _)) = ev_c {
+            s.record(stream)?;
+        }
+        df.ingest_context_taps(
+            stream,
+            kernels,
+            state.tap_buf.dev_ptr(),
+            block_size,
+            state.scb_pos.dev_ptr(),
+            0,
+        )?;
+        Self::launch_verify_greedy_and_roll(stream, kernels, state, block_size as u32)?;
+        Self::launch_commit_gdn_and_ple(
+            stream,
+            kernels,
+            state,
+            dims,
+            opts.gdn_state.is_fp16(),
+        )?;
+        if let Some((ref s, ref e)) = ev_c
+            && let Some(ref mut p) = prof
+        {
+            e.record(stream)?;
+            e.sync()?;
+            p.commit_ms += s.elapsed_ms(e)? as f64;
+        }
+
+        let ev_d = if prof.is_some() {
+            Some((ctx.new_event(false)?, ctx.new_event(false)?))
+        } else {
+            None
+        };
+        if let Some((ref s, _)) = ev_d {
+            s.record(stream)?;
+        }
+        df.draft_block(
+            stream,
+            kernels,
+            weights,
+            &state.scb_next_tok,
+            state.scb_pos.dev_ptr(),
+            0,
+        )?;
+        if let Some((ref s, ref e)) = ev_d
+            && let Some(ref mut p) = prof
+        {
+            e.record(stream)?;
+            e.sync()?;
+            p.dflash_ms += s.elapsed_ms(e)? as f64;
+        }
+
+        // Batched pinned readback: accept(0..4), next_tok(4..8), emitted[0..16](12..76), draft[0..16](76..140), probs[0..15](140..200).
+        // SAFETY: scb_pinned holds 256 bytes and all device pointers match the copied byte spans.
+        unsafe {
+            let base = state.scb_pinned.as_mut_slice().as_mut_ptr();
+            stream.dtoh_ptr_async(base.cast(), state.scb_accept.dev_ptr(), 4)?;
+            stream.dtoh_ptr_async(base.add(4).cast(), state.scb_next_tok.dev_ptr(), 4)?;
+            stream.dtoh_ptr_async(
+                base.add(12).cast(),
+                state.emitted_tokens.dev_ptr(),
+                block_size * 4,
+            )?;
+            stream.dtoh_ptr_async(
+                base.add(76).cast(),
+                df.draft_tokens.dev_ptr(),
+                block_size * 4,
+            )?;
+            stream.dtoh_ptr_async(
+                base.add(140).cast(),
+                df.slot_probs.dev_ptr(),
+                (block_size - 1) * 4,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn launch_verify_greedy_and_roll(
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        state: &Qwen4State,
+        t_count: u32,
+    ) -> Result<(), RuntimeError> {
+        let mut targ_p = state.target_argmax.dev_ptr();
+        let mut drft_p = state.tok_ids_dev.dev_ptr();
+        let mut emit_p = state.emitted_tokens.dev_ptr();
+        let mut acc_p = state.scb_accept.dev_ptr();
+        let mut nxt_p = state.scb_next_tok.dev_ptr();
+        let mut pos_p = state.scb_pos.dev_ptr();
+        let mut t_u = t_count;
+        let mut params = [
+            std::ptr::addr_of_mut!(targ_p).cast(),
+            std::ptr::addr_of_mut!(drft_p).cast(),
+            std::ptr::addr_of_mut!(emit_p).cast(),
+            std::ptr::addr_of_mut!(acc_p).cast(),
+            std::ptr::addr_of_mut!(nxt_p).cast(),
+            std::ptr::addr_of_mut!(pos_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+        ];
+        // SAFETY: verify_greedy_and_roll runs 1 warp writing SCB outputs atomically for downstream commit.
+        unsafe {
+            kernels.verify_greedy_and_roll.launch(
+                (1, 1, 1),
+                (32, 1, 1),
+                0,
+                stream,
+                false,
+                &mut params,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn launch_commit_gdn_and_ple(
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        state: &Qwen4State,
+        dims: &Qwen4Dims,
+        state_fp16: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut tbl_p = state.gdn_layer_table.dev_ptr();
+        let mut acc_p = state.scb_accept.dev_ptr();
+        let mut nl_u = dims.gdn_layer_count as u32;
+        let mut vh_u = dims.gdn_v_heads as u32;
+        let mut dtot_u = dims.gdn_d_tot as u32;
+        let mut fp16_u = u32::from(state_fp16);
+        let mut gdn_params = [
+            std::ptr::addr_of_mut!(tbl_p).cast(),
+            std::ptr::addr_of_mut!(acc_p).cast(),
+            std::ptr::addr_of_mut!(nl_u).cast(),
+            std::ptr::addr_of_mut!(vh_u).cast(),
+            std::ptr::addr_of_mut!(dtot_u).cast(),
+            std::ptr::addr_of_mut!(fp16_u).cast(),
+        ];
+        // SAFETY: gdn_layer_table holds nl_u entries pointing to GDN state and trace buffers.
+        unsafe {
+            kernels.gdn_commit_all_layers.launch(
+                (nl_u * vh_u, 1, 1),
+                (128, 1, 1),
+                0,
+                stream,
+                false,
+                &mut gdn_params,
+            )?;
+        }
+
+        let mut pcs_p = state.ple_conv_state.dev_ptr();
+        let mut ptc_p = state.ple_c_dev.dev_ptr();
+        let mut sh_u = (dims.hc_count * dims.hidden_size) as u32;
+        let mut ple_params = [
+            std::ptr::addr_of_mut!(pcs_p).cast(),
+            std::ptr::addr_of_mut!(ptc_p).cast(),
+            std::ptr::addr_of_mut!(acc_p).cast(),
+            std::ptr::addr_of_mut!(sh_u).cast(),
+        ];
+        // SAFETY: ple_conv_commit shifts 9-frame ring in-place by *scb_accept frames.
+        unsafe {
+            kernels.ple_conv_commit.launch(
+                (sh_u.div_ceil(256), 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                false,
+                &mut ple_params,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn generate_greedy(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+    ) -> Result<(Vec<u32>, Qwen4RunStats), RuntimeError> {
+        if max_new_tokens == 0 {
+            return Ok((
+                Vec::new(),
+                Qwen4RunStats {
+                    prompt_tokens: prompt_ids.len(),
+                    generated_tokens: 0,
+                    ttft_ms: 0.0,
+                    decode_ms: 0.0,
+                    decode_tps: 0.0,
+                    active_bytes_per_token: self.active_bytes_per_token(),
+                    effective_bw_gb_s: 0.0,
+                    vram_used_bytes: 0,
+                    vram_total_bytes: self.weights.total_vram_bytes,
+                    device_name: self.ctx.info.name.clone(),
+                    sm_count: self.ctx.info.sm_count,
+                    measured_d2d_gb_s: self.measured_d2d_gb_s,
+                    theoretical_bw_gb_s: self.ctx.info.theoretical_bw_gb_s(),
+                    mean_accept_len: 1.0,
+                    profile: None,
+                },
+            ));
+        }
+        self.reset()?;
+        let t0 = Instant::now();
+        let mut next_tok = self.prefill(prompt_ids)?;
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        generated.push(next_tok);
+        let eos = self.dims.eos_token_id;
+        let mut prof = self.opts.profile.then(Qwen4Profile::default);
+
+        let mut acc_rounds = 0usize;
+        let mut acc_tokens = 0usize;
+        let mut drafted_tokens = 0usize;
+
+        let t_dec = Instant::now();
+        let mut cur_draft_buf: Vec<u32> = Vec::new();
+        let mut has_draft = false;
+
+        while generated.len() < max_new_tokens {
+            if stop_on_eos && next_tok == eos {
+                break;
+            }
+            if self.seq_pos + QWEN4_T_MAX >= self.opts.max_seq_len {
+                break;
+            }
+            let rem = max_new_tokens - generated.len();
+            let use_spec = if rem < 2 || self.dflash.is_none() {
+                false
+            } else {
+                match self.opts.spec_mode {
+                    SpecMode::Off => false,
+                    SpecMode::DFlash2 => true,
+                    SpecMode::BayesianCascade => !matches!(
+                        self.arbiter.choose_pre_draft(0, 0, true),
+                        SpecArbiterPlan::PlainDecode
+                    ),
+                }
+            };
+
+            if !use_spec {
+                self.gather_ple_to_pinned(&[next_tok], true)?;
+                let round_start = Instant::now();
+                if self.opts.use_graphs && !self.opts.profile {
+                    if self.graphed_t1.is_none() {
+                        self.stream.begin_capture()?;
+                        Self::record_t1_round(
+                            &self.ctx,
+                            &self.stream,
+                            &self.kernels,
+                            &self.weights,
+                            &mut self.state,
+                            self.dflash.as_ref(),
+                            self.ple_store.as_ref(),
+                            &self.dims,
+                            &self.opts,
+                            None,
+                        )?;
+                        let exec = self.stream.end_capture_instantiate()?;
+                        self.graphed_t1 = Some(CapturedRoundGraph { exec });
+                    }
+                    self.graphed_t1
+                        .as_ref()
+                        .expect("graphed_t1")
+                        .exec
+                        .launch(&self.stream)?;
+                } else {
+                    Self::record_t1_round(
+                        &self.ctx,
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &mut self.state,
+                        self.dflash.as_ref(),
+                        self.ple_store.as_ref(),
+                        &self.dims,
+                        &self.opts,
+                        prof.as_mut(),
+                    )?;
+                }
+                self.stream.sync()?;
+                let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
+                if !self.opts.profile {
+                    self.arbiter.update_step_cost(1, round_ms, None);
+                }
+                next_tok = u32::from_le_bytes(
+                    self.state.scb_pinned.as_slice()[4..8]
+                        .try_into()
+                        .map_err(|_| QuantError::CodecError("scb read".into()))?,
+                );
+                self.seq_pos += 1;
+                generated.push(next_tok);
+                acc_rounds += 1;
+                acc_tokens += 1;
+                has_draft = false;
+                if let Some(ref mut p) = prof {
+                    p.steps += 1;
+                    p.accepted_tokens += 1;
+                }
+            } else {
+                let block_size = self.dflash.as_ref().expect("dflash").block_size;
+                if !has_draft {
+                    let df = self.dflash.as_ref().expect("dflash");
+                    df.draft_block(
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &self.state.scb_next_tok,
+                        self.state.scb_pos.dev_ptr(),
+                        0,
+                    )?;
+                    cur_draft_buf.resize(block_size, 0);
+                    df.draft_tokens.dtoh_async(&mut cur_draft_buf, &self.stream)?;
+                    self.stream.sync()?;
+                }
+
+                self.gather_ple_to_pinned(&cur_draft_buf[..block_size], false)?;
+                let round_start = Instant::now();
+                let df = self.dflash.as_ref().expect("dflash");
+                if self.opts.use_graphs && !self.opts.profile {
+                    if !self.graphed_spec.contains_key(&block_size) {
+                        self.stream.begin_capture()?;
+                        Self::record_spec_round(
+                            &self.ctx,
+                            &self.stream,
+                            &self.kernels,
+                            &self.weights,
+                            &mut self.state,
+                            df,
+                            self.ple_store.as_ref(),
+                            &self.dims,
+                            &self.opts,
+                            block_size,
+                            None,
+                        )?;
+                        let exec = self.stream.end_capture_instantiate()?;
+                        self.graphed_spec
+                            .insert(block_size, CapturedRoundGraph { exec });
+                    }
+                    self.graphed_spec[&block_size].exec.launch(&self.stream)?;
+                } else {
+                    Self::record_spec_round(
+                        &self.ctx,
+                        &self.stream,
+                        &self.kernels,
+                        &self.weights,
+                        &mut self.state,
+                        df,
+                        self.ple_store.as_ref(),
+                        &self.dims,
+                        &self.opts,
+                        block_size,
+                        prof.as_mut(),
+                    )?;
+                }
+                self.stream.sync()?;
+                let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
+
+                let scb_bytes = self.state.scb_pinned.as_slice();
+                let rd_u32 = |off: usize| -> u32 {
+                    u32::from_le_bytes([
+                        scb_bytes[off],
+                        scb_bytes[off + 1],
+                        scb_bytes[off + 2],
+                        scb_bytes[off + 3],
+                    ])
+                };
+                let acc = (rd_u32(0) as usize).clamp(1, block_size);
+                next_tok = rd_u32(4);
+
+                let consumed_ple: Vec<i32> =
+                    cur_draft_buf[..acc].iter().map(|&v| v as i32).collect();
+                self.state.ple_history = self
+                    .state
+                    .ple_history
+                    .advance(&consumed_ple, eos as i32);
+
+                let mut committed = Vec::with_capacity(acc);
+                for j in 0..acc {
+                    committed.push(rd_u32(12 + j * 4));
+                }
+                cur_draft_buf.resize(block_size, 0);
+                for (j, slot) in cur_draft_buf.iter_mut().enumerate() {
+                    *slot = rd_u32(76 + j * 4);
+                }
+
+                self.arbiter.observe_dflash_round(block_size - 1, acc - 1);
+                if !self.opts.profile {
+                    self.arbiter.dflash_round_ms = 0.0;
+                    self.arbiter.update_step_cost(block_size, round_ms, None);
+                }
+
+                self.seq_pos += acc;
+                acc_rounds += 1;
+                acc_tokens += acc;
+                drafted_tokens += block_size - 1;
+                if let Some(ref mut p) = prof {
+                    p.steps += 1;
+                    p.accepted_tokens += acc;
+                    p.drafted_tokens += block_size - 1;
+                }
+
+                for tok in committed {
+                    generated.push(tok);
+                    if generated.len() >= max_new_tokens || (stop_on_eos && tok == eos) {
+                        next_tok = tok;
+                        break;
+                    }
+                }
+                has_draft = true;
+            }
+        }
+
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let decode_gen = generated.len().saturating_sub(1);
+        let decode_tps = if decode_ms > 0.0 && decode_gen > 0 {
+            (decode_gen as f64) / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let active_bpt = self.active_bytes_per_token();
+        let effective_bw_gb_s = decode_tps * (active_bpt as f64) / 1e9;
+        let mean_accept_len = if acc_rounds > 0 {
+            (acc_tokens as f64) / (acc_rounds as f64)
+        } else {
+            1.0
+        };
+        let (free_vram, total_vram) = self
+            .ctx
+            .mem_free_total()
+            .unwrap_or((0, self.weights.total_vram_bytes));
+        let vram_used_bytes = total_vram.saturating_sub(free_vram);
+
+        if let Some(ref mut p) = prof {
+            p.drafted_tokens = drafted_tokens;
+        }
+        let generated_tokens = generated.len();
+
+        Ok((
+            generated,
+            Qwen4RunStats {
+                prompt_tokens: prompt_ids.len(),
+                generated_tokens,
+                ttft_ms,
+                decode_ms,
+                decode_tps,
+                active_bytes_per_token: active_bpt,
+                effective_bw_gb_s,
+                vram_used_bytes,
+                vram_total_bytes: total_vram,
+                device_name: self.ctx.info.name.clone(),
+                sm_count: self.ctx.info.sm_count,
+                measured_d2d_gb_s: self.measured_d2d_gb_s,
+                theoretical_bw_gb_s: self.ctx.info.theoretical_bw_gb_s(),
+                mean_accept_len,
+                profile: prof,
+            },
+        ))
+    }
+}

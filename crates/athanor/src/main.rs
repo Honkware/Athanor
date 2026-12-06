@@ -6,6 +6,7 @@ use athanor::commands::{
 use athanor::config::{ServeOverrides, load_and_resolve_config};
 use athanor::lifecycle::{LiveModelLoader, ModelSupervisor, ModelTarget};
 use athanor::pull::{PullOptions, pull_hf_files, validate_rel_path};
+use athanor::qwen4_cli::Qwen4CliArgs;
 use athanor::server::{AppState, ServerConfig, serve_listener};
 use athanor_ir::model::ArchitectureKind;
 use clap::{Parser, Subcommand};
@@ -40,6 +41,8 @@ enum Command {
         synthetic: bool,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
+        #[command(flatten)]
+        qwen4: Qwen4CliArgs,
     },
     Serve {
         model: Option<String>,
@@ -78,6 +81,8 @@ enum Command {
         trace_dir: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
+        #[command(flatten)]
+        qwen4: Qwen4CliArgs,
     },
     Parity {
         #[arg(long)]
@@ -94,6 +99,8 @@ enum Command {
         backend: CliBackend,
         #[arg(long)]
         compare_cpu_gpu: bool,
+        #[command(flatten)]
+        qwen4: Qwen4CliArgs,
     },
     KernelCheck {
         #[arg(long)]
@@ -126,6 +133,7 @@ async fn main() -> Result<()> {
             schema,
             synthetic,
             backend,
+            qwen4,
         } => run_once(
             &model,
             &prompt,
@@ -134,6 +142,7 @@ async fn main() -> Result<()> {
             schema.as_deref(),
             synthetic,
             backend,
+            &qwen4,
         ),
         Command::Serve {
             model,
@@ -216,6 +225,7 @@ async fn main() -> Result<()> {
             csv,
             trace_dir,
             backend,
+            qwen4,
         } => bench_cmd(
             model.as_deref(),
             synthetic,
@@ -224,6 +234,7 @@ async fn main() -> Result<()> {
             csv.as_deref(),
             trace_dir.as_deref(),
             backend,
+            &qwen4,
         ),
         Command::Parity {
             model,
@@ -233,6 +244,7 @@ async fn main() -> Result<()> {
             geometry,
             backend,
             compare_cpu_gpu,
+            qwen4,
         } => parity_cmd(
             model.as_deref(),
             synthetic,
@@ -241,6 +253,7 @@ async fn main() -> Result<()> {
             geometry.as_deref(),
             backend,
             compare_cpu_gpu,
+            &qwen4,
         ),
         Command::KernelCheck {
             fast,

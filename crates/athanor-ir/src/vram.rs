@@ -396,6 +396,62 @@ pub fn plan_vram(
     let fits_in_vram = raw_vram == 0
         || (weight_bytes + allocator_slack_bytes + gdn_bytes_per_slot <= budget_bytes);
 
+    if cfg.is_qwen4_moe() {
+        let dense_b = 2_310_000_000u64; // FP8 dense layers + lm_head
+        let embed_b = 2 * cfg.vocab_size as u64 * cfg.hidden_size as u64; // BF16 embed_tokens
+        let dflash_b = 530_000_000u64; // FP8 DFlash2 weights + BF16 codebooks
+        let moe_b = if let Some(m) = &cfg.moe {
+            // NVFP4: ~4.5 bits/weight (packed codes + E4M3 16-elem scales)
+            (cfg.num_layers as u64 * m.num_experts as u64 * 3 * cfg.hidden_size as u64 * m.moe_intermediate_size as u64 * 9) / 16
+        } else {
+            0
+        };
+        let total = dense_b + embed_b + dflash_b + moe_b;
+        let allocator_slack_bytes = ((total as f64) * ALLOCATOR_SLACK_SHARE) as u64;
+        let remaining = budget_bytes.saturating_sub(total + allocator_slack_bytes);
+        let kv_codec = if raw_vram == 0 {
+            KvCodecKind::Bf16
+        } else {
+            KvCodecKind::IsoRot { k_bits: 8, v_bits: 8 }
+        };
+        let kv_pool_cap = ((raw_vram.max(budget_bytes) as f64) * KV_POOL_SHARE_CAP) as u64;
+        let kv_pool_bytes = remaining.min(kv_pool_cap);
+        let kv_layers = cfg.kv_layer_count().max(1) as u64;
+        let per_token_kv_bytes = kv_layers
+            * cfg.num_kv_heads as u64
+            * kv_codec.bytes_per_head_token(cfg.head_dim) as u64;
+        let max_kv_tokens = kv_pool_bytes / per_token_kv_bytes.max(1);
+        let topology = TopologyPlan {
+            layers: vec![
+                Some(LayerTopology {
+                    quant: Some(WeightFormat::Nvfp4Sm120Swizzled),
+                    device_ordinal: if raw_vram == 0 { None } else { Some(0) },
+                });
+                cfg.num_layers as usize
+            ],
+            regex_overrides: Vec::new(),
+        };
+        return Ok(VramPlan {
+            card_class,
+            weight_format: WeightFormat::Nvfp4Sm120Swizzled,
+            kv_codec,
+            estimated_weight_bytes: total,
+            allocator_slack_bytes,
+            gdn_state_bytes_per_slot: gdn_bytes_per_slot,
+            kv_pool_bytes,
+            max_kv_tokens,
+            max_concurrent_slots: if raw_vram == 0 { 1 } else { 4 },
+            moe_residency: if raw_vram == 0 || total <= budget_bytes {
+                MoeResidencyMode::AllVram
+            } else {
+                MoeResidencyMode::HybridVramPinnedRam
+            },
+            moe_gpu_resident_fraction: 1.0,
+            topology,
+            fits_in_vram: raw_vram == 0 || (total + allocator_slack_bytes + gdn_bytes_per_slot <= budget_bytes),
+        });
+    }
+
     Ok(VramPlan {
         card_class,
         weight_format: chosen_fmt,
@@ -437,6 +493,10 @@ fn estimate_param_elements(cfg: &ModelConfig) -> (u64, u64) {
             LayerKind::FullAttention | LayerKind::SlidingWindowAttention { .. } => {
                 dense += q_proj + kv_proj + o_proj;
             }
+        }
+        if let Some(hc) = &cfg.qwen4_hc {
+            let stream_h = hc.hc_count as u64 * h;
+            dense += 4 * stream_h * hc.hc_lowrank as u64;
         }
         if let Some(m) = &cfg.moe {
             moe += 3 * h * m.moe_intermediate_size as u64 * m.num_experts as u64;

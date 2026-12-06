@@ -1,5 +1,9 @@
 use crate::config::{AthanorConfig, render_toml_with_auto_budget};
 use crate::lifecycle::{ModelTarget, build_tok_trie};
+use crate::ptx_checks::run_ptx_checks;
+use crate::qwen4_cli::{
+    Qwen4CliArgs, bench_qwen4, is_qwen4_model_dir, parity_qwen4, run_qwen4,
+};
 use crate::tool_stream::Utf8ChunkDecoder;
 use anyhow::{Context, Result, bail};
 use athanor_ir::model::{ArchitectureKind, LayerKind, ModelConfig};
@@ -131,7 +135,12 @@ pub fn run_once(
     schema_arg: Option<&str>,
     synthetic: bool,
     backend: CliBackend,
+    qwen4: &Qwen4CliArgs,
 ) -> Result<()> {
+    let model_path = Path::new(model_spec);
+    if !synthetic && schema_arg.is_none() && temperature <= 0.0 && is_qwen4_model_dir(model_path) {
+        return run_qwen4(model_path, prompt, max_tokens, qwen4);
+    }
     let hw = probe_hardware(synthetic);
     let mut model = load_model_for_cli(Some(model_spec), synthetic, &hw, backend)?;
 
@@ -366,9 +375,16 @@ pub fn bench_cmd(
     out_csv: Option<&Path>,
     trace_dir: Option<&Path>,
     backend: CliBackend,
+    qwen4: &Qwen4CliArgs,
 ) -> Result<()> {
     let reps = reps.max(1);
     let use_synth = synthetic || model_path.is_none();
+    if !use_synth
+        && let Some(path) = model_path
+        && is_qwen4_model_dir(path)
+    {
+        return bench_qwen4(path, reps, out_json, out_csv, qwen4);
+    }
     let hw = probe_hardware(use_synth);
     let spec = model_path.map(|p| p.display().to_string());
 
@@ -556,8 +572,17 @@ pub fn parity_cmd(
     geometry_path: Option<&Path>,
     backend: CliBackend,
     compare_cpu_gpu: bool,
+    qwen4: &Qwen4CliArgs,
 ) -> Result<()> {
     let use_synth = synthetic || model_path.is_none();
+    if !use_synth
+        && !compare_cpu_gpu
+        && reference_dir.is_none()
+        && let Some(path) = model_path
+        && is_qwen4_model_dir(path)
+    {
+        return parity_qwen4(path, qwen4);
+    }
     let hw = probe_hardware(use_synth);
     let spec = model_path.map(|p| p.display().to_string());
 
@@ -737,6 +762,7 @@ fn write_f32_le(path: &Path, vals: &[f32]) -> Result<()> {
 
 pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) -> Result<()> {
     let cuda_dev = probe_cuda_device(0);
+    let has_cuda_driver = athanor_quant::CudaDriverContext::open(0).is_ok();
     let mut manifest = vec![
         CellSpec { name: "quant.pack_abi".into(), required: true },
         CellSpec { name: "quant.q4k_r4_roundtrip".into(), required: true },
@@ -765,6 +791,23 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
             "cuda.bf16_gemv_parity",
             "cuda.splitkv_decode_attn_parity",
             "cuda.dense_transformer_parity",
+        ] {
+            manifest.push(CellSpec {
+                name: name.into(),
+                required: true,
+            });
+        }
+    }
+    if has_cuda_driver {
+        for name in [
+            "ptx.module_jit_all",
+            "ptx.linear_nvfp4_parity",
+            "ptx.gr_ple_parity",
+            "ptx.gdn_chronostate_parity",
+            "ptx.qsa_sparse_parity",
+            "ptx.moe_dedup_parity",
+            "ptx.hypercone_exact_parity",
+            "ptx.dflash2_block_parity",
         ] {
             manifest.push(CellSpec {
                 name: name.into(),
@@ -1561,9 +1604,18 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
         }
     }
 
+    if has_cuda_driver {
+        run_ptx_checks(&mut tracker, &matches_filter)?;
+    }
+
     let report = tracker.finish()?;
     println!("{}", serde_json::to_string_pretty(&report)?);
-    if !report.all_passed() {
+    let ok = if only.is_some() && !require_manifest {
+        report.failed == 0 && report.passed > 0
+    } else {
+        report.all_passed()
+    };
+    if !ok {
         bail!(
             "kernel-check failed: passed={}, failed={}, missing={:?}",
             report.passed,
@@ -1642,6 +1694,20 @@ pub fn doctor_cmd() -> Result<()> {
                 }));
             }
         }
+    } else if let Ok(ctx) = athanor_quant::CudaDriverContext::open(0) {
+        let (free_vram, total_vram) = ctx.mem_free_total().unwrap_or((0, 0));
+        let d2d_gb_s = ctx.measure_d2d_bandwidth_gb_s(64 << 20, 20).unwrap_or(0.0);
+        cuda_devices.push(json!({
+            "index": 0,
+            "name": ctx.info.name.clone(),
+            "compute_capability": format!("{}.{}", ctx.info.cc_major, ctx.info.cc_minor),
+            "sm_count": ctx.info.sm_count,
+            "total_vram_gib": (total_vram as f64) / (1024.0 * 1024.0 * 1024.0),
+            "free_vram_gib": (free_vram as f64) / (1024.0 * 1024.0 * 1024.0),
+            "theoretical_hbm_gb_s": ctx.info.theoretical_bw_gb_s(),
+            "measured_d2d_gb_s": d2d_gb_s,
+            "driver_mode": "pure-rust-libcuda",
+        }));
     }
 
     let report = json!({

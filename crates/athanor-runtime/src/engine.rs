@@ -245,12 +245,7 @@ impl LoadedModel {
         } else {
             path.parent().unwrap_or_else(|| Path::new("."))
         };
-        let tj = base_dir.join("tokenizer.json");
-        let tok = if tj.is_file() {
-            Some(Tokenizer::from_hf_file(&tj)?)
-        } else {
-            None
-        };
+        let tok = Tokenizer::open_model_dir(base_dir)?;
         Self::load_from_source_with_backend(&st, None, tok, hw, pref)
     }
 

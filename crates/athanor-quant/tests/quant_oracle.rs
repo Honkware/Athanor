@@ -881,3 +881,220 @@ fn oracle_vocab_trim_map_and_pack_abi() {
 
 #[allow(dead_code)]
 fn _assert_config_smoke(_: ModelConfig) {}
+
+#[test]
+fn oracle_ple_hash_and_lm_head_cert() {
+    use athanor_quant::ple::{NgramHistory, PLE_NGRAM_HEADS, PleParams};
+    use athanor_quant::vocab_trim::{LmHeadClusterCert, build_hot_vocab_ids};
+
+    let params = PleParams {
+        multipliers: [1_000_003, 1_000_033, 1_000_037],
+        head_sizes: [125_000; PLE_NGRAM_HEADS],
+        head_offsets: [0, 125_000, 250_000, 375_000, 500_000, 625_000, 750_000, 875_000,
+            1_000_000, 1_125_000, 1_250_000, 1_375_000, 1_500_000, 1_625_000, 1_750_000, 1_875_000],
+        weight_scale: 0.02,
+        shard_rows: 15_625,
+        total_rows: 2_000_000,
+        eos: 248_044,
+    };
+    let mut rows = vec![0u64; 2 * PLE_NGRAM_HEADS];
+    let h0 = NgramHistory::new(248_044);
+    params.compute_row_ids(&[42, 99], h0, &mut rows).unwrap();
+    let h1 = h0.advance(&[42], 248_044);
+    assert_eq!(h1, NgramHistory { prev1: 42, prev2: 248_044 });
+    let mut step_rows = vec![0u64; PLE_NGRAM_HEADS];
+    params.compute_row_ids(&[99], h1, &mut step_rows).unwrap();
+    assert_eq!(&rows[PLE_NGRAM_HEADS..], &step_rows[..]);
+
+    let hot = build_hot_vocab_ids(248_320, 32_768, &[248_044, 248_045, 248_046, 248_077]);
+    assert_eq!(hot.len(), 32_768);
+    assert!(hot.contains(&248_044));
+    assert!(hot.contains(&248_077));
+
+    // Verify exact Cauchy-Schwarz cluster bound holds strictly.
+    let w_block = vec![[1.0f32, 0.5, -0.25, 0.125], [1.2, 0.3, -0.35, 0.2], [0.9, 0.6, -0.2, 0.1]];
+    let mut centroid = [0.0f32; 4];
+    for row in &w_block {
+        for d in 0..4 {
+            centroid[d] += row[d] / (w_block.len() as f32);
+        }
+    }
+    let mut radius = 0.0f32;
+    for row in &w_block {
+        let mut sq = 0.0f32;
+        for d in 0..4 {
+            let diff = row[d] - centroid[d];
+            sq += diff * diff;
+        }
+        radius = radius.max(sq.sqrt());
+    }
+    radius += 1e-5;
+    let hidden = [2.0f32, -1.5, 0.75, 3.0];
+    let h_norm = hidden.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let ub = LmHeadClusterCert::block_upper_bound(&centroid, radius, &hidden, h_norm);
+    for row in &w_block {
+        let dot: f32 = row.iter().zip(&hidden).map(|(a, b)| a * b).sum();
+        assert!(ub >= dot, "UB {ub} < dot {dot}");
+    }
+
+    // Adversarial: huge prime multipliers overflowing i64 into negative values.
+    let overflow_params = PleParams {
+        multipliers: [4_142_911_157_913_619_487i64, 7_319_884_712_345_678_901i64, -3_214_567_891_234_567_891i64],
+        head_sizes: [125_000; PLE_NGRAM_HEADS],
+        head_offsets: [0, 125_000, 250_000, 375_000, 500_000, 625_000, 750_000, 875_000,
+            1_000_000, 1_125_000, 1_250_000, 1_375_000, 1_500_000, 1_625_000, 1_750_000, 1_875_000],
+        weight_scale: 0.02,
+        shard_rows: 15_625,
+        total_rows: 2_000_000,
+        eos: 248_044,
+    };
+    let mut neg_rows = vec![0u64; 3 * PLE_NGRAM_HEADS];
+    overflow_params
+        .compute_row_ids(&[248_043, 199_999, 17], NgramHistory::new(248_044), &mut neg_rows)
+        .unwrap();
+    for (idx, &r) in neg_rows.iter().enumerate() {
+        let h = idx % PLE_NGRAM_HEADS;
+        let lo = overflow_params.head_offsets[h] as u64;
+        let hi = lo + overflow_params.head_sizes[h] as u64;
+        assert!(r >= lo && r < hi && r < overflow_params.total_rows, "oob row {r} at head {h}");
+    }
+}
+
+#[test]
+fn oracle_hypercone_dual_bound_exact_top1() {
+    use athanor_quant::vocab_trim::{HyperConeIndex, LmHeadClusterCert, build_hot_vocab_ids};
+
+    let vocab = 1024usize;
+    let hidden = 64usize;
+    let hot_n = 64usize;
+    let target_cones = 32usize;
+
+    // Synthesize skewed cluster-structured BF16 weights with realistic norm spread.
+    let mut seed = 0x1234_5678_9ABC_DEF0u64;
+    let mut next_f32 = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let u = ((seed >> 40) as f32) / 16_777_216.0;
+        u * 2.0 - 1.0
+    };
+
+    let num_proto = 16usize;
+    let mut protos = vec![vec![0.0f32; hidden]; num_proto];
+    for p in &mut protos {
+        for x in p.iter_mut() {
+            *x = next_f32() * 1.5;
+        }
+    }
+
+    let mut weights_bf16 = vec![0u16; vocab * hidden];
+    for v in 0..vocab {
+        let proto = &protos[v % num_proto];
+        for d in 0..hidden {
+            let val = proto[d] + next_f32() * 0.22;
+            weights_bf16[v * hidden + d] = bf16::from_f32(val).to_bits();
+        }
+    }
+
+    let hot_ids = build_hot_vocab_ids(vocab, hot_n, &[1020, 1021]);
+    let index = HyperConeIndex::build_from_bf16_rows(vocab, hidden, &weights_bf16, hot_ids.clone(), target_cones).unwrap();
+    let bounds = index.compute_bounds_cpu_bf16(&weights_bf16).unwrap();
+    assert_eq!(bounds.num_cones, index.num_cones);
+
+    // Check unclustered contiguous blocks of same size as baseline for pruning tightness comparison.
+    let mut naive_ball_hits = 0usize;
+    let mut dual_cone_hits = 0usize;
+    let mut total_cone_evals = 0usize;
+
+    for q in 0..64usize {
+        let mut h = vec![0.0f32; hidden];
+        let proto = &protos[q % num_proto];
+        for d in 0..hidden {
+            // Alternate peaked alignment near a prototype and random directions.
+            h[d] = if q % 2 == 0 {
+                proto[d] * 3.0 + next_f32() * 0.15
+            } else {
+                next_f32() * 2.5
+            };
+        }
+        let h_norm = h.iter().map(|v| v * v).sum::<f32>().sqrt();
+
+        // Brute-force BF16 exact argmax.
+        let mut ref_best_val = f32::NEG_INFINITY;
+        let mut ref_best_id = 0usize;
+        for v in 0..vocab {
+            let mut dot = 0.0f32;
+            for d in 0..hidden {
+                let w = f32::from_bits((weights_bf16[v * hidden + d] as u32) << 16);
+                dot += w * h[d];
+            }
+            if dot > ref_best_val {
+                ref_best_val = dot;
+                ref_best_id = v;
+            }
+        }
+
+        // Hot pass first.
+        let mut best_val = f32::NEG_INFINITY;
+        let mut best_id = 0u32;
+        for &vid in &index.hot_ids {
+            let v = vid as usize;
+            let mut dot = 0.0f32;
+            for d in 0..hidden {
+                let w = f32::from_bits((weights_bf16[v * hidden + d] as u32) << 16);
+                dot += w * h[d];
+            }
+            if dot > best_val {
+                best_val = dot;
+                best_id = vid;
+            }
+        }
+
+        // Screen cones and evaluate only survivors.
+        for c in 0..index.num_cones {
+            let ub = bounds.dual_upper_bound(c, &h, h_norm);
+            let ball_only = LmHeadClusterCert::block_upper_bound(
+                &bounds.cone_centroids[c * hidden..(c + 1) * hidden],
+                bounds.r_ball[c],
+                &h,
+                h_norm,
+            );
+            total_cone_evals += 1;
+            if ball_only + 1e-4 * h_norm >= best_val {
+                naive_ball_hits += 1;
+            }
+            // Soundness invariant: Dual bound must never drop below any member's true dot product.
+            let st = index.cone_starts[c] as usize;
+            let cnt = index.cone_counts[c] as usize;
+            for &vid in &index.cone_cold_ids[st..st + cnt] {
+                let v = vid as usize;
+                let mut dot = 0.0f32;
+                for d in 0..hidden {
+                    let w = f32::from_bits((weights_bf16[v * hidden + d] as u32) << 16);
+                    dot += w * h[d];
+                }
+                assert!(ub + 1e-4 >= dot, "unsound dual UB {ub} < dot {dot} on q={q} c={c}");
+            }
+
+            if ub >= best_val {
+                dual_cone_hits += 1;
+                for &vid in &index.cone_cold_ids[st..st + cnt] {
+                    let v = vid as usize;
+                    let mut dot = 0.0f32;
+                    for d in 0..hidden {
+                        let w = f32::from_bits((weights_bf16[v * hidden + d] as u32) << 16);
+                        dot += w * h[d];
+                    }
+                    if dot > best_val {
+                        best_val = dot;
+                        best_id = vid;
+                    }
+                }
+            }
+        }
+
+        assert_eq!(best_id as usize, ref_best_id, "exact top-1 mismatch at query {q}");
+    }
+
+    assert!(dual_cone_hits <= naive_ball_hits, "dual={dual_cone_hits} > naive={naive_ball_hits}");
+    assert!(dual_cone_hits * 2 < total_cone_evals, "expected >50% pruning on clustered cones, kept {dual_cone_hits}/{total_cone_evals}");
+}
+

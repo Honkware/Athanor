@@ -110,6 +110,7 @@ dependencies = [
  "athanor-ir",
  "bytemuck",
  "half",
+ "libc",
  "memmap2",
  "serde",
  "serde_json",

@@ -1133,3 +1133,47 @@ fn oracle_moe_policy_qstar_and_hysteresis() {
         }
     );
 }
+
+#[test]
+fn oracle_bayesian_voi_arbiter() {
+    use athanor_sched::voi::{BayesianVoiArbiter, SpecArbiterPlan};
+
+    let mut arbiter = BayesianVoiArbiter::default();
+    assert_eq!(
+        arbiter.choose_pre_draft(4, 0, true),
+        SpecArbiterPlan::AutomatonForced { count: 4 }
+    );
+    assert_eq!(
+        arbiter.choose_pre_draft(0, 0, true),
+        SpecArbiterPlan::DFlash1Hop { verify_width: 8 }
+    );
+
+    // High confidence DFlash1 + strong suffix continuation expands beyond width 8.
+    let high_p = [0.97f32; 7];
+    let p_ext = arbiter.choose_post_dflash1(&high_p, 6, true);
+    assert!(
+        matches!(p_ext, SpecArbiterPlan::DFlashPlusSuffix { verify_width: 12 | 16, .. }),
+        "expected suffix extension, got {p_ext:?}"
+    );
+
+    // Low acceptance observations shift Bayesian posterior so 2-hop is NOT selected when uncertain.
+    for _ in 0..12 {
+        arbiter.observe_dflash_round(7, 0);
+    }
+    let low_p = [0.4f32; 7];
+    let p_low = arbiter.choose_post_dflash1(&low_p, 0, true);
+    assert_eq!(p_low, SpecArbiterPlan::DFlash1Hop { verify_width: 8 });
+
+    // Cold-start step cost at width=8 scales unobserved buckets proportionally instead of leaving T=1 at 2.25ms.
+    let mut cold = BayesianVoiArbiter::default();
+    let ratio_t1 = cold.verify_ms[0] / cold.verify_ms[2];
+    cold.update_step_cost(8, 54.0, Some(7.8));
+    assert!((cold.verify_ms[2] - 54.0).abs() < 1e-6);
+    assert!((cold.dflash_round_ms - 7.8).abs() < 1e-6);
+    assert!((cold.verify_ms[0] / cold.verify_ms[2] - ratio_t1).abs() < 1e-6);
+    let plan = cold.choose_pre_draft(0, 0, true);
+    assert!(
+        matches!(plan, SpecArbiterPlan::DFlash1Hop { verify_width } if verify_width >= 4),
+        "cold-start scaling collapsed to T=1: {plan:?}"
+    );
+}

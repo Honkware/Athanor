@@ -570,6 +570,9 @@ fn oracle_tiny_gguf_and_safetensors_end_to_end_parity() {
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
         gdn_defaults: None,
+        qwen4_hc: None,
+        qsa: None,
+        ple: None,
     };
     let h = 256usize;
     let q_gguf = dir.path.join("quant_256.gguf");

@@ -1,8 +1,11 @@
 pub mod blocks;
 pub mod checkpoint;
+pub mod cuda_driver;
 pub mod kv_codec;
 pub mod matmul;
 pub mod pack_abi;
+pub mod ple;
+pub mod ptx;
 pub mod tokenizer;
 pub mod vocab_trim;
 
@@ -16,6 +19,10 @@ pub use blocks::{
 pub use checkpoint::{
     FileByteRange, GgmlType, GgufArchive, QuantError, SafetensorsArchive, TensorMeta, TensorSource,
     write_gguf_file, write_gguf_file_with_arrays, write_safetensors_file,
+};
+pub use cuda_driver::{
+    CudaBuffer, CudaDriverContext, CudaDriverDeviceInfo, CudaEvent, CudaFunction, CudaGraphExec,
+    CudaModule, CudaPinnedBuf, CudaStream,
 };
 pub use kv_codec::{
     Bf16KvCodec, HqE8KvCodec, IsoQuantKvCodec, KvCodec, KvRingWords, Nvfp4Row144KvCodec,
@@ -33,5 +40,9 @@ pub use pack_abi::{
     cuda_q8_0_gemv_host, cuda_rmsnorm_f32_host, cuda_splitkv_decode_attn_host, kernel_table_v1,
     probe_cuda_device, run_cuda_graph_bench,
 };
+pub use ple::{HostPleStore, NgramHistory, PLE_NGRAM_HEADS, PLE_SHARDS, PLE_TOKEN_BYTES, PleParams};
+pub use ptx::PtxTarget;
 pub use tokenizer::Tokenizer;
-pub use vocab_trim::VocabTrimMap;
+pub use vocab_trim::{
+    HyperConeBounds, HyperConeIndex, LmHeadClusterCert, VocabTrimMap, build_hot_vocab_ids,
+};

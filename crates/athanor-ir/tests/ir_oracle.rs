@@ -160,3 +160,65 @@ fn oracle_decode_plan_signature_and_topology_override() {
         Some(WeightFormat::Q8_0)
     );
 }
+
+#[test]
+fn oracle_qwen4_hf_config_and_vram_fit() {
+    let q4_json = r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 40,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 248320,
+            "full_attention_interval": 4,
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "heads_per_ngram": 8,
+            "ngram_size": 3,
+            "ngram_vocab_size_base": 10000000,
+            "ple_conv_kernel_size": 4,
+            "ple_embed_dim": 2048,
+            "split_ngram_parts": 128,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 2048,
+            "partial_rotary_factor": 0.25,
+            "output_gate_type": "sigmoid",
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25
+            }
+        }
+    }"#;
+    let cfg = ModelConfig::from_hf_config_json(q4_json).unwrap();
+    assert!(cfg.is_qwen4_moe());
+    assert_eq!(cfg.gdn_layer_count(), 30);
+    assert_eq!(cfg.kv_layer_count(), 10);
+    assert_eq!(cfg.rope_theta, 10_000_000.0);
+    assert_eq!(cfg.qwen4_hc.unwrap().hc_count, 4);
+    assert_eq!(cfg.qsa.unwrap().indexer_budget, 2048);
+    assert_eq!(cfg.ple.unwrap().conv_dilation, 3);
+
+    let hw_5090 = SyntheticHardwareProbe::with_single_card(32, 64, (12, 0))
+        .probe()
+        .unwrap();
+    let plan = plan_vram(&cfg, &hw_5090, None).unwrap();
+    assert!(plan.fits_in_vram);
+    assert_eq!(plan.weight_format, WeightFormat::Nvfp4Sm120Swizzled);
+    assert_eq!(plan.moe_residency, MoeResidencyMode::AllVram);
+    assert!(plan.max_kv_tokens >= 16_384);
+}

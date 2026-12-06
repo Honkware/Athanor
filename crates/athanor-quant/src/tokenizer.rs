@@ -87,6 +87,16 @@ impl Tokenizer {
         Self::from_hf_json(&raw)
     }
 
+    pub fn open_model_dir(dir: &Path) -> Result<Option<Self>, QuantError> {
+        for rel in ["tokenizer.json", "tokenizer-compat/tokenizer.json"] {
+            let p = dir.join(rel);
+            if p.is_file() {
+                return Self::from_hf_file(&p).map(Some);
+            }
+        }
+        Ok(None)
+    }
+
     pub fn from_hf_json(raw: &str) -> Result<Self, QuantError> {
         let root: Value = serde_json::from_str(raw)?;
         let model = root
