@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace targets with warnings denied
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo check --workspace --all-targets
+      - name: Run workspace tests
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: cargo test --workspace
+      - name: Run PTX oracle tests
+        run: cargo test -p athanor-quant --test ptx_oracle
+      - name: Run Clippy correctness and warning gate
+        run: cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness -D warnings
+      - name: Check Colab runner syntax
+        run: python3 -m py_compile scripts/colab_runner.py
