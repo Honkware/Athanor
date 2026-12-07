@@ -424,7 +424,7 @@ fn launch_linear(
             let mut c_u = *cols;
             let mut had_u = *use_hadamard;
             let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
-            if t_count == 1 && gemv_smem <= 65536 {
+            if t_count == 1 && gemv_smem <= 49152 {
                 let func = match epi {
                     LinearEpilogue::StoreBf16 => &kernels.gemv_nvfp4_t1_bf16,
                     LinearEpilogue::StoreF32 => &kernels.gemv_nvfp4_t1_f32,
@@ -661,7 +661,7 @@ fn launch_gated_pair(
             let mut c_u = *cols;
             let mut had_u = *use_hadamard;
             let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
-            if t_count == 1 && gemv_smem <= 65536 {
+            if t_count == 1 && gemv_smem <= 49152 {
                 let func = match epi {
                     LinearEpilogue::GeGluPair => &kernels.gemv_nvfp4_t1_geglu,
                     _ => &kernels.gemv_nvfp4_t1_swiglu,

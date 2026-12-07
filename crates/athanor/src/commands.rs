@@ -1401,6 +1401,10 @@ pub fn parity_cmd(
         let logits_parity =
             compare_logits(&cpu_pre.logits, &gpu_pre.logits, &CalibrationBand::default(), 0)?;
         let hidden_parity = compare_hidden_states(&cpu_hidden, &gpu_hidden)?;
+        let hidden_dim = cpu_model.config().hidden_size as usize;
+        let last_off = cpu_hidden.len().saturating_sub(hidden_dim);
+        let last_token_hidden_parity =
+            compare_hidden_states(&cpu_hidden[last_off..], &gpu_hidden[last_off..])?;
 
         let steps = 8u32;
         let (cpu_tokens, _) = cpu_model.decode_greedy_loop(0, cpu_pre.next_token, steps, false)?;
@@ -1430,6 +1434,7 @@ pub fn parity_cmd(
             },
             "logits_parity": logits_parity,
             "hidden_parity": hidden_parity,
+            "last_token_hidden_parity": last_token_hidden_parity,
             "cpu_tokens": cpu_tokens,
             "gpu_eager_tokens": gpu_eager_tokens,
             "gpu_graph_tokens": gpu_graph_tokens,
@@ -1571,6 +1576,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
         for name in [
             "ptx.module_jit_all",
             "ptx.linear_nvfp4_parity",
+            "ptx.linear_fp8_parity",
             "ptx.gr_ple_parity",
             "ptx.gdn_chronostate_parity",
             "ptx.qsa_sparse_parity",

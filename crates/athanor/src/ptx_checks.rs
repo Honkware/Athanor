@@ -108,6 +108,10 @@ pub fn run_ptx_checks(
         tracker.run_cell("ptx.linear_nvfp4_parity", cell_linear_nvfp4)?;
     }
 
+    if matches_filter("ptx.linear_fp8_parity") {
+        tracker.run_cell("ptx.linear_fp8_parity", cell_linear_fp8)?;
+    }
+
     if matches_filter("ptx.gr_ple_parity") {
         tracker.run_cell("ptx.gr_ple_parity", cell_gr_ple)?;
     }
@@ -139,8 +143,256 @@ pub fn run_ptx_checks(
     Ok(())
 }
 
-fn cell_linear_nvfp4() -> Result<(), String> {
+fn cell_linear_fp8() -> Result<(), String> {
     let (ctx, stream, _target, kernels) = init_ptx_context()?;
+    let mut scratch = GpuQuantScratch::new(&ctx, 128 * 3072).map_err(|e| e.to_string())?;
+
+    for (rows, cols, t_count, with_outliers) in [
+        (64usize, 512usize, 4usize, false),
+        (64usize, 3072usize, 4usize, true),
+    ] {
+        let w_bf16 = make_bf16_vec(rows * cols, 301 + (cols as u64), 0.2);
+        let mut x_bf16 = make_bf16_vec(t_count * cols, 401 + (cols as u64), 0.25);
+        if with_outliers {
+            x_bf16[0] = f32_to_bf16_bits(1500.0);
+            x_bf16[2 * cols + 17] = f32_to_bf16_bits(-1200.0);
+        }
+
+        let x_dev = upload_slice(&ctx, &stream, &x_bf16).map_err(|e| e.to_string())?;
+        let y_t1_dev = alloc_dev_bytes(&ctx, &stream, rows * 2)?;
+        let y_tm_dev = alloc_dev_bytes(&ctx, &stream, t_count * rows * 4)?;
+        let q = quantize_bf16_matrix_gpu(
+            &ctx,
+            &stream,
+            &kernels,
+            &mut scratch,
+            &w_bf16,
+            rows,
+            cols,
+            DenseQuantMode::Fp8,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let QuantLinear::Fp8 { w, scales, .. } = &q else {
+            return Err("expected Fp8 linear weights".into());
+        };
+
+        let mut xp = x_dev.dev_ptr();
+        let mut wp = w.dev_ptr();
+        let mut sp = scales.dev_ptr();
+        let mut yt1 = y_t1_dev.dev_ptr();
+        let mut ytm = y_tm_dev.dev_ptr();
+        let mut aux = 0u64;
+        let mut xs = 0u64;
+        let mut n_u = rows as u32;
+        let mut c_u = cols as u32;
+        let mut t_u = t_count as u32;
+
+        let mut p_t1 = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sp).cast(),
+            addr_of_mut!(yt1).cast(),
+            addr_of_mut!(aux).cast(),
+            addr_of_mut!(xs).cast(),
+            addr_of_mut!(n_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        // SAFETY: Buffers and kernel params match gemv_fp8_t1_bf16 contract.
+        unsafe {
+            kernels
+                .gemv_fp8_t1_bf16
+                .launch((n_u.div_ceil(8), 1, 1), (128, 1, 1), c_u * 4, &stream, false, &mut p_t1)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut p_tm = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sp).cast(),
+            addr_of_mut!(ytm).cast(),
+            addr_of_mut!(aux).cast(),
+            addr_of_mut!(xs).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(n_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        // SAFETY: Buffers and kernel params match linear_fp8_f32 contract.
+        unsafe {
+            kernels
+                .linear_fp8_f32
+                .launch(
+                    (n_u.div_ceil(16), t_u.div_ceil(8), 1),
+                    (256, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut p_tm,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut y_t1_host = vec![0u16; rows];
+        let mut y_tm_host = vec![0.0f32; t_count * rows];
+        y_t1_dev.dtoh_async(&mut y_t1_host, &stream).map_err(|e| e.to_string())?;
+        y_tm_dev.dtoh_async(&mut y_tm_host, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for r in 0..rows {
+            let g1 = bf16_bits_to_f32(y_t1_host[r]) as f64;
+            let gm = y_tm_host[r] as f64;
+            let tol = 0.05f64.max(gm.abs() * 2e-2);
+            if (g1 - gm).abs() > tol {
+                return Err(format!("fp8 cols={cols} t1 vs tm row {r}: {g1} vs {gm}"));
+            }
+        }
+
+        let mut gpu_all = Vec::with_capacity(t_count * rows);
+        let mut ref_all = Vec::with_capacity(t_count * rows);
+        for t in 0..t_count {
+            for r in 0..rows {
+                let mut sum = 0.0f64;
+                for c in 0..cols {
+                    sum += (bf16_bits_to_f32(w_bf16[r * cols + c]) as f64)
+                        * (bf16_bits_to_f32(x_bf16[t * cols + c]) as f64);
+                }
+                gpu_all.push(y_tm_host[t * rows + r] as f64);
+                ref_all.push(sum);
+            }
+        }
+        let cos = cosine_f64(&gpu_all, &ref_all);
+        if !(cos >= 0.998) {
+            return Err(format!("fp8 cols={cols} cosine {cos:.5} < 0.998"));
+        }
+    }
+
+    {
+        let inter = 64usize;
+        let cols = 1024usize;
+        let t_count = 4usize;
+        let g_bf16 = make_bf16_vec(inter * cols, 501, 0.2);
+        let u_bf16 = make_bf16_vec(inter * cols, 502, 0.2);
+        let x_bf16 = make_bf16_vec(t_count * cols, 503, 0.25);
+        let mut comb = Vec::with_capacity(g_bf16.len() + u_bf16.len());
+        comb.extend_from_slice(&g_bf16);
+        comb.extend_from_slice(&u_bf16);
+
+        let x_dev = upload_slice(&ctx, &stream, &x_bf16).map_err(|e| e.to_string())?;
+        let y_t1_dev = alloc_dev_bytes(&ctx, &stream, inter * 2)?;
+        let y_tm_dev = alloc_dev_bytes(&ctx, &stream, t_count * inter * 2)?;
+        let q = quantize_bf16_matrix_gpu(
+            &ctx,
+            &stream,
+            &kernels,
+            &mut scratch,
+            &comb,
+            inter * 2,
+            cols,
+            DenseQuantMode::Fp8,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let QuantLinear::Fp8 { w, scales, .. } = &q else {
+            return Err("expected Fp8 swiglu weights".into());
+        };
+
+        let mut xp = x_dev.dev_ptr();
+        let mut wp = w.dev_ptr();
+        let mut sp = scales.dev_ptr();
+        let mut yt1 = y_t1_dev.dev_ptr();
+        let mut ytm = y_tm_dev.dev_ptr();
+        let mut aux = 0u64;
+        let mut xs = 0u64;
+        let mut n_u = inter as u32;
+        let mut c_u = cols as u32;
+        let mut t_u = t_count as u32;
+
+        let mut p_t1 = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sp).cast(),
+            addr_of_mut!(yt1).cast(),
+            addr_of_mut!(aux).cast(),
+            addr_of_mut!(xs).cast(),
+            addr_of_mut!(n_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        // SAFETY: Buffers match gemv_fp8_t1_swiglu contract.
+        unsafe {
+            kernels
+                .gemv_fp8_t1_swiglu
+                .launch((n_u.div_ceil(4), 1, 1), (128, 1, 1), c_u * 4, &stream, false, &mut p_t1)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut p_tm = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(sp).cast(),
+            addr_of_mut!(ytm).cast(),
+            addr_of_mut!(aux).cast(),
+            addr_of_mut!(xs).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(n_u).cast(),
+            addr_of_mut!(c_u).cast(),
+        ];
+        // SAFETY: Buffers match linear_fp8_swiglu contract.
+        unsafe {
+            kernels
+                .linear_fp8_swiglu
+                .launch(
+                    (n_u.div_ceil(16), t_u.div_ceil(8), 1),
+                    (256, 1, 1),
+                    0,
+                    &stream,
+                    false,
+                    &mut p_tm,
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut y_t1_host = vec![0u16; inter];
+        let mut y_tm_host = vec![0u16; t_count * inter];
+        y_t1_dev.dtoh_async(&mut y_t1_host, &stream).map_err(|e| e.to_string())?;
+        y_tm_dev.dtoh_async(&mut y_tm_host, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for r in 0..inter {
+            let g1 = bf16_bits_to_f32(y_t1_host[r]) as f64;
+            let gm = bf16_bits_to_f32(y_tm_host[r]) as f64;
+            let tol = 0.05f64.max(gm.abs() * 2e-2);
+            if (g1 - gm).abs() > tol {
+                return Err(format!("fp8 swiglu t1 vs tm row {r}: {g1} vs {gm}"));
+            }
+        }
+
+        let mut gpu_all = Vec::with_capacity(t_count * inter);
+        let mut ref_all = Vec::with_capacity(t_count * inter);
+        for t in 0..t_count {
+            for r in 0..inter {
+                let mut gd = 0.0f64;
+                let mut ud = 0.0f64;
+                for c in 0..cols {
+                    let xv = bf16_bits_to_f32(x_bf16[t * cols + c]) as f64;
+                    gd += (bf16_bits_to_f32(g_bf16[r * cols + c]) as f64) * xv;
+                    ud += (bf16_bits_to_f32(u_bf16[r * cols + c]) as f64) * xv;
+                }
+                let sw = (gd / (1.0 + (-gd).exp())) * ud;
+                gpu_all.push(bf16_bits_to_f32(y_tm_host[t * inter + r]) as f64);
+                ref_all.push(sw);
+            }
+        }
+        let cos = cosine_f64(&gpu_all, &ref_all);
+        if !(cos >= 0.998) {
+            return Err(format!("fp8 swiglu cosine {cos:.5} < 0.998"));
+        }
+    }
+
+    Ok(())
+}
+
+fn cell_linear_nvfp4() -> Result<(), String> {
+    let (ctx, stream, target, kernels) = init_ptx_context()?;
     let mut scratch = GpuQuantScratch::new(&ctx, 64 * 512).map_err(|e| e.to_string())?;
     let rows = 64usize;
     let cols = 512usize;
@@ -1315,6 +1567,271 @@ fn cell_linear_nvfp4() -> Result<(), String> {
     if cosine_f64(&nv_sw_gpu, &nv_sw_ref) < 0.999 {
         return Err("nvfp4 swiglu mma cosine below 0.999".into());
     }
+
+    // Qwen3-scale NVFP4 stress (cols=3072 > 2048 overflow SMEM, multi-K_SLICE, outliers > 512).
+    {
+        let rows_q = 64usize;
+        let cols_q = 3072usize;
+        let t_q = 4usize;
+        let w_q = make_bf16_vec(rows_q * cols_q, 901, 0.2);
+        let mut x_q = make_bf16_vec(t_q * cols_q, 902, 0.25);
+        x_q[0] = f32_to_bf16_bits(1500.0);
+        x_q[2 * cols_q + 17] = f32_to_bf16_bits(-1200.0);
+        let xq_dev = upload_slice(&ctx, &stream, &x_q).map_err(|e| e.to_string())?;
+        let y1_q_dev = alloc_dev_bytes(&ctx, &stream, rows_q * 2)?;
+        let ym_q_dev = alloc_dev_bytes(&ctx, &stream, t_q * rows_q * 4)?;
+
+        for (mode, had) in [
+            (DenseQuantMode::Nvfp4NoHad, 0u32),
+            (DenseQuantMode::Nvfp4, 1u32),
+        ] {
+            let qq = quantize_bf16_matrix_gpu(
+                &ctx,
+                &stream,
+                &kernels,
+                &mut scratch,
+                &w_q,
+                rows_q,
+                cols_q,
+                mode,
+            )
+            .map_err(|e| e.to_string())?;
+            let QuantLinear::Nvfp4 {
+                packed,
+                scales,
+                scale2,
+                ..
+            } = &qq
+            else {
+                return Err("expected Nvfp4 linear weights for Qwen3 stress".into());
+            };
+
+            let mut xp = xq_dev.dev_ptr();
+            let mut wp = packed.dev_ptr();
+            let mut sp = scales.dev_ptr();
+            let mut s2p = scale2.dev_ptr();
+            let mut yt1 = y1_q_dev.dev_ptr();
+            let mut ytm = ym_q_dev.dev_ptr();
+            let mut aux = 0u64;
+            let mut xs = 0u64;
+            let mut n_u = rows_q as u32;
+            let mut c_u = cols_q as u32;
+            let mut t_u = t_q as u32;
+            let mut had_u = had;
+            let smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+
+            let mut p1 = [
+                addr_of_mut!(xp).cast(),
+                addr_of_mut!(wp).cast(),
+                addr_of_mut!(sp).cast(),
+                addr_of_mut!(s2p).cast(),
+                addr_of_mut!(yt1).cast(),
+                addr_of_mut!(aux).cast(),
+                addr_of_mut!(xs).cast(),
+                addr_of_mut!(n_u).cast(),
+                addr_of_mut!(c_u).cast(),
+                addr_of_mut!(had_u).cast(),
+            ];
+            // SAFETY: Buffers and kernel params match gemv_nvfp4_t1_bf16 for cols=3072.
+            unsafe {
+                kernels
+                    .gemv_nvfp4_t1_bf16
+                    .launch((n_u.div_ceil(8), 1, 1), (128, 1, 1), smem, &stream, false, &mut p1)
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let mut pm = [
+                addr_of_mut!(xp).cast(),
+                addr_of_mut!(wp).cast(),
+                addr_of_mut!(sp).cast(),
+                addr_of_mut!(s2p).cast(),
+                addr_of_mut!(ytm).cast(),
+                addr_of_mut!(aux).cast(),
+                addr_of_mut!(xs).cast(),
+                addr_of_mut!(t_u).cast(),
+                addr_of_mut!(n_u).cast(),
+                addr_of_mut!(c_u).cast(),
+                addr_of_mut!(had_u).cast(),
+            ];
+            // SAFETY: Buffers and kernel params match linear_nvfp4_f32 for cols=3072.
+            unsafe {
+                kernels
+                    .linear_nvfp4_f32
+                    .launch(
+                        (n_u.div_ceil(16), t_u.div_ceil(8), 1),
+                        (256, 1, 1),
+                        0,
+                        &stream,
+                        false,
+                        &mut pm,
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+
+            let mut y1_h = vec![0u16; rows_q];
+            let mut ym_h = vec![0.0f32; t_q * rows_q];
+            y1_q_dev.dtoh_async(&mut y1_h, &stream).map_err(|e| e.to_string())?;
+            ym_q_dev.dtoh_async(&mut ym_h, &stream).map_err(|e| e.to_string())?;
+            stream.sync().map_err(|e| e.to_string())?;
+
+            for r in 0..rows_q {
+                let g1 = bf16_bits_to_f32(y1_h[r]) as f64;
+                let gm = ym_h[r] as f64;
+                let tol = 0.05f64.max(gm.abs() * 2e-2);
+                if (g1 - gm).abs() > tol {
+                    return Err(format!(
+                        "nvfp4 cols=3072 had={had} t1 vs tm row {r}: {g1} vs {gm}"
+                    ));
+                }
+            }
+
+            let mut gpu_all = Vec::with_capacity(t_q * rows_q);
+            let mut ref_all = Vec::with_capacity(t_q * rows_q);
+            for t in 0..t_q {
+                for r in 0..rows_q {
+                    let mut sum = 0.0f64;
+                    for c in 0..cols_q {
+                        sum += (bf16_bits_to_f32(w_q[r * cols_q + c]) as f64)
+                            * (bf16_bits_to_f32(x_q[t * cols_q + c]) as f64);
+                    }
+                    gpu_all.push(ym_h[t * rows_q + r] as f64);
+                    ref_all.push(sum);
+                }
+            }
+            let cos = cosine_f64(&gpu_all, &ref_all);
+            if !(cos >= 0.99) {
+                return Err(format!("nvfp4 cols=3072 had={had} cosine {cos:.5} < 0.99"));
+            }
+        }
+    }
+
+    // Batched lm_head_full_argmax_nvfp4 vs lm_head_logits_nvfp4 across t=4 rows (h=2048).
+    {
+        let u_kernels = UnifiedKernels::compile_and_load(&ctx, target).map_err(|e| e.to_string())?;
+        let vocab_lm = 256usize;
+        let h_lm = 2048usize;
+        let t_lm = 4usize;
+        let h_bf16 = make_bf16_vec(t_lm * h_lm, 903, 0.3);
+        let w_bf16 = make_bf16_vec(vocab_lm * h_lm, 904, 0.35);
+
+        let h_dev = upload_slice(&ctx, &stream, &h_bf16).map_err(|e| e.to_string())?;
+        let ql = quantize_bf16_matrix_gpu(
+            &ctx,
+            &stream,
+            &kernels,
+            &mut scratch,
+            &w_bf16,
+            vocab_lm,
+            h_lm,
+            DenseQuantMode::Nvfp4NoHad,
+        )
+        .map_err(|e| e.to_string())?;
+        let QuantLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            ..
+        } = &ql
+        else {
+            return Err("expected Nvfp4 lm_head weights".into());
+        };
+        let mut sc2_h = [0.0f32; 1];
+        scale2.dtoh_async(&mut sc2_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let logits_dev = alloc_dev_bytes(&ctx, &stream, t_lm * vocab_lm * 4)?;
+        let bp_dev = alloc_dev_bytes(&ctx, &stream, t_lm * 8)?;
+        let arg_dev = alloc_dev_bytes(&ctx, &stream, t_lm * 4)?;
+
+        let mut hp = h_dev.dev_ptr();
+        let mut wp = packed.dev_ptr();
+        let mut ws = scales.dev_ptr();
+        let mut s2p = scale2.dev_ptr();
+        let mut sc2_f = sc2_h[0];
+        let mut out_p = logits_dev.dev_ptr();
+        let mut bp_p = bp_dev.dev_ptr();
+        let mut arg_p = arg_dev.dev_ptr();
+        let mut t_u = t_lm as u32;
+        let mut v_u = vocab_lm as u32;
+        let mut h_u = h_lm as u32;
+
+        let mut lp = [
+            addr_of_mut!(hp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(ws).cast(),
+            addr_of_mut!(sc2_f).cast(),
+            addr_of_mut!(out_p).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(v_u).cast(),
+            addr_of_mut!(h_u).cast(),
+        ];
+        // SAFETY: Buffers and kernel params match lm_head_logits_nvfp4 for t=4 rows.
+        unsafe {
+            u_kernels
+                .lm_head_logits_nvfp4
+                .launch((v_u.div_ceil(4), t_u, 1), (128, 1, 1), 0, &stream, false, &mut lp)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut fp = [
+            addr_of_mut!(hp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(ws).cast(),
+            addr_of_mut!(s2p).cast(),
+            addr_of_mut!(bp_p).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(v_u).cast(),
+            addr_of_mut!(h_u).cast(),
+        ];
+        // SAFETY: Buffers and kernel params match lm_head_full_argmax_nvfp4 for t=4 rows.
+        unsafe {
+            u_kernels
+                .lm_head_full_argmax_nvfp4
+                .launch((32, t_u.div_ceil(8), 1), (128, 1, 1), 8 * h_u * 2, &stream, false, &mut fp)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut up = [
+            addr_of_mut!(bp_p).cast(),
+            addr_of_mut!(arg_p).cast(),
+            addr_of_mut!(t_u).cast(),
+        ];
+        // SAFETY: Buffers match lm_head_unpack_argmax for t=4 rows.
+        unsafe {
+            u_kernels
+                .lm_head_unpack_argmax
+                .launch((1, 1, 1), (64, 1, 1), 0, &stream, false, &mut up)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut logits_h = vec![0.0f32; t_lm * vocab_lm];
+        let mut arg_h = vec![0u32; t_lm];
+        logits_dev.dtoh_async(&mut logits_h, &stream).map_err(|e| e.to_string())?;
+        arg_dev.dtoh_async(&mut arg_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for t in 0..t_lm {
+            let row = &logits_h[t * vocab_lm..(t + 1) * vocab_lm];
+            let mut best_id = 0usize;
+            let mut best_val = f32::NEG_INFINITY;
+            for (i, &v) in row.iter().enumerate() {
+                if !v.is_finite() {
+                    return Err(format!("lm_head_logits_nvfp4 non-finite at row {t} col {i}"));
+                }
+                if v > best_val {
+                    best_val = v;
+                    best_id = i;
+                }
+            }
+            if arg_h[t] != best_id as u32 {
+                return Err(format!(
+                    "lm_head_full_argmax_nvfp4 row {t} mismatch: got {} vs logits argmax {best_id}",
+                    arg_h[t]
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 

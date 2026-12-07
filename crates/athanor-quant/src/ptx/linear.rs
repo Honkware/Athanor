@@ -345,7 +345,8 @@ fn emit_quantize_bf16_to_nvfp4(k: &mut PtxKernel) {
     k.emit(format!("mov.b16 {z16}, 0;"));
     k.emit(format!("mov.b32 {b32_pk}, {{{bs_b16}, {z16}}};"));
     k.emit(format!("mov.b32 {base_code}, {b32_pk};"));
-    k.emit(format!("and.b32 {base_code}, {base_code}, 0x7e;"));
+    k.emit(format!("and.b32 {base_code}, {base_code}, 0x7f;"));
+    k.emit(format!("min.u32 {base_code}, {base_code}, 0x7e;"));
     k.emit(format!("max.u32 {base_code}, {base_code}, 1;"));
 
     let best_err = k.reg(PtxType::F32);

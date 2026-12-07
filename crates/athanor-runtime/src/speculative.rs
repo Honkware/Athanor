@@ -888,7 +888,7 @@ where
     F: FnMut(u32) -> bool,
 {
     let draft_slot = 0u32;
-    let k_step = draft_k.clamp(1, 16);
+    let k_step = draft_k.clamp(1, 15);
     let max_ctx = (target.config().max_seq_len as usize).min(draft.config().max_seq_len as usize);
     if prompt_ids.len() >= max_ctx {
         return Err(RuntimeError::InvalidArgument(format!(
@@ -905,22 +905,128 @@ where
         Vec::new()
     };
 
+    let init_action = guard.as_deref().map(LoopGuard::next_action);
+    if init_action == Some(GuardAction::StopRepetition) {
+        let events = guard
+            .as_deref()
+            .map(|g| g.events().to_vec())
+            .unwrap_or_default();
+        return Ok((
+            Vec::new(),
+            SpeculativeRunStats {
+                events,
+                repetition_stopped: true,
+                ..SpeculativeRunStats::default()
+            },
+        ));
+    }
+
     let t0 = Instant::now();
     target.reset_sequence(slot)?;
     draft.reset_sequence(draft_slot)?;
-    let init_need = next_step_needs_logits(sampling, &history, guard.as_deref());
-    let mut cur_target = prefill_pred(target, slot, prompt_ids, init_need)?;
-    let mut cur_draft = prefill_pred(draft, draft_slot, prompt_ids, false)?;
-    let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut rng = SplitMix64(sampling.seed);
+    let first_opt = if let Some(GuardAction::ForceToken(ftok)) = init_action {
+        let _ = target.prefill_greedy(slot, prompt_ids)?; // ignore: KV state warmed; forced token overrides first argmax
+        Some(ftok)
+    } else {
+        let init_need = next_step_needs_logits(sampling, &history, guard.as_deref());
+        match prefill_pred(target, slot, prompt_ids, init_need)? {
+            StepPred::Greedy(t) => Some(t),
+            StepPred::Logits(logits) => pick_single_step_token(
+                &logits,
+                sampling,
+                &history,
+                None,
+                None,
+                guard.as_deref(),
+                eos,
+                &mut rng,
+            )?
+            .map(|(t, _)| t),
+        }
+    };
+
+    let Some(first_tok) = first_opt else {
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let repetition_stopped = guard
+            .as_deref()
+            .is_some_and(|g| g.next_action() == GuardAction::StopRepetition);
+        target.reset_sequence(slot)?;
+        draft.reset_sequence(draft_slot)?;
+        let events = guard
+            .as_deref()
+            .map(|g| g.events().to_vec())
+            .unwrap_or_default();
+        return Ok((
+            Vec::new(),
+            SpeculativeRunStats {
+                events,
+                repetition_stopped,
+                ttft_ms,
+                decode_ms: 0.0,
+                ..SpeculativeRunStats::default()
+            },
+        ));
+    };
 
     let mut generated = Vec::with_capacity(max_new_tokens);
-    let mut rng = SplitMix64(sampling.seed);
     let mut drafted_tokens_total = 0usize;
     let mut accepted_tokens_total = 0usize;
     let mut repetition_stopped = false;
     let mut utf8 = StackUtf8::new();
     let mut piece_buf = [0u8; 64];
+
+    let first_is_eos = target.config().eos_token_ids.contains(&first_tok)
+        || target.tokenizer().eos_id() == Some(first_tok);
+    generated.push(first_tok);
+    if track_history {
+        history.push(first_tok);
+    }
+    let first_cont = on_token(first_tok);
+    let first_guard_stop = if !first_is_eos
+        && let Some(g) = guard.as_deref_mut()
+    {
+        let piece = utf8.push(first_tok, target.tokenizer(), &mut piece_buf);
+        g.observe_token(first_tok, piece, false) == GuardAction::StopRepetition
+    } else {
+        false
+    };
+    if first_guard_stop {
+        repetition_stopped = true;
+    }
+    let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if !first_cont
+        || first_is_eos
+        || first_guard_stop
+        || generated.len() >= max_new_tokens
+        || prompt_ids.len() + 1 >= max_ctx
+    {
+        target.reset_sequence(slot)?;
+        draft.reset_sequence(draft_slot)?;
+        let events = guard
+            .as_deref()
+            .map(|g| g.events().to_vec())
+            .unwrap_or_default();
+        return Ok((
+            generated,
+            SpeculativeRunStats {
+                events,
+                repetition_stopped,
+                ttft_ms,
+                decode_ms: 0.0,
+                ..SpeculativeRunStats::default()
+            },
+        ));
+    }
+
+    let mut draft_init = Vec::with_capacity(prompt_ids.len() + 1);
+    draft_init.extend_from_slice(prompt_ids);
+    draft_init.push(first_tok);
+    let (mut cur_draft_tok, _) = draft.prefill_greedy(draft_slot, &draft_init)?;
     let decode_start = Instant::now();
+    let mut pending_tok = first_tok;
 
     while generated.len() < max_new_tokens {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -943,36 +1049,64 @@ where
         if remaining_gen == 1
             || remaining_ctx <= 2
             || guard_intervening
-            || matches!(cur_target, StepPred::Logits(_))
+            || sampling.needs_full_logits(&history, None)
         {
-            let tok = if let Some(GuardAction::ForceToken(ftok)) = guard_action {
-                ftok
-            } else {
-                match &cur_target {
-                    StepPred::Logits(logits) => {
-                        let Some((t, _)) = pick_single_step_token(
-                            logits,
-                            sampling,
-                            &history,
-                            None,
-                            None,
-                            guard.as_deref(),
-                            eos,
-                            &mut rng,
-                        )?
-                        else {
-                            if guard
-                                .as_deref()
-                                .is_some_and(|g| g.next_action() == GuardAction::StopRepetition)
-                            {
-                                repetition_stopped = true;
-                            }
-                            break;
-                        };
-                        t
-                    }
-                    StepPred::Greedy(t) => *t,
+            if let Some(GuardAction::ForceToken(ftok)) = guard_action {
+                let is_eos = target.config().eos_token_ids.contains(&ftok)
+                    || target.tokenizer().eos_id() == Some(ftok);
+                generated.push(ftok);
+                if track_history {
+                    history.push(ftok);
                 }
+                let cont = on_token(ftok);
+                let guard_stop = if !is_eos
+                    && let Some(g) = guard.as_deref_mut()
+                {
+                    let piece = utf8.push(ftok, target.tokenizer(), &mut piece_buf);
+                    g.observe_token(ftok, piece, false) == GuardAction::StopRepetition
+                } else {
+                    false
+                };
+                if guard_stop {
+                    repetition_stopped = true;
+                }
+                if !cont
+                    || is_eos
+                    || guard_stop
+                    || generated.len() >= max_new_tokens
+                    || committed_len + 1 >= max_ctx
+                {
+                    break;
+                }
+                let _ = target.decode_step_greedy(slot, pending_tok)?; // ignore: KV state advanced; forced token already emitted
+                cur_draft_tok = draft.decode_step_greedy(draft_slot, ftok)?.0;
+                pending_tok = ftok;
+                continue;
+            }
+
+            let need_logits = next_step_needs_logits(sampling, &history, guard.as_deref());
+            let picked = match decode_pred(target, slot, pending_tok, need_logits)? {
+                StepPred::Greedy(t) => Some(t),
+                StepPred::Logits(logits) => pick_single_step_token(
+                    &logits,
+                    sampling,
+                    &history,
+                    None,
+                    None,
+                    guard.as_deref(),
+                    eos,
+                    &mut rng,
+                )?
+                .map(|(t, _)| t),
+            };
+            let Some(tok) = picked else {
+                if guard
+                    .as_deref()
+                    .is_some_and(|g| g.next_action() == GuardAction::StopRepetition)
+                {
+                    repetition_stopped = true;
+                }
+                break;
             };
 
             let is_eos = target.config().eos_token_ids.contains(&tok)
@@ -992,36 +1126,34 @@ where
             };
             if guard_stop {
                 repetition_stopped = true;
+            }
+            if !cont
+                || is_eos
+                || guard_stop
+                || generated.len() >= max_new_tokens
+                || committed_len + 1 >= max_ctx
+            {
                 break;
             }
-            if !cont || is_eos || generated.len() >= max_new_tokens || committed_len + 1 >= max_ctx {
-                break;
-            }
-            let next_need = next_step_needs_logits(sampling, &history, guard.as_deref());
-            cur_target = decode_pred(target, slot, tok, next_need)?;
-            cur_draft = decode_pred(draft, draft_slot, tok, false)?;
+            cur_draft_tok = draft.decode_step_greedy(draft_slot, tok)?.0;
+            pending_tok = tok;
             continue;
         }
 
-        let t0_tok = match cur_target {
-            StepPred::Greedy(tok) => tok,
-            StepPred::Logits(_) => unreachable!("Logits branch handled by single-step guard"),
-        };
-        let d0_tok = match cur_draft {
-            StepPred::Greedy(tok) => tok,
-            StepPred::Logits(_) => unreachable!("draft never uses Logits on fast greedy path"),
-        };
-
         let block_k = k_step.min(remaining_gen - 1).min(remaining_ctx - 1);
         let mut draft_tokens = Vec::with_capacity(block_k);
-        draft_tokens.push(d0_tok);
-        let mut prev_d = d0_tok;
+        draft_tokens.push(cur_draft_tok);
+        let mut prev_d = cur_draft_tok;
         for _ in 1..block_k {
             let (next_d, _) = draft.decode_step_greedy(draft_slot, prev_d)?;
             draft_tokens.push(next_d);
             prev_d = next_d;
         }
         drafted_tokens_total += draft_tokens.len();
+
+        let mut verify_batch = Vec::with_capacity(block_k + 1);
+        verify_batch.push(pending_tok);
+        verify_batch.extend_from_slice(&draft_tokens);
 
         let dry_triggers_in_block = if sampling.has_dry() {
             let mut probe_hist = history.clone();
@@ -1040,14 +1172,10 @@ where
 
         let mut accepted = Vec::with_capacity(block_k + 1);
         if !dry_triggers_in_block {
-            let verified_toks = target.verify_tokens_greedy(slot, &draft_tokens)?;
+            let target_preds = target.verify_tokens_greedy(slot, &verify_batch)?;
             let mut mismatch = false;
             for i in 0..block_k {
-                let expected = if i == 0 {
-                    t0_tok
-                } else {
-                    verified_toks[i - 1]
-                };
+                let expected = target_preds[i];
                 if draft_tokens[i] == expected {
                     accepted.push(draft_tokens[i]);
                 } else {
@@ -1056,30 +1184,25 @@ where
                     break;
                 }
             }
-            if !mismatch && let Some(&bonus) = verified_toks.get(block_k - 1) {
+            if !mismatch && let Some(&bonus) = target_preds.get(block_k) {
                 accepted.push(bonus);
             }
         } else {
-            let verified_rows = target.verify_tokens_with_logits(slot, &draft_tokens)?;
+            let verified_rows = target.verify_tokens_with_logits(slot, &verify_batch)?;
             let mut cand_hist = history.clone();
             let mut mismatch = false;
             for i in 0..block_k {
-                let expected = if i == 0 {
-                    t0_tok
-                } else {
-                    let Some(tok) = sample_logits_with_bias(
-                        &verified_rows[i - 1],
-                        None,
-                        None,
-                        &cand_hist,
-                        sampling,
-                        None,
-                        &mut rng,
-                    ) else {
-                        mismatch = true;
-                        break;
-                    };
-                    tok
+                let Some(expected) = sample_logits_with_bias(
+                    &verified_rows[i],
+                    None,
+                    None,
+                    &cand_hist,
+                    sampling,
+                    None,
+                    &mut rng,
+                ) else {
+                    mismatch = true;
+                    break;
                 };
                 if draft_tokens[i] == expected {
                     accepted.push(draft_tokens[i]);
@@ -1091,7 +1214,7 @@ where
                 }
             }
             if !mismatch
-                && let Some(bonus_row) = verified_rows.get(block_k - 1)
+                && let Some(bonus_row) = verified_rows.get(block_k)
                 && let Some(bonus) = sample_logits_with_bias(
                     bonus_row,
                     None,
@@ -1107,7 +1230,7 @@ where
         }
 
         if accepted.is_empty() {
-            target.rewind_slot(slot, committed_len)?;
+            target.rewind_slot(slot, committed_len - 1)?;
             draft.rewind_slot(draft_slot, committed_len)?;
             break;
         }
@@ -1156,30 +1279,28 @@ where
             .count();
         accepted_tokens_total += matching_draft;
 
-        if done || generated.len() >= max_new_tokens {
+        if done || generated.len() >= max_new_tokens || committed_len + commit_count >= max_ctx {
             break;
         }
 
-        let next_need = next_step_needs_logits(sampling, &history, guard.as_deref());
         let target_keep = committed_len + commit_count - 1;
-        if commit_count <= block_k {
+        if target.sequence_len(slot)? > target_keep {
             target.rewind_slot(slot, target_keep)?;
-            cur_target = decode_pred(target, slot, accepted[commit_count - 1], next_need)?;
-        } else {
-            cur_target = decode_pred(target, slot, accepted[block_k], next_need)?;
         }
 
+        let new_pending = accepted[commit_count - 1];
         if commit_count <= block_k {
             let draft_keep = committed_len + commit_count - 1;
             if draft.sequence_len(draft_slot)? > draft_keep {
                 draft.rewind_slot(draft_slot, draft_keep)?;
             }
-            cur_draft = decode_pred(draft, draft_slot, accepted[commit_count - 1], false)?;
+            cur_draft_tok = draft.decode_step_greedy(draft_slot, new_pending)?.0;
         } else {
-            let tail_toks = [draft_tokens[block_k - 1], accepted[block_k]];
+            let tail_toks = [draft_tokens[block_k - 1], new_pending];
             let tail = draft.verify_tokens_greedy(draft_slot, &tail_toks)?;
-            cur_draft = StepPred::Greedy(*tail.last().expect("two tail predictions returned"));
+            cur_draft_tok = *tail.last().expect("two tail predictions returned");
         }
+        pending_tok = new_pending;
     }
 
     target.reset_sequence(slot)?;
