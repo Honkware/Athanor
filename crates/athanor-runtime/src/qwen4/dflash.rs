@@ -1,5 +1,7 @@
 use crate::engine::RuntimeError;
-use crate::qwen4::forward::{launch_linear, launch_linear_kway_nvfp4, launch_swiglu};
+use crate::qwen4::forward::{
+    launch_linear, launch_linear_kway_nvfp4, launch_linear_splitk, launch_swiglu,
+};
 use crate::qwen4::weights::{QuantLinear, QuantSwiGlu, Qwen4Kernels, Qwen4Weights};
 use athanor_quant::ptx::LinearEpilogue;
 use athanor_quant::{CudaBuffer, CudaDriverContext, CudaStream};
@@ -125,7 +127,8 @@ impl DFlash2Module {
         let max_ingest = 16usize.max(block_size);
         let conv_proj_rows = 2 * 2 * (hidden_size / group_size);
         let n_slots = block_size - 1;
-        let n_parts = ((ctx.info.sm_count.max(1) as u32) * 2).clamp(64, 512);
+        let n_parts_mult = if n_slots <= 4 { 4 } else { 2 };
+        let n_parts = ((ctx.info.sm_count.max(1) as u32) * n_parts_mult).clamp(64, 768);
 
         Ok(Self {
             target_layer_ids,
@@ -452,6 +455,8 @@ impl DFlash2Module {
         anchor_buf: &CudaBuffer,
         scb_pos_ptr: u64,
         ctx_len_override: u32,
+        splitk_part: u64,
+        max_splitk_rows: usize,
         pdl: bool,
     ) -> Result<(), RuntimeError> {
         stream.dtod_copy_async(&self.mask_input_tokens, anchor_buf, 4)?;
@@ -634,11 +639,11 @@ impl DFlash2Module {
                 std::ptr::addr_of_mut!(eps_b).cast(),
                 std::ptr::addr_of_mut!(attn_sc).cast(),
             ];
-            // SAFETY: dflash_rope_swa_attn attends context window + current block into attn_out.
+            // SAFETY: dflash_rope_swa_attn uses 8 warps across context window + current block with 4160 B static SMEM.
             unsafe {
                 kernels.dflash_rope_swa_attn.launch(
                     (n_q_u, blk_u, 1),
-                    (32, 1, 1),
+                    (256, 1, 1),
                     0,
                     stream,
                     pdl,
@@ -646,7 +651,7 @@ impl DFlash2Module {
                 )?;
             }
 
-            launch_linear(
+            launch_linear_splitk(
                 stream,
                 kernels,
                 &layer.o_proj,
@@ -656,6 +661,9 @@ impl DFlash2Module {
                 0,
                 self.block_size,
                 LinearEpilogue::StoreBf16,
+                splitk_part,
+                max_splitk_rows,
+                16,
                 pdl,
             )?;
             self.launch_dyn_conv(
@@ -679,7 +687,7 @@ impl DFlash2Module {
                 self.block_size,
                 pdl,
             )?;
-            launch_linear(
+            launch_linear_splitk(
                 stream,
                 kernels,
                 &layer.mlp_conv_proj,
@@ -689,6 +697,9 @@ impl DFlash2Module {
                 0,
                 self.block_size,
                 LinearEpilogue::StoreBf16,
+                splitk_part,
+                max_splitk_rows,
+                16,
                 pdl,
             )?;
             self.launch_dyn_conv(
@@ -711,7 +722,7 @@ impl DFlash2Module {
                 self.block_size,
                 pdl,
             )?;
-            launch_linear(
+            launch_linear_splitk(
                 stream,
                 kernels,
                 &layer.mlp_down,
@@ -721,6 +732,9 @@ impl DFlash2Module {
                 0,
                 self.block_size,
                 LinearEpilogue::StoreBf16,
+                splitk_part,
+                max_splitk_rows,
+                16,
                 pdl,
             )?;
             self.launch_dyn_conv(
@@ -753,7 +767,9 @@ impl DFlash2Module {
         let mut vocab_u = self.vocab_size as u32;
         let mut n_parts_u = self.n_parts;
         let gy_stage1 = n_slots_u.div_ceil(8);
-        let stage1_smem = (4096 + 8 * self.hidden_size * 2) as u32;
+        let stage1_smem = (4096 + 8 * (self.hidden_size + 8) * 2) as u32;
+        let stage1_smem_nvfp4 =
+            (8192 + (n_slots_u.min(8) as usize) * (self.hidden_size + 8) * 2) as u32;
         match weights.lm_head_nvfp4_shadow.as_ref().unwrap_or(&weights.lm_head) {
             QuantLinear::Bf16 { w, .. } => {
                 let mut lmw_p = w.dev_ptr();
@@ -800,12 +816,12 @@ impl DFlash2Module {
                     std::ptr::addr_of_mut!(h_u).cast(),
                     std::ptr::addr_of_mut!(n_parts_u).cast(),
                 ];
-                // SAFETY: stage1 NVFP4 reads lm_packed/scales once across n_slots <= 8.
+                // SAFETY: stage1 NVFP4 uses 8 warps across 8192 + 8*(h+8)*2 B SMEM for n_slots <= 8.
                 unsafe {
                     kernels.dflash_top16_stage1_nvfp4.launch(
                         (n_parts_u, gy_stage1, 1),
-                        (128, 1, 1),
-                        stage1_smem,
+                        (256, 1, 1),
+                        stage1_smem_nvfp4,
                         stream,
                         pdl,
                         &mut s1_params,

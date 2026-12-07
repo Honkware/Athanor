@@ -56,6 +56,8 @@ pub struct Qwen4State {
     pub xn: CudaBuffer,
     pub gr_r: CudaBuffer,
     pub gr_inj: CudaBuffer,
+    pub gr_down_part: CudaBuffer,
+    pub lin_splitk_part: CudaBuffer,
     pub x: CudaBuffer,
     pub qkv: CudaBuffer,
     pub z: CudaBuffer,
@@ -233,6 +235,10 @@ impl Qwen4State {
             xn: ctx.alloc(QWEN4_T_MAX * sh_dim * 2)?,
             gr_r: ctx.alloc(QWEN4_T_MAX * dims.hc_lowrank * 2)?,
             gr_inj: ctx.alloc(QWEN4_T_MAX * dims.hc_count * 4)?,
+            gr_down_part: ctx.alloc(
+                QWEN4_T_MAX * (dims.hc_lowrank + dims.hc_count) * sh_dim.div_ceil(256) * 4,
+            )?,
+            lin_splitk_part: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 16 * 4)?,
             x: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
             qkv: ctx.alloc(QWEN4_T_MAX * dims.gdn_d_tot * 2)?,
             z: ctx.alloc(QWEN4_T_MAX * dims.gdn_v_heads * dims.gdn_head_dim * 2)?,
@@ -325,6 +331,8 @@ impl Qwen4State {
             + self.xn.bytes
             + self.gr_r.bytes
             + self.gr_inj.bytes
+            + self.gr_down_part.bytes
+            + self.lin_splitk_part.bytes
             + self.x.bytes
             + self.qkv.bytes
             + self.z.bytes
@@ -467,56 +475,30 @@ pub(crate) fn launch_linear(
             let mut xs = x_streams;
             let mut n_u = *rows;
             let mut c_u = *cols;
-            if t_count == 1 {
-                let func = match epi {
-                    LinearEpilogue::StoreBf16 => &kernels.gemv_fp8_t1_bf16,
-                    LinearEpilogue::StoreF32 => &kernels.gemv_fp8_t1_f32,
-                    LinearEpilogue::GrScatterAdd => &kernels.gemv_fp8_t1_gr_scatter,
-                    LinearEpilogue::SharedScaleAdd => &kernels.gemv_fp8_t1_shared_add,
-                    LinearEpilogue::SwiGluPair => &kernels.gemv_fp8_t1_swiglu,
-                };
-                let gx = n_u.div_ceil(if epi == LinearEpilogue::SwiGluPair { 4 } else { 8 });
-                let smem = c_u * 4;
-                let mut params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(wp).cast(),
-                    std::ptr::addr_of_mut!(sp).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(ap).cast(),
-                    std::ptr::addr_of_mut!(xs).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                ];
-                // SAFETY: gemv_fp8_t1_* matches cols * 4 SMEM and validated PTX param layout.
-                unsafe {
-                    func.launch((gx, 1, 1), (128, 1, 1), smem, stream, pdl, &mut params)?;
-                }
-            } else {
-                let func = match epi {
-                    LinearEpilogue::StoreBf16 => &kernels.linear_fp8_bf16,
-                    LinearEpilogue::StoreF32 => &kernels.linear_fp8_f32,
-                    LinearEpilogue::GrScatterAdd => &kernels.linear_fp8_gr_scatter,
-                    LinearEpilogue::SharedScaleAdd => &kernels.linear_fp8_shared_add,
-                    LinearEpilogue::SwiGluPair => &kernels.linear_fp8_swiglu,
-                };
-                let mut t_reg = t_u;
-                let gx = n_u.div_ceil(4);
-                let gy = t_u.div_ceil(8);
-                let mut params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(wp).cast(),
-                    std::ptr::addr_of_mut!(sp).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(ap).cast(),
-                    std::ptr::addr_of_mut!(xs).cast(),
-                    std::ptr::addr_of_mut!(t_reg).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                ];
-                // SAFETY: linear_fp8_* matches static SMEM and batched dimensions [t_u, rows].
-                unsafe {
-                    func.launch((gx, gy, 1), (128, 1, 1), 0, stream, pdl, &mut params)?;
-                }
+            let func = match epi {
+                LinearEpilogue::StoreBf16 => &kernels.linear_fp8_bf16,
+                LinearEpilogue::StoreF32 => &kernels.linear_fp8_f32,
+                LinearEpilogue::GrScatterAdd => &kernels.linear_fp8_gr_scatter,
+                LinearEpilogue::SharedScaleAdd => &kernels.linear_fp8_shared_add,
+                LinearEpilogue::SwiGluPair => &kernels.linear_fp8_swiglu,
+            };
+            let mut t_reg = t_u;
+            let gx = n_u.div_ceil(16);
+            let gy = t_u.div_ceil(8);
+            let mut params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(wp).cast(),
+                std::ptr::addr_of_mut!(sp).cast(),
+                std::ptr::addr_of_mut!(op).cast(),
+                std::ptr::addr_of_mut!(ap).cast(),
+                std::ptr::addr_of_mut!(xs).cast(),
+                std::ptr::addr_of_mut!(t_reg).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+            ];
+            // SAFETY: linear_fp8_* uses static 16544 B SMEM (8 warps, K=1024) and 16-row MMA grid (ceil(n/16), ceil(t/8)).
+            unsafe {
+                func.launch((gx, gy, 1), (256, 1, 1), 0, stream, pdl, &mut params)?;
             }
         }
         QuantLinear::Nvfp4 {
@@ -537,68 +519,135 @@ pub(crate) fn launch_linear(
             let mut n_u = *rows;
             let mut c_u = *cols;
             let mut had_u = *use_hadamard;
-            if t_count == 1 {
-                let func = match epi {
-                    LinearEpilogue::StoreBf16 => &kernels.gemv_nvfp4_t1_bf16,
-                    LinearEpilogue::StoreF32 => &kernels.gemv_nvfp4_t1_f32,
-                    LinearEpilogue::GrScatterAdd => &kernels.gemv_nvfp4_t1_gr_scatter,
-                    LinearEpilogue::SharedScaleAdd => &kernels.gemv_nvfp4_t1_shared_add,
-                    LinearEpilogue::SwiGluPair => &kernels.gemv_nvfp4_t1_swiglu,
-                };
-                let gx = n_u.div_ceil(if epi == LinearEpilogue::SwiGluPair { 4 } else { 8 });
-                let smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
-                let mut params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(wp).cast(),
-                    std::ptr::addr_of_mut!(sp).cast(),
-                    std::ptr::addr_of_mut!(s2p).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(ap).cast(),
-                    std::ptr::addr_of_mut!(xs).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                    std::ptr::addr_of_mut!(had_u).cast(),
-                ];
-                // SAFETY: gemv_nvfp4_t1 requires 16 + cols*2 + max(cols-2048,0)*4 B dynamic SMEM.
-                unsafe {
-                    func.launch((gx, 1, 1), (128, 1, 1), smem, stream, pdl, &mut params)?;
-                }
-            } else {
-                let func = match epi {
-                    LinearEpilogue::StoreBf16 => &kernels.linear_nvfp4_bf16,
-                    LinearEpilogue::StoreF32 => &kernels.linear_nvfp4_f32,
-                    LinearEpilogue::GrScatterAdd => &kernels.linear_nvfp4_gr_scatter,
-                    LinearEpilogue::SharedScaleAdd => &kernels.linear_nvfp4_shared_add,
-                    LinearEpilogue::SwiGluPair => &kernels.linear_nvfp4_swiglu,
-                };
-                let mut t_reg = t_u;
-                let gx = if matches!(epi, LinearEpilogue::SwiGluPair) {
-                    n_u.div_ceil(4)
-                } else {
-                    n_u.div_ceil(8)
-                };
-                let gy = t_u.div_ceil(8);
-                let mut params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(wp).cast(),
-                    std::ptr::addr_of_mut!(sp).cast(),
-                    std::ptr::addr_of_mut!(s2p).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(ap).cast(),
-                    std::ptr::addr_of_mut!(xs).cast(),
-                    std::ptr::addr_of_mut!(t_reg).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                    std::ptr::addr_of_mut!(had_u).cast(),
-                ];
-                // SAFETY: linear_nvfp4_* uses static SMEM and batched grid (ceil(n/8 or n/4), ceil(t/8)).
-                unsafe {
-                    func.launch((gx, gy, 1), (128, 1, 1), 0, stream, pdl, &mut params)?;
-                }
+            let func = match epi {
+                LinearEpilogue::StoreBf16 => &kernels.linear_nvfp4_bf16,
+                LinearEpilogue::StoreF32 => &kernels.linear_nvfp4_f32,
+                LinearEpilogue::GrScatterAdd => &kernels.linear_nvfp4_gr_scatter,
+                LinearEpilogue::SharedScaleAdd => &kernels.linear_nvfp4_shared_add,
+                LinearEpilogue::SwiGluPair => &kernels.linear_nvfp4_swiglu,
+            };
+            let mut t_reg = t_u;
+            let gx = n_u.div_ceil(16);
+            let gy = t_u.div_ceil(8);
+            let mut params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(wp).cast(),
+                std::ptr::addr_of_mut!(sp).cast(),
+                std::ptr::addr_of_mut!(s2p).cast(),
+                std::ptr::addr_of_mut!(op).cast(),
+                std::ptr::addr_of_mut!(ap).cast(),
+                std::ptr::addr_of_mut!(xs).cast(),
+                std::ptr::addr_of_mut!(t_reg).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+                std::ptr::addr_of_mut!(had_u).cast(),
+            ];
+            // SAFETY: linear_nvfp4_* uses static 16576 B SMEM and 16-row MMA grid (ceil(n/16), ceil(t/8)) for all t_count.
+            unsafe {
+                func.launch((gx, gy, 1), (256, 1, 1), 0, stream, pdl, &mut params)?;
             }
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_linear_splitk(
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    mat: &QuantLinear,
+    x: u64,
+    out: u64,
+    aux: u64,
+    x_streams: u64,
+    t_count: usize,
+    epi: LinearEpilogue,
+    splitk_part: u64,
+    max_splitk_rows: usize,
+    max_k_splits: usize,
+    pdl: bool,
+) -> Result<(), RuntimeError> {
+    if let QuantLinear::Nvfp4 {
+        packed,
+        scales,
+        scale2,
+        rows,
+        cols,
+        use_hadamard,
+    } = mat
+    {
+        let ks_u = cols.div_ceil(512);
+        if matches!(epi, LinearEpilogue::GrScatterAdd | LinearEpilogue::StoreBf16)
+            && (*rows as usize) <= max_splitk_rows
+            && *cols >= 1024
+            && (ks_u as usize) <= max_k_splits
+            && t_count <= QWEN4_T_MAX
+            && splitk_part != 0
+        {
+            let mut xp = x;
+            let mut wp = packed.dev_ptr();
+            let mut sp = scales.dev_ptr();
+            let mut s2p = scale2.dev_ptr();
+            let mut pp = splitk_part;
+            let mut op = out;
+            let mut ap = aux;
+            let mut xs = x_streams;
+            let mut t_u = t_count as u32;
+            let mut n_u = *rows;
+            let mut c_u = *cols;
+            let mut ks_reg = ks_u;
+            let mut had_u = *use_hadamard;
+            let mut sk_params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(wp).cast(),
+                std::ptr::addr_of_mut!(sp).cast(),
+                std::ptr::addr_of_mut!(s2p).cast(),
+                std::ptr::addr_of_mut!(pp).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+                std::ptr::addr_of_mut!(had_u).cast(),
+            ];
+            // SAFETY: splitk_part accommodates QWEN4_T_MAX * max_splitk_rows * max_k_splits f32 partials.
+            unsafe {
+                kernels.linear_nvfp4_splitk_f32.launch(
+                    (n_u.div_ceil(16), t_u.div_ceil(8), ks_u),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut sk_params,
+                )?;
+            }
+            let red_fn = match epi {
+                LinearEpilogue::StoreBf16 => &kernels.linear_splitk_reduce_bf16,
+                LinearEpilogue::GrScatterAdd => &kernels.linear_splitk_reduce_gr_scatter,
+                _ => unreachable!(),
+            };
+            let mut red_params = [
+                std::ptr::addr_of_mut!(pp).cast(),
+                std::ptr::addr_of_mut!(op).cast(),
+                std::ptr::addr_of_mut!(ap).cast(),
+                std::ptr::addr_of_mut!(xs).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(ks_reg).cast(),
+            ];
+            // SAFETY: red_fn sums ks_u partials and stores into bounds-checked linear destination.
+            unsafe {
+                red_fn.launch(
+                    (n_u.div_ceil(64), t_u, 1),
+                    (64, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut red_params,
+                )?;
+            }
+            return Ok(());
+        }
+    }
+    launch_linear(stream, kernels, mat, x, out, aux, x_streams, t_count, epi, pdl)
 }
 
 #[allow(clippy::type_complexity)]
@@ -621,16 +670,13 @@ pub(crate) fn launch_linear_kway_nvfp4(
     let mut ends = [0u32; 4];
     let mut cols_ref = None;
     let mut had_ref = None;
-    let mut acc_cta = 0u32;
-    let rows_per_cta = 8u32;
-    for (i, &(mat, out_p)) in projs.iter().enumerate() {
+    let mut total_rows = 0u32;
+    for &(mat, _) in projs {
         let QuantLinear::Nvfp4 {
-            packed,
-            scales,
-            scale2,
             rows,
             cols,
             use_hadamard,
+            ..
         } = mat
         else {
             return Ok(false);
@@ -643,6 +689,21 @@ pub(crate) fn launch_linear_kway_nvfp4(
             cols_ref = Some(*cols);
             had_ref = Some(*use_hadamard);
         }
+        total_rows += *rows;
+    }
+    let mut acc_cta = 0u32;
+    let rows_per_cta = if total_rows >= 4096 { 32u32 } else { 16u32 };
+    for (i, &(mat, out_p)) in projs.iter().enumerate() {
+        let QuantLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2,
+            rows,
+            ..
+        } = mat
+        else {
+            return Ok(false);
+        };
         wp[i] = packed.dev_ptr();
         ws[i] = scales.dev_ptr();
         s2[i] = scale2.dev_ptr();
@@ -672,85 +733,133 @@ pub(crate) fn launch_linear_kway_nvfp4(
     let [mut o0, mut o1, mut o2, mut o3] = outs;
     let [mut n0, mut n1, mut n2, mut n3] = ns;
     let [mut e0, mut e1, mut e2, mut e3] = ends;
-    if t_count == 1 {
-        let smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
-        let mut params = [
-            std::ptr::addr_of_mut!(xp).cast(),
-            std::ptr::addr_of_mut!(wp0).cast(),
-            std::ptr::addr_of_mut!(ws0).cast(),
-            std::ptr::addr_of_mut!(s20).cast(),
-            std::ptr::addr_of_mut!(o0).cast(),
-            std::ptr::addr_of_mut!(n0).cast(),
-            std::ptr::addr_of_mut!(e0).cast(),
-            std::ptr::addr_of_mut!(wp1).cast(),
-            std::ptr::addr_of_mut!(ws1).cast(),
-            std::ptr::addr_of_mut!(s21).cast(),
-            std::ptr::addr_of_mut!(o1).cast(),
-            std::ptr::addr_of_mut!(n1).cast(),
-            std::ptr::addr_of_mut!(e1).cast(),
-            std::ptr::addr_of_mut!(wp2).cast(),
-            std::ptr::addr_of_mut!(ws2).cast(),
-            std::ptr::addr_of_mut!(s22).cast(),
-            std::ptr::addr_of_mut!(o2).cast(),
-            std::ptr::addr_of_mut!(n2).cast(),
-            std::ptr::addr_of_mut!(e2).cast(),
-            std::ptr::addr_of_mut!(wp3).cast(),
-            std::ptr::addr_of_mut!(ws3).cast(),
-            std::ptr::addr_of_mut!(s23).cast(),
-            std::ptr::addr_of_mut!(o3).cast(),
-            std::ptr::addr_of_mut!(n3).cast(),
-            std::ptr::addr_of_mut!(e3).cast(),
-            std::ptr::addr_of_mut!(c_u).cast(),
-            std::ptr::addr_of_mut!(had_u).cast(),
-        ];
-        // SAFETY: linear_nvfp4_4way_t1 shares gemv_nvfp4_t1 SMEM and bounds across 4 segments.
-        unsafe {
-            kernels
-                .linear_nvfp4_4way_t1
-                .launch((acc_cta, 1, 1), (128, 1, 1), smem, stream, pdl, &mut params)?;
-        }
+    let mut params = [
+        std::ptr::addr_of_mut!(xp).cast(),
+        std::ptr::addr_of_mut!(wp0).cast(),
+        std::ptr::addr_of_mut!(ws0).cast(),
+        std::ptr::addr_of_mut!(s20).cast(),
+        std::ptr::addr_of_mut!(o0).cast(),
+        std::ptr::addr_of_mut!(n0).cast(),
+        std::ptr::addr_of_mut!(e0).cast(),
+        std::ptr::addr_of_mut!(wp1).cast(),
+        std::ptr::addr_of_mut!(ws1).cast(),
+        std::ptr::addr_of_mut!(s21).cast(),
+        std::ptr::addr_of_mut!(o1).cast(),
+        std::ptr::addr_of_mut!(n1).cast(),
+        std::ptr::addr_of_mut!(e1).cast(),
+        std::ptr::addr_of_mut!(wp2).cast(),
+        std::ptr::addr_of_mut!(ws2).cast(),
+        std::ptr::addr_of_mut!(s22).cast(),
+        std::ptr::addr_of_mut!(o2).cast(),
+        std::ptr::addr_of_mut!(n2).cast(),
+        std::ptr::addr_of_mut!(e2).cast(),
+        std::ptr::addr_of_mut!(wp3).cast(),
+        std::ptr::addr_of_mut!(ws3).cast(),
+        std::ptr::addr_of_mut!(s23).cast(),
+        std::ptr::addr_of_mut!(o3).cast(),
+        std::ptr::addr_of_mut!(n3).cast(),
+        std::ptr::addr_of_mut!(e3).cast(),
+        std::ptr::addr_of_mut!(t_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+        std::ptr::addr_of_mut!(had_u).cast(),
+    ];
+    let k_4way = if rows_per_cta == 32 {
+        &kernels.linear_nvfp4_4way_32r_t8
     } else {
-        let mut params = [
-            std::ptr::addr_of_mut!(xp).cast(),
-            std::ptr::addr_of_mut!(wp0).cast(),
-            std::ptr::addr_of_mut!(ws0).cast(),
-            std::ptr::addr_of_mut!(s20).cast(),
-            std::ptr::addr_of_mut!(o0).cast(),
-            std::ptr::addr_of_mut!(n0).cast(),
-            std::ptr::addr_of_mut!(e0).cast(),
-            std::ptr::addr_of_mut!(wp1).cast(),
-            std::ptr::addr_of_mut!(ws1).cast(),
-            std::ptr::addr_of_mut!(s21).cast(),
-            std::ptr::addr_of_mut!(o1).cast(),
-            std::ptr::addr_of_mut!(n1).cast(),
-            std::ptr::addr_of_mut!(e1).cast(),
-            std::ptr::addr_of_mut!(wp2).cast(),
-            std::ptr::addr_of_mut!(ws2).cast(),
-            std::ptr::addr_of_mut!(s22).cast(),
-            std::ptr::addr_of_mut!(o2).cast(),
-            std::ptr::addr_of_mut!(n2).cast(),
-            std::ptr::addr_of_mut!(e2).cast(),
-            std::ptr::addr_of_mut!(wp3).cast(),
-            std::ptr::addr_of_mut!(ws3).cast(),
-            std::ptr::addr_of_mut!(s23).cast(),
-            std::ptr::addr_of_mut!(o3).cast(),
-            std::ptr::addr_of_mut!(n3).cast(),
-            std::ptr::addr_of_mut!(e3).cast(),
-            std::ptr::addr_of_mut!(t_u).cast(),
-            std::ptr::addr_of_mut!(c_u).cast(),
-            std::ptr::addr_of_mut!(had_u).cast(),
-        ];
-        // SAFETY: linear_nvfp4_4way_t8 uses static 16448 B SMEM across (acc_cta, ceil(t/8), 1).
-        unsafe {
-            kernels.linear_nvfp4_4way_t8.launch(
-                (acc_cta, t_u.div_ceil(8), 1),
-                (128, 1, 1),
-                0,
-                stream,
-                pdl,
-                &mut params,
-            )?;
-        }
+        &kernels.linear_nvfp4_4way_t8
+    };
+    // SAFETY: linear_nvfp4_4way_{t8,32r_t8} use static 16576 B SMEM across (acc_cta, ceil(t/8), 1).
+    unsafe {
+        k_4way.launch(
+            (acc_cta, t_u.div_ceil(8), 1),
+            (256, 1, 1),
+            0,
+            stream,
+            pdl,
+            &mut params,
+        )?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn launch_linear_2way_fp8(
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    a: (&QuantLinear, u64),
+    b: (&QuantLinear, u64),
+    x: u64,
+    t_count: usize,
+    pdl: bool,
+) -> Result<bool, RuntimeError> {
+    let (
+        QuantLinear::Fp8 {
+            w: w0,
+            scales: s0,
+            rows: r0,
+            cols: c0,
+        },
+        o0_p,
+    ) = a
+    else {
+        return Ok(false);
+    };
+    let (
+        QuantLinear::Fp8 {
+            w: w1,
+            scales: s1,
+            rows: r1,
+            cols: c1,
+        },
+        o1_p,
+    ) = b
+    else {
+        return Ok(false);
+    };
+    if *c0 != *c1 {
+        return Ok(false);
+    }
+    let e0_u = r0.div_ceil(16);
+    let e1_u = r1.div_ceil(16);
+    let gx = e0_u + e1_u;
+    if gx == 0 {
+        return Ok(true);
+    }
+    let mut xp = x;
+    let mut w0p = w0.dev_ptr();
+    let mut s0p = s0.dev_ptr();
+    let mut o0 = o0_p;
+    let mut n0 = *r0;
+    let mut e0 = e0_u;
+    let mut w1p = w1.dev_ptr();
+    let mut s1p = s1.dev_ptr();
+    let mut o1 = o1_p;
+    let mut n1 = *r1;
+    let mut t_u = t_count as u32;
+    let mut c_u = *c0;
+    let mut params = [
+        std::ptr::addr_of_mut!(xp).cast(),
+        std::ptr::addr_of_mut!(w0p).cast(),
+        std::ptr::addr_of_mut!(s0p).cast(),
+        std::ptr::addr_of_mut!(o0).cast(),
+        std::ptr::addr_of_mut!(n0).cast(),
+        std::ptr::addr_of_mut!(e0).cast(),
+        std::ptr::addr_of_mut!(w1p).cast(),
+        std::ptr::addr_of_mut!(s1p).cast(),
+        std::ptr::addr_of_mut!(o1).cast(),
+        std::ptr::addr_of_mut!(n1).cast(),
+        std::ptr::addr_of_mut!(t_u).cast(),
+        std::ptr::addr_of_mut!(c_u).cast(),
+    ];
+    // SAFETY: linear_fp8_2way_bf16 uses static 16544 B SMEM across (e0+ceil(n1/16), ceil(t/8), 1) with 256 threads/CTA.
+    unsafe {
+        kernels.linear_fp8_2way_bf16.launch(
+            (gx, t_u.div_ceil(8), 1),
+            (256, 1, 1),
+            0,
+            stream,
+            pdl,
+            &mut params,
+        )?;
     }
     Ok(true)
 }
@@ -780,52 +889,28 @@ pub(crate) fn launch_swiglu(
             let mut xs = 0u64;
             let mut n_u = *inter;
             let mut c_u = *cols;
-            if t_count == 1 {
-                let mut params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(wp).cast(),
-                    std::ptr::addr_of_mut!(sp).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(ap).cast(),
-                    std::ptr::addr_of_mut!(xs).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                ];
-                // SAFETY: gemv_fp8_t1_swiglu reads [2*inter, cols] FP8 pairs and writes out[inter].
-                unsafe {
-                    kernels.gemv_fp8_t1_swiglu.launch(
-                        (n_u.div_ceil(4), 1, 1),
-                        (128, 1, 1),
-                        c_u * 4,
-                        stream,
-                        pdl,
-                        &mut params,
-                    )?;
-                }
-            } else {
-                let mut t_reg = t_u;
-                let mut params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(wp).cast(),
-                    std::ptr::addr_of_mut!(sp).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(ap).cast(),
-                    std::ptr::addr_of_mut!(xs).cast(),
-                    std::ptr::addr_of_mut!(t_reg).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                ];
-                // SAFETY: linear_fp8_swiglu writes out[t_u, inter].
-                unsafe {
-                    kernels.linear_fp8_swiglu.launch(
-                        (n_u.div_ceil(4), t_u.div_ceil(8), 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut params,
-                    )?;
-                }
+            let mut t_reg = t_u;
+            let mut params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(wp).cast(),
+                std::ptr::addr_of_mut!(sp).cast(),
+                std::ptr::addr_of_mut!(op).cast(),
+                std::ptr::addr_of_mut!(ap).cast(),
+                std::ptr::addr_of_mut!(xs).cast(),
+                std::ptr::addr_of_mut!(t_reg).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+            ];
+            // SAFETY: linear_fp8_swiglu writes out[t_u, inter] with static 16544 B SMEM and 256 threads/CTA.
+            unsafe {
+                kernels.linear_fp8_swiglu.launch(
+                    (n_u.div_ceil(16), t_u.div_ceil(8), 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut params,
+                )?;
             }
         }
         QuantSwiGlu::Nvfp4 {
@@ -846,57 +931,30 @@ pub(crate) fn launch_swiglu(
             let mut n_u = *inter;
             let mut c_u = *cols;
             let mut had_u = *use_hadamard;
-            if t_count == 1 {
-                let mut params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(wp).cast(),
-                    std::ptr::addr_of_mut!(sp).cast(),
-                    std::ptr::addr_of_mut!(s2p).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(ap).cast(),
-                    std::ptr::addr_of_mut!(xs).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                    std::ptr::addr_of_mut!(had_u).cast(),
-                ];
-                let smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
-                // SAFETY: gemv_nvfp4_t1_swiglu reads dual scale2 [sc2_gate, sc2_up] at s2p.
-                unsafe {
-                    kernels.gemv_nvfp4_t1_swiglu.launch(
-                        (n_u.div_ceil(4), 1, 1),
-                        (128, 1, 1),
-                        smem,
-                        stream,
-                        pdl,
-                        &mut params,
-                    )?;
-                }
-            } else {
-                let mut t_reg = t_u;
-                let mut params = [
-                    std::ptr::addr_of_mut!(xp).cast(),
-                    std::ptr::addr_of_mut!(wp).cast(),
-                    std::ptr::addr_of_mut!(sp).cast(),
-                    std::ptr::addr_of_mut!(s2p).cast(),
-                    std::ptr::addr_of_mut!(op).cast(),
-                    std::ptr::addr_of_mut!(ap).cast(),
-                    std::ptr::addr_of_mut!(xs).cast(),
-                    std::ptr::addr_of_mut!(t_reg).cast(),
-                    std::ptr::addr_of_mut!(n_u).cast(),
-                    std::ptr::addr_of_mut!(c_u).cast(),
-                    std::ptr::addr_of_mut!(had_u).cast(),
-                ];
-                // SAFETY: linear_nvfp4_swiglu writes out[t_u, inter].
-                unsafe {
-                    kernels.linear_nvfp4_swiglu.launch(
-                        (n_u.div_ceil(4), t_u.div_ceil(8), 1),
-                        (128, 1, 1),
-                        0,
-                        stream,
-                        pdl,
-                        &mut params,
-                    )?;
-                }
+            let mut t_reg = t_u;
+            let mut params = [
+                std::ptr::addr_of_mut!(xp).cast(),
+                std::ptr::addr_of_mut!(wp).cast(),
+                std::ptr::addr_of_mut!(sp).cast(),
+                std::ptr::addr_of_mut!(s2p).cast(),
+                std::ptr::addr_of_mut!(op).cast(),
+                std::ptr::addr_of_mut!(ap).cast(),
+                std::ptr::addr_of_mut!(xs).cast(),
+                std::ptr::addr_of_mut!(t_reg).cast(),
+                std::ptr::addr_of_mut!(n_u).cast(),
+                std::ptr::addr_of_mut!(c_u).cast(),
+                std::ptr::addr_of_mut!(had_u).cast(),
+            ];
+            // SAFETY: linear_nvfp4_swiglu uses 16576 B static SMEM and writes out[t_u, inter] with 16 pairs/CTA.
+            unsafe {
+                kernels.linear_nvfp4_swiglu.launch(
+                    (n_u.div_ceil(16), t_u.div_ceil(8), 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut params,
+                )?;
             }
         }
     }
@@ -1312,41 +1370,99 @@ impl Qwen4Engine {
                     .as_ref()
                     .map(CudaBuffer::dev_ptr)
                     .unwrap_or_else(|| dw.dev_ptr());
-                let mut down_params = [
+                let mut gdp_p = state.gr_down_part.dev_ptr();
+                let mut tot_rows_u = down_rows;
+                let mut ks_u = sh_u.div_ceil(256);
+                let mut mma_params = [
                     std::ptr::addr_of_mut!(xn_p).cast(),
                     std::ptr::addr_of_mut!(dw_p).cast(),
                     std::ptr::addr_of_mut!(iw_p).cast(),
-                    std::ptr::addr_of_mut!(gr_r_p).cast(),
-                    std::ptr::addr_of_mut!(gr_i_p).cast(),
+                    std::ptr::addr_of_mut!(gdp_p).cast(),
                     std::ptr::addr_of_mut!(t_reg).cast(),
                     std::ptr::addr_of_mut!(sh_u).cast(),
                     std::ptr::addr_of_mut!(lr_u).cast(),
-                    std::ptr::addr_of_mut!(s_u).cast(),
+                    std::ptr::addr_of_mut!(tot_rows_u).cast(),
+                    std::ptr::addr_of_mut!(ks_u).cast(),
                 ];
-                if t_reg == 1 {
-                    // SAFETY: gr_down_silu_inject_t1 launches 8 warps/row across [0..down_rows).
-                    unsafe {
-                        kernels.gr_down_silu_inject_t1.launch(
-                            (down_rows, 1, 1),
-                            (256, 1, 1),
-                            0,
-                            stream,
-                            pdl,
-                            &mut down_params,
-                        )?;
-                    }
-                } else {
-                    // SAFETY: gr_down_silu_inject_batch maps one (row, t) per CTA across 8 warps/row.
-                    unsafe {
-                        kernels.gr_down_silu_inject_batch.launch(
-                            (down_rows, t_reg, 1),
-                            (256, 1, 1),
-                            0,
-                            stream,
-                            pdl,
-                            &mut down_params,
-                        )?;
-                    }
+                // SAFETY: gr_down_mma_splitk uses 4224 B static SMEM across 16-row x 8-tok x 256-K CTAs (4 warps).
+                unsafe {
+                    kernels.gr_down_mma_splitk.launch(
+                        (down_rows.div_ceil(16), t_reg.div_ceil(8), ks_u),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut mma_params,
+                    )?;
+                }
+                let mut red_params = [
+                    std::ptr::addr_of_mut!(gdp_p).cast(),
+                    std::ptr::addr_of_mut!(gr_r_p).cast(),
+                    std::ptr::addr_of_mut!(gr_i_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(lr_u).cast(),
+                    std::ptr::addr_of_mut!(tot_rows_u).cast(),
+                    std::ptr::addr_of_mut!(s_u).cast(),
+                    std::ptr::addr_of_mut!(ks_u).cast(),
+                ];
+                // SAFETY: gr_down_splitk_reduce sums k_splits partials identically for all t_reg.
+                unsafe {
+                    kernels.gr_down_splitk_reduce.launch(
+                        (down_rows.div_ceil(32), t_reg, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut red_params,
+                    )?;
+                }
+            }
+            crate::qwen4::weights::GrMatrix::Bf16Packed { buf, k_blocks } => {
+                let mut wp_p = buf.dev_ptr();
+                let mut gdp_p = state.gr_down_part.dev_ptr();
+                let mut tot_rows_u = down_rows;
+                let mut kb_u = *k_blocks;
+                let mut ks_u = sh_u.div_ceil(512);
+                let mut mma_params = [
+                    std::ptr::addr_of_mut!(xn_p).cast(),
+                    std::ptr::addr_of_mut!(wp_p).cast(),
+                    std::ptr::addr_of_mut!(gdp_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(sh_u).cast(),
+                    std::ptr::addr_of_mut!(tot_rows_u).cast(),
+                    std::ptr::addr_of_mut!(kb_u).cast(),
+                ];
+                // SAFETY: gr_down_mma_packed_splitk uses 8320 B SMEM across 16-row x 8-tok x 512-K CTAs (4 warps).
+                unsafe {
+                    kernels.gr_down_mma_packed_splitk.launch(
+                        (down_rows.div_ceil(16), t_reg.div_ceil(8), ks_u),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut mma_params,
+                    )?;
+                }
+                let mut red_params = [
+                    std::ptr::addr_of_mut!(gdp_p).cast(),
+                    std::ptr::addr_of_mut!(gr_r_p).cast(),
+                    std::ptr::addr_of_mut!(gr_i_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(lr_u).cast(),
+                    std::ptr::addr_of_mut!(tot_rows_u).cast(),
+                    std::ptr::addr_of_mut!(s_u).cast(),
+                    std::ptr::addr_of_mut!(ks_u).cast(),
+                ];
+                // SAFETY: gr_down_splitk_reduce sums k_splits partials identically for all t_reg.
+                unsafe {
+                    kernels.gr_down_splitk_reduce.launch(
+                        (down_rows.div_ceil(32), t_reg, 1),
+                        (32, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut red_params,
+                    )?;
                 }
             }
             crate::qwen4::weights::GrMatrix::Fp8 { w, scales } => {
@@ -1416,8 +1532,8 @@ impl Qwen4Engine {
                     std::ptr::addr_of_mut!(s_u).cast(),
                 ];
                 if t_reg == 1 {
-                    let up_smem = lr_u * 4;
-                    // SAFETY: gr_up_mix_reduce_t1 uses lowrank*4 B SMEM and emits single-token output.
+                    let up_smem = (lr_u + 8) * 2;
+                    // SAFETY: gr_up_mix_reduce_t1 stages (lowrank + 8) * 2 B BF16 in SMEM across 4 rows/CTA (4 warps).
                     unsafe {
                         kernels.gr_up_mix_reduce_t1.launch(
                             (h_u.div_ceil(4), 1, 1),
@@ -1429,11 +1545,58 @@ impl Qwen4Engine {
                         )?;
                     }
                 } else {
-                    let up_smem = t_reg.min(8) * lr_u * 4;
-                    // SAFETY: gr_up_mix_reduce_batch uses min(t_reg, 8) * lowrank * 4 B SMEM cleanly across CHUNK=8.
+                    let up_smem = t_reg.min(8) * (lr_u + 8) * 2;
+                    // SAFETY: gr_up_mix_reduce_batch uses min(t_reg, 8) * (lowrank + 8) * 2 B SMEM across 4 rows/CTA.
                     unsafe {
                         kernels.gr_up_mix_reduce_batch.launch(
-                            (h_u.div_ceil(8), t_reg.div_ceil(8), 1),
+                            (h_u.div_ceil(4), t_reg.div_ceil(8), 1),
+                            (128, 1, 1),
+                            up_smem,
+                            stream,
+                            pdl,
+                            &mut up_params,
+                        )?;
+                    }
+                }
+            }
+            crate::qwen4::weights::GrMatrix::Bf16Packed { buf, k_blocks } => {
+                if s_u != 4 {
+                    return Err(RuntimeError::InvalidArgument(
+                        "Bf16Packed GR up_perm requires hc_count == 4".into(),
+                    ));
+                }
+                let mut up_p = buf.dev_ptr();
+                let mut kb_u = *k_blocks;
+                let mut up_params = [
+                    std::ptr::addr_of_mut!(xn_p).cast(),
+                    std::ptr::addr_of_mut!(gr_r_p).cast(),
+                    std::ptr::addr_of_mut!(up_p).cast(),
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(t_reg).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                    std::ptr::addr_of_mut!(lr_u).cast(),
+                    std::ptr::addr_of_mut!(s_u).cast(),
+                    std::ptr::addr_of_mut!(kb_u).cast(),
+                ];
+                if t_reg == 1 {
+                    let up_smem = (lr_u + 8) * 2;
+                    // SAFETY: gr_up_mix_reduce_packed_t1 uses (lowrank + 8) * 2 B SMEM across 4-warp Split-K ceil(h_u/4) CTAs.
+                    unsafe {
+                        kernels.gr_up_mix_reduce_packed_t1.launch(
+                            (h_u.div_ceil(4), 1, 1),
+                            (128, 1, 1),
+                            up_smem,
+                            stream,
+                            pdl,
+                            &mut up_params,
+                        )?;
+                    }
+                } else {
+                    let up_smem = t_reg.min(8) * (lr_u + 8) * 2;
+                    // SAFETY: gr_up_mix_reduce_packed_batch uses min(t_reg, 8)*(lowrank + 8)*2 B SMEM across 4-warp Split-K CTAs.
+                    unsafe {
+                        kernels.gr_up_mix_reduce_packed_batch.launch(
+                            (h_u.div_ceil(4), t_reg.div_ceil(8), 1),
                             (128, 1, 1),
                             up_smem,
                             stream,
@@ -1637,36 +1800,54 @@ impl Qwen4Engine {
         if async_aux {
             state.ev_aux_start.record(stream)?;
             state.stream_aux.wait_event(&state.ev_aux_start)?;
-            launch_linear(
+            if !launch_linear_2way_fp8(
                 &state.stream_aux,
                 kernels,
-                &gdn.in_proj_a,
+                (&gdn.in_proj_a, ga_p),
+                (&gdn.in_proj_b, gb_p),
                 x_p,
-                ga_p,
-                0,
-                0,
                 t_count,
-                LinearEpilogue::StoreBf16,
                 pdl,
-            )?;
-            launch_linear(
-                &state.stream_aux,
-                kernels,
-                &gdn.in_proj_b,
-                x_p,
-                gb_p,
-                0,
-                0,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                pdl,
-            )?;
+            )? {
+                launch_linear(
+                    &state.stream_aux,
+                    kernels,
+                    &gdn.in_proj_a,
+                    x_p,
+                    ga_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                launch_linear(
+                    &state.stream_aux,
+                    kernels,
+                    &gdn.in_proj_b,
+                    x_p,
+                    gb_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+            }
             state.ev_aux_done.record(&state.stream_aux)?;
 
             if !launch_linear_kway_nvfp4(
                 stream,
                 kernels,
                 &[(&gdn.in_proj_qkv, qkv_p), (&gdn.in_proj_z, z_p)],
+                x_p,
+                t_count,
+                pdl,
+            )? && !launch_linear_2way_fp8(
+                stream,
+                kernels,
+                (&gdn.in_proj_qkv, qkv_p),
+                (&gdn.in_proj_z, z_p),
                 x_p,
                 t_count,
                 pdl,
@@ -1709,54 +1890,74 @@ impl Qwen4Engine {
             t_count,
             pdl,
         )? {
-            launch_linear(
+            if !launch_linear_2way_fp8(
                 stream,
                 kernels,
-                &gdn.in_proj_qkv,
+                (&gdn.in_proj_qkv, qkv_p),
+                (&gdn.in_proj_z, z_p),
                 x_p,
-                qkv_p,
-                0,
-                0,
                 t_count,
-                LinearEpilogue::StoreBf16,
                 pdl,
-            )?;
-            launch_linear(
+            )? {
+                launch_linear(
+                    stream,
+                    kernels,
+                    &gdn.in_proj_qkv,
+                    x_p,
+                    qkv_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                launch_linear(
+                    stream,
+                    kernels,
+                    &gdn.in_proj_z,
+                    x_p,
+                    z_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+            }
+            if !launch_linear_2way_fp8(
                 stream,
                 kernels,
-                &gdn.in_proj_z,
+                (&gdn.in_proj_a, ga_p),
+                (&gdn.in_proj_b, gb_p),
                 x_p,
-                z_p,
-                0,
-                0,
                 t_count,
-                LinearEpilogue::StoreBf16,
                 pdl,
-            )?;
-            launch_linear(
-                stream,
-                kernels,
-                &gdn.in_proj_a,
-                x_p,
-                ga_p,
-                0,
-                0,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                pdl,
-            )?;
-            launch_linear(
-                stream,
-                kernels,
-                &gdn.in_proj_b,
-                x_p,
-                gb_p,
-                0,
-                0,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                pdl,
-            )?;
+            )? {
+                launch_linear(
+                    stream,
+                    kernels,
+                    &gdn.in_proj_a,
+                    x_p,
+                    ga_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                launch_linear(
+                    stream,
+                    kernels,
+                    &gdn.in_proj_b,
+                    x_p,
+                    gb_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+            }
         }
 
         let mut t_u = t_count as u32;
@@ -1798,29 +1999,6 @@ impl Qwen4Engine {
         let mut qkh_u = dims.gdn_qk_heads as u32;
         let mut dtb_p = gdn.dt_bias.dev_ptr();
         let mut alog_p = gdn.a_log.dev_ptr();
-        let mut go_p = state.g_out.dev_ptr();
-        let mut bo_p = state.beta_out.dev_ptr();
-        let mut gate_params = [
-            std::ptr::addr_of_mut!(ga_p).cast(),
-            std::ptr::addr_of_mut!(gb_p).cast(),
-            std::ptr::addr_of_mut!(dtb_p).cast(),
-            std::ptr::addr_of_mut!(alog_p).cast(),
-            std::ptr::addr_of_mut!(go_p).cast(),
-            std::ptr::addr_of_mut!(bo_p).cast(),
-            std::ptr::addr_of_mut!(t_u).cast(),
-            std::ptr::addr_of_mut!(vh_u).cast(),
-        ];
-        // SAFETY: gdn_gating computes scalar decays [t_u, v_heads] from BF16 inputs.
-        unsafe {
-            kernels.gdn_gating.launch(
-                ((t_u * vh_u).div_ceil(256), 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                pdl,
-                &mut gate_params,
-            )?;
-        }
 
         let mut st_p = state
             .gdn_state_arena
@@ -1839,14 +2017,16 @@ impl Qwen4Engine {
         let mut no_fork = u32::MAX;
         let mut no_rest = u32::MAX;
         let rec_fn = if opts.gdn_state.is_fp16() {
-            &kernels.gdn_recurrent_chronostate16
+            &kernels.gdn_recurrent_chronostate16_fused
         } else {
-            &kernels.gdn_recurrent_fp32
+            &kernels.gdn_recurrent_fp32_fused
         };
         let mut rec_params = [
             std::ptr::addr_of_mut!(qkv_p).cast(),
-            std::ptr::addr_of_mut!(go_p).cast(),
-            std::ptr::addr_of_mut!(bo_p).cast(),
+            std::ptr::addr_of_mut!(ga_p).cast(),
+            std::ptr::addr_of_mut!(gb_p).cast(),
+            std::ptr::addr_of_mut!(dtb_p).cast(),
+            std::ptr::addr_of_mut!(alog_p).cast(),
             std::ptr::addr_of_mut!(st_p).cast(),
             std::ptr::addr_of_mut!(sc_p).cast(),
             std::ptr::addr_of_mut!(gy_p).cast(),
@@ -1860,7 +2040,7 @@ impl Qwen4Engine {
             std::ptr::addr_of_mut!(no_fork).cast(),
             std::ptr::addr_of_mut!(no_rest).cast(),
         ];
-        // SAFETY: ChronoState-L2 Split-GDN-16 recurrence buffers match layer g_idx slice bounds.
+        // SAFETY: ChronoState-L2 Split-GDN-16 fused recurrence buffers match layer g_idx slice bounds.
         unsafe {
             rec_fn.launch((vh_u, 16, 1), (32, 1, 1), 0, stream, pdl, &mut rec_params)?;
         }
@@ -1890,7 +2070,7 @@ impl Qwen4Engine {
 
         let r_p = state.r.dev_ptr();
         let inj_p = state.gr_inj.dev_ptr();
-        launch_linear(
+        launch_linear_splitk(
             stream,
             kernels,
             &gdn.out_proj,
@@ -1900,6 +2080,9 @@ impl Qwen4Engine {
             r_p,
             t_count,
             LinearEpilogue::GrScatterAdd,
+            state.lin_splitk_part.dev_ptr(),
+            dims.hidden_size,
+            16,
             pdl,
         )?;
         Ok(())
@@ -2171,7 +2354,7 @@ impl Qwen4Engine {
 
         let r_p = state.r.dev_ptr();
         let inj_p = state.gr_inj.dev_ptr();
-        launch_linear(
+        launch_linear_splitk(
             stream,
             kernels,
             &qsa.o_proj,
@@ -2181,6 +2364,9 @@ impl Qwen4Engine {
             r_p,
             t_count,
             LinearEpilogue::GrScatterAdd,
+            state.lin_splitk_part.dev_ptr(),
+            dims.hidden_size,
+            16,
             pdl,
         )?;
         Ok(())
@@ -2224,52 +2410,133 @@ impl Qwen4Engine {
         )?;
         state.ev_aux_done.record(&state.stream_aux)?;
 
-        launch_linear(
-            stream,
-            kernels,
-            &moe.router_gate,
-            x_p,
-            rl_p,
-            0,
-            0,
-            t_count,
-            LinearEpilogue::StoreF32,
-            pdl,
-        )?;
-
         let mut sgw_p = moe.shared_gate_w.dev_ptr();
         let mut tids_p = state.topk_ids.dev_ptr();
         let mut tw_p = state.topk_weights.dev_ptr();
         let mut ssc_p = state.shared_scale.dev_ptr();
+        let mut uid_p = state.uniq_ids.dev_ptr();
+        let mut tmask_p = state.tok_mask.dev_ptr();
+        let mut uwt_p = state.tok_weights.dev_ptr();
+        let mut uks_p = state.tok_kslots.dev_ptr();
+        let mut ucnt_p = state.uniq_count.dev_ptr();
         let mut t_u = t_count as u32;
         let mut ne_u = dims.num_experts as u32;
         let mut tk_u = dims.top_k as u32;
         let mut h_u = dims.hidden_size as u32;
         let mut norm_pk_u = u32::from(opts.norm_topk_prob);
-        let mut rt_params = [
-            std::ptr::addr_of_mut!(rl_p).cast(),
-            std::ptr::addr_of_mut!(x_p).cast(),
-            std::ptr::addr_of_mut!(sgw_p).cast(),
-            std::ptr::addr_of_mut!(tids_p).cast(),
-            std::ptr::addr_of_mut!(tw_p).cast(),
-            std::ptr::addr_of_mut!(ssc_p).cast(),
-            std::ptr::addr_of_mut!(t_u).cast(),
-            std::ptr::addr_of_mut!(ne_u).cast(),
-            std::ptr::addr_of_mut!(tk_u).cast(),
-            std::ptr::addr_of_mut!(h_u).cast(),
-            std::ptr::addr_of_mut!(norm_pk_u).cast(),
-        ];
-        // SAFETY: moe_route_and_shared_gate sizes match [t_u, num_experts/top_k].
-        unsafe {
-            kernels.moe_route_and_shared_gate.launch(
-                (t_u, 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                pdl,
-                &mut rt_params,
-            )?;
-        }
+
+        let used_fused_router = match &moe.router_gate {
+            QuantLinear::Fp8 {
+                w,
+                scales,
+                rows,
+                cols,
+            } if t_count > 0
+                && t_count <= 8
+                && dims.num_experts <= 256
+                && dims.top_k <= 8
+                && *cols >= 512
+                && cols.div_ceil(256) <= 16
+                && (*rows as usize) <= dims.hidden_size =>
+            {
+                let mut rw_p = w.dev_ptr();
+                let mut rsc_p = scales.dev_ptr();
+                let mut rpart_p = state.lin_splitk_part.dev_ptr();
+                let mut rw_rows = *rows;
+                let mut rw_cols = *cols;
+                let mut ks_u = rw_cols.div_ceil(256);
+                let mut sk_params = [
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(rw_p).cast(),
+                    std::ptr::addr_of_mut!(rsc_p).cast(),
+                    std::ptr::addr_of_mut!(rpart_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(rw_rows).cast(),
+                    std::ptr::addr_of_mut!(rw_cols).cast(),
+                ];
+                // SAFETY: linear_fp8_splitk_f32 partials [ks_u, t_u, rw_rows] fit inside state.lin_splitk_part.
+                unsafe {
+                    kernels.linear_fp8_splitk_f32.launch(
+                        (rw_rows.div_ceil(16), t_u.div_ceil(8), ks_u),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut sk_params,
+                    )?;
+                }
+                let mut rc_params = [
+                    std::ptr::addr_of_mut!(rpart_p).cast(),
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(sgw_p).cast(),
+                    std::ptr::addr_of_mut!(tids_p).cast(),
+                    std::ptr::addr_of_mut!(tw_p).cast(),
+                    std::ptr::addr_of_mut!(ssc_p).cast(),
+                    std::ptr::addr_of_mut!(uid_p).cast(),
+                    std::ptr::addr_of_mut!(tmask_p).cast(),
+                    std::ptr::addr_of_mut!(uwt_p).cast(),
+                    std::ptr::addr_of_mut!(uks_p).cast(),
+                    std::ptr::addr_of_mut!(ucnt_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(ne_u).cast(),
+                    std::ptr::addr_of_mut!(tk_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                    std::ptr::addr_of_mut!(ks_u).cast(),
+                    std::ptr::addr_of_mut!(norm_pk_u).cast(),
+                ];
+                // SAFETY: moe_reduce_route_compact_t8 matches [ks_u, t_u, ne_u] and T <= 8 bounds.
+                unsafe {
+                    kernels.moe_reduce_route_compact_t8.launch(
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut rc_params,
+                    )?;
+                }
+                true
+            }
+            _ => {
+                launch_linear(
+                    stream,
+                    kernels,
+                    &moe.router_gate,
+                    x_p,
+                    rl_p,
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreF32,
+                    pdl,
+                )?;
+                let mut rt_params = [
+                    std::ptr::addr_of_mut!(rl_p).cast(),
+                    std::ptr::addr_of_mut!(x_p).cast(),
+                    std::ptr::addr_of_mut!(sgw_p).cast(),
+                    std::ptr::addr_of_mut!(tids_p).cast(),
+                    std::ptr::addr_of_mut!(tw_p).cast(),
+                    std::ptr::addr_of_mut!(ssc_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(ne_u).cast(),
+                    std::ptr::addr_of_mut!(tk_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                    std::ptr::addr_of_mut!(norm_pk_u).cast(),
+                ];
+                // SAFETY: moe_route_and_shared_gate sizes match [t_u, num_experts/top_k].
+                unsafe {
+                    kernels.moe_route_and_shared_gate.launch(
+                        (t_u, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut rt_params,
+                    )?;
+                }
+                false
+            }
+        };
 
         let mut inter_u = dims.moe_inter as u32;
         let mut gup_p = moe.gate_up_packed.dev_ptr();
@@ -2294,12 +2561,12 @@ impl Qwen4Engine {
                 std::ptr::addr_of_mut!(h_u).cast(),
                 std::ptr::addr_of_mut!(inter_u).cast(),
             ];
-            // SAFETY: moe_up_swiglu_nvfp4_t1 processes 4 rows/CTA with SMEM = hidden_size * 2 bytes.
+            // SAFETY: moe_up_swiglu_nvfp4_t1 processes 8 rows/CTA with static 8192 B SMEM across 8 warps.
             unsafe {
                 kernels.moe_up_swiglu_nvfp4_t1.launch(
-                    (inter_u.div_ceil(4), tk_u, 1),
-                    (128, 1, 1),
-                    h_u * 2,
+                    (inter_u.div_ceil(8), tk_u, 1),
+                    (256, 1, 1),
+                    0,
                     stream,
                     pdl,
                     &mut up_params,
@@ -2316,45 +2583,42 @@ impl Qwen4Engine {
                 std::ptr::addr_of_mut!(h_u).cast(),
                 std::ptr::addr_of_mut!(inter_u).cast(),
             ];
-            // SAFETY: moe_down_combine_nvfp4_t1 processes 8 rows/CTA with SMEM = inter_dim * 2 bytes.
+            // SAFETY: moe_down_combine_nvfp4_t1 processes 16 rows/CTA with static 2048 B SMEM across 8 warps.
             unsafe {
                 kernels.moe_down_combine_nvfp4_t1.launch(
-                    (h_u.div_ceil(8), tk_u, 1),
-                    (128, 1, 1),
-                    inter_u * 2,
+                    (h_u.div_ceil(16), tk_u, 1),
+                    (256, 1, 1),
+                    0,
                     stream,
                     pdl,
                     &mut dn_params,
                 )?;
             }
         } else {
-            let mut uid_p = state.uniq_ids.dev_ptr();
-            let mut tmask_p = state.tok_mask.dev_ptr();
-            let mut uwt_p = state.tok_weights.dev_ptr();
-            let mut uks_p = state.tok_kslots.dev_ptr();
-            let mut ucnt_p = state.uniq_count.dev_ptr();
-            let mut cmp_params = [
-                std::ptr::addr_of_mut!(tids_p).cast(),
-                std::ptr::addr_of_mut!(tw_p).cast(),
-                std::ptr::addr_of_mut!(uid_p).cast(),
-                std::ptr::addr_of_mut!(tmask_p).cast(),
-                std::ptr::addr_of_mut!(uwt_p).cast(),
-                std::ptr::addr_of_mut!(uks_p).cast(),
-                std::ptr::addr_of_mut!(ucnt_p).cast(),
-                std::ptr::addr_of_mut!(t_u).cast(),
-                std::ptr::addr_of_mut!(tk_u).cast(),
-                std::ptr::addr_of_mut!(ne_u).cast(),
-            ];
-            // SAFETY: moe_compact_unique reduces [t_u, top_k] into unique expert arrays.
-            unsafe {
-                kernels.moe_compact_unique.launch(
-                    (1, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    pdl,
-                    &mut cmp_params,
-                )?;
+            if !used_fused_router {
+                let mut cmp_params = [
+                    std::ptr::addr_of_mut!(tids_p).cast(),
+                    std::ptr::addr_of_mut!(tw_p).cast(),
+                    std::ptr::addr_of_mut!(uid_p).cast(),
+                    std::ptr::addr_of_mut!(tmask_p).cast(),
+                    std::ptr::addr_of_mut!(uwt_p).cast(),
+                    std::ptr::addr_of_mut!(uks_p).cast(),
+                    std::ptr::addr_of_mut!(ucnt_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(tk_u).cast(),
+                    std::ptr::addr_of_mut!(ne_u).cast(),
+                ];
+                // SAFETY: moe_compact_unique reduces [t_u, top_k] into unique expert arrays.
+                unsafe {
+                    kernels.moe_compact_unique.launch(
+                        (1, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut cmp_params,
+                    )?;
+                }
             }
             let max_u = t_u * tk_u;
             let mut up_params = [
@@ -2371,12 +2635,12 @@ impl Qwen4Engine {
                 std::ptr::addr_of_mut!(h_u).cast(),
                 std::ptr::addr_of_mut!(inter_u).cast(),
             ];
-            // SAFETY: moe_up_swiglu_nvfp4_dedup stages K_SLICE=1024 (16384 B) or MonoSlot (h_u * 2 B).
+            // SAFETY: moe_up_swiglu_nvfp4_dedup uses static 16608 B SMEM across 16 rows/CTA and 8 warps.
             unsafe {
                 kernels.moe_up_swiglu_nvfp4_dedup.launch(
-                    (inter_u.div_ceil(4), max_u, 1),
-                    (128, 1, 1),
-                    16384.max(h_u * 2),
+                    (inter_u.div_ceil(16), max_u, 1),
+                    (256, 1, 1),
+                    0,
                     stream,
                     pdl,
                     &mut up_params,
@@ -2398,12 +2662,12 @@ impl Qwen4Engine {
                 std::ptr::addr_of_mut!(inter_u).cast(),
                 std::ptr::addr_of_mut!(tk_u).cast(),
             ];
-            // SAFETY: moe_down_combine_nvfp4_dedup writes deterministic per-(t, k_slot) slices across 8 rows/CTA.
+            // SAFETY: moe_down_combine_nvfp4_dedup uses static 8384 B SMEM across 32 rows/CTA and 8 warps.
             unsafe {
                 kernels.moe_down_combine_nvfp4_dedup.launch(
-                    (h_u.div_ceil(8), max_u, 1),
-                    (128, 1, 1),
-                    8192.max(inter_u * 2),
+                    (h_u.div_ceil(32), max_u, 1),
+                    (256, 1, 1),
+                    0,
                     stream,
                     pdl,
                     &mut dn_params,
@@ -2509,8 +2773,9 @@ impl Qwen4Engine {
                     std::ptr::addr_of_mut!(h_u).cast(),
                 ];
                 let norm_smem = t_u.min(8) * h_u * 2;
-                let screen_ctas = (state.sm_count * 2).clamp(64, 512);
-                let hot_ctas = weights.hypercone.n_hot.div_ceil(16).min(screen_ctas).max(64);
+                let scr_mult = if t_u <= 4 { 4 } else { 3 };
+                let screen_ctas = (state.sm_count * scr_mult).clamp(64, 768);
+                let hot_ctas = weights.hypercone.n_hot.div_ceil(16).min(state.sm_count * 2).max(64);
                 // SAFETY: lm_head_norm_and_hot_bf16 fills h_norm[t_u] and updates best_packed[t_u] over hot_ids.
                 unsafe {
                     kernels.lm_head_norm_and_hot_bf16.launch(
@@ -2544,17 +2809,33 @@ impl Qwen4Engine {
                     std::ptr::addr_of_mut!(h_u).cast(),
                     std::ptr::addr_of_mut!(max_surv_u).cast(),
                 ];
-                let scr_smem = 8 * h_u * 2;
-                // SAFETY: lm_head_screen_nvfp4_exact screens vocab once via mma_m16n8k16_f16_f32 into surv_ids.
-                unsafe {
-                    kernels.lm_head_screen_nvfp4_exact.launch(
-                        (screen_ctas, t_u.div_ceil(8), 1),
-                        (128, 1, 1),
-                        scr_smem,
-                        stream,
-                        pdl,
-                        &mut scr_params,
-                    )?;
+                if t_u == 1 {
+                    let screen_ctas_t1 = (state.sm_count * 6).clamp(64, 1536);
+                    let scr_smem_t1 = h_u.div_ceil(32) * 80;
+                    // SAFETY: lm_head_screen_nvfp4_exact_t1 stages h[0] once at 80 B/blk32 stride for streaming T=1 screening.
+                    unsafe {
+                        kernels.lm_head_screen_nvfp4_exact_t1.launch(
+                            (screen_ctas_t1, 1, 1),
+                            (256, 1, 1),
+                            scr_smem_t1,
+                            stream,
+                            pdl,
+                            &mut scr_params,
+                        )?;
+                    }
+                } else {
+                    let scr_smem = t_u.min(8) * (h_u + 8) * 2;
+                    // SAFETY: lm_head_screen_nvfp4_exact screens vocab once via mma_m16n8k16_f16_f32 into surv_ids.
+                    unsafe {
+                        kernels.lm_head_screen_nvfp4_exact.launch(
+                            (screen_ctas, t_u.div_ceil(8), 1),
+                            (256, 1, 1),
+                            scr_smem,
+                            stream,
+                            pdl,
+                            &mut scr_params,
+                        )?;
+                    }
                 }
 
                 let mut ver_params = [
@@ -3174,6 +3455,8 @@ impl Qwen4Engine {
                 &state.scb_next_tok,
                 state.scb_pos.dev_ptr(),
                 0,
+                state.lin_splitk_part.dev_ptr(),
+                dims.hidden_size,
                 pdl,
             )?;
             ev_d.1.record(stream)?;
@@ -3189,6 +3472,8 @@ impl Qwen4Engine {
                 &state.scb_next_tok,
                 state.scb_pos.dev_ptr(),
                 0,
+                state.lin_splitk_part.dev_ptr(),
+                dims.hidden_size,
                 pdl,
             )?;
             state.ev_draft_done.record(&state.stream_dflash)?;
@@ -3459,6 +3744,8 @@ impl Qwen4Engine {
                         &self.state.scb_next_tok,
                         self.state.scb_pos.dev_ptr(),
                         0,
+                        self.state.lin_splitk_part.dev_ptr(),
+                        self.dims.hidden_size,
                         pdl,
                     )?;
                     cur_draft_buf.resize(block_size, 0);

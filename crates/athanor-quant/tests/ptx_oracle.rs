@@ -18,6 +18,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "linear_fp8_gr_scatter",
             "linear_fp8_shared_add",
             "linear_fp8_swiglu",
+            "linear_fp8_2way_bf16",
             "gemv_nvfp4_t1_bf16",
             "gemv_nvfp4_t1_f32",
             "gemv_nvfp4_t1_gr_scatter",
@@ -30,6 +31,11 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "linear_nvfp4_swiglu",
             "linear_nvfp4_4way_t1",
             "linear_nvfp4_4way_t8",
+            "linear_nvfp4_4way_32r_t8",
+            "linear_fp8_splitk_f32",
+            "linear_nvfp4_splitk_f32",
+            "linear_splitk_reduce_bf16",
+            "linear_splitk_reduce_gr_scatter",
         ],
     ),
     (
@@ -40,11 +46,16 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "gr_down_silu_inject",
             "gr_down_silu_inject_t1",
             "gr_down_silu_inject_batch",
+            "gr_down_mma_splitk",
+            "gr_down_mma_packed_splitk",
+            "gr_down_splitk_reduce",
             "gr_down_silu_inject_fp8_t1",
             "gr_down_silu_inject_fp8_batch",
             "gr_up_mix_reduce",
             "gr_up_mix_reduce_t1",
             "gr_up_mix_reduce_batch",
+            "gr_up_mix_reduce_packed_t1",
+            "gr_up_mix_reduce_packed_batch",
             "gr_up_mix_reduce_fp8_t1",
             "gr_up_mix_reduce_fp8_batch",
             "gr_residual_inject",
@@ -62,6 +73,8 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "gdn_gating",
             "gdn_recurrent_chronostate16",
             "gdn_recurrent_fp32",
+            "gdn_recurrent_chronostate16_fused",
+            "gdn_recurrent_fp32_fused",
             "gdn_commit_all_layers",
             "gdn_out_norm_sigmoid",
         ],
@@ -81,6 +94,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
         &[
             "moe_route_and_shared_gate",
             "moe_compact_unique",
+            "moe_reduce_route_compact_t8",
             "moe_up_swiglu_nvfp4_t1",
             "moe_up_swiglu_nvfp4_dedup",
             "moe_down_combine_nvfp4_t1",
@@ -103,6 +117,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "lm_head_residual_l2_nvfp4",
             "lm_head_norm_and_hot_bf16",
             "lm_head_screen_nvfp4_exact",
+            "lm_head_screen_nvfp4_exact_t1",
             "lm_head_verify_surviving_bf16",
             "lm_head_unpack_argmax",
             "verify_greedy_and_roll",
@@ -138,6 +153,9 @@ fn oracle_ptx_modules_validate_across_targets() {
             PtxTarget::Sm80 => ".target sm_80",
         };
         let mut saw_hw_fp8_cvt = false;
+        let mut saw_f16_mma = false;
+        let mut saw_bf16_mma = false;
+        let mut saw_moe_mma = false;
 
         for (mod_name, ptx) in modules {
             assert!(ptx.contains(".version "), "{mod_name} missing .version");
@@ -155,6 +173,21 @@ fn oracle_ptx_modules_validate_across_targets() {
             );
             if ptx.contains("cvt.rn.f16x2.e4m3x2") {
                 saw_hw_fp8_cvt = true;
+            }
+            if mod_name == "linear"
+                && ptx.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
+            {
+                saw_f16_mma = true;
+            }
+            if mod_name == "gr_ple"
+                && ptx.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+            {
+                saw_bf16_mma = true;
+            }
+            if mod_name == "moe"
+                && ptx.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
+            {
+                saw_moe_mma = true;
             }
 
             let mut brace_depth = 0isize;
@@ -204,5 +237,17 @@ fn oracle_ptx_modules_validate_across_targets() {
                 "{target:?} failed to emit hardware cvt.rn.f16x2.e4m3x2"
             );
         }
+        assert!(
+            saw_f16_mma,
+            "{target:?} linear module missing mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
+        );
+        assert!(
+            saw_bf16_mma,
+            "{target:?} gr_ple module missing mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
+        );
+        assert!(
+            saw_moe_mma,
+            "{target:?} moe module missing mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
+        );
     }
 }

@@ -631,6 +631,27 @@ impl PtxKernel {
         [self.f32_pair_to_f16x2(f0, f1), self.f32_pair_to_f16x2(f2, f3)]
     }
 
+    /// Converts the low 2 packed E4M3 bytes in a 32-bit register into one `.f16x2` (`.b32`) register.
+    pub fn e4m3x2_lo_u32_to_f16x2(&mut self, pair_u32: PtxReg) -> PtxReg {
+        if self.target.supports_fp8_cvt() {
+            let wb = self.reg(PtxType::B32);
+            let b_lo = self.reg(PtxType::B16);
+            let b_hi = self.reg(PtxType::B16);
+            let dst = self.reg(PtxType::B32);
+            self.emit(format!("mov.b32 {wb}, {pair_u32};"));
+            self.emit(format!("mov.b32 {{{b_lo}, {b_hi}}}, {wb};"));
+            self.emit(format!("cvt.rn.f16x2.e4m3x2 {dst}, {b_lo};"));
+            return dst;
+        }
+        let u0 = self.reg(PtxType::U32);
+        let u1 = self.reg(PtxType::U32);
+        self.emit(format!("mov.b32 {u0}, {pair_u32};"));
+        self.emit(format!("shr.u32 {u1}, {u0}, 8;"));
+        let f0 = self.e4m3_to_f32_exact(u0);
+        let f1 = self.e4m3_to_f32_exact(u1);
+        self.f32_pair_to_f16x2(f0, f1)
+    }
+
     /// Converts 4 packed E4M3 weights in a `.b32` word into four `f32` registers `(col0..col3)`.
     pub fn e4m3x4_to_f32x4(&mut self, word_b32: PtxReg) -> [PtxReg; 4] {
         if self.target.supports_fp8_cvt() {

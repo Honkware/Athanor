@@ -7,6 +7,7 @@ use athanor_quant::ptx::build_all_qwen4_modules;
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaFunction, CudaModule, CudaStream, HostPleStore,
     HyperConeIndex, PtxTarget, QuantError, SafetensorsArchive, TensorSource, build_hot_vocab_ids,
+    pack_bf16_mma_16x32,
 };
 use half::{bf16, f16};
 use serde_json::Value;
@@ -30,6 +31,8 @@ pub struct Qwen4Kernels {
     pub linear_fp8_gr_scatter: CudaFunction,
     pub linear_fp8_shared_add: CudaFunction,
     pub linear_fp8_swiglu: CudaFunction,
+    pub linear_fp8_2way_bf16: CudaFunction,
+    pub linear_fp8_splitk_f32: CudaFunction,
     pub gemv_nvfp4_t1_bf16: CudaFunction,
     pub gemv_nvfp4_t1_f32: CudaFunction,
     pub gemv_nvfp4_t1_gr_scatter: CudaFunction,
@@ -42,16 +45,25 @@ pub struct Qwen4Kernels {
     pub linear_nvfp4_swiglu: CudaFunction,
     pub linear_nvfp4_4way_t1: CudaFunction,
     pub linear_nvfp4_4way_t8: CudaFunction,
+    pub linear_nvfp4_4way_32r_t8: CudaFunction,
+    pub linear_nvfp4_splitk_f32: CudaFunction,
+    pub linear_splitk_reduce_bf16: CudaFunction,
+    pub linear_splitk_reduce_gr_scatter: CudaFunction,
     pub embed_gather_4stream: CudaFunction,
     pub gr_norm_grouped: CudaFunction,
     pub gr_down_silu_inject: CudaFunction,
     pub gr_down_silu_inject_t1: CudaFunction,
     pub gr_down_silu_inject_batch: CudaFunction,
+    pub gr_down_mma_splitk: CudaFunction,
+    pub gr_down_mma_packed_splitk: CudaFunction,
+    pub gr_down_splitk_reduce: CudaFunction,
     pub gr_down_silu_inject_fp8_t1: CudaFunction,
     pub gr_down_silu_inject_fp8_batch: CudaFunction,
     pub gr_up_mix_reduce: CudaFunction,
     pub gr_up_mix_reduce_t1: CudaFunction,
     pub gr_up_mix_reduce_batch: CudaFunction,
+    pub gr_up_mix_reduce_packed_t1: CudaFunction,
+    pub gr_up_mix_reduce_packed_batch: CudaFunction,
     pub gr_up_mix_reduce_fp8_t1: CudaFunction,
     pub gr_up_mix_reduce_fp8_batch: CudaFunction,
     pub gr_residual_inject: CudaFunction,
@@ -64,6 +76,8 @@ pub struct Qwen4Kernels {
     pub gdn_gating: CudaFunction,
     pub gdn_recurrent_chronostate16: CudaFunction,
     pub gdn_recurrent_fp32: CudaFunction,
+    pub gdn_recurrent_chronostate16_fused: CudaFunction,
+    pub gdn_recurrent_fp32_fused: CudaFunction,
     pub gdn_commit_all_layers: CudaFunction,
     pub gdn_out_norm_sigmoid: CudaFunction,
     pub qsa_qk_norm_rope_kv_append: CudaFunction,
@@ -73,6 +87,7 @@ pub struct Qwen4Kernels {
     pub qsa_attention_merge_sigmoid: CudaFunction,
     pub moe_route_and_shared_gate: CudaFunction,
     pub moe_compact_unique: CudaFunction,
+    pub moe_reduce_route_compact_t8: CudaFunction,
     pub moe_up_swiglu_nvfp4_t1: CudaFunction,
     pub moe_up_swiglu_nvfp4_dedup: CudaFunction,
     pub moe_down_combine_nvfp4_t1: CudaFunction,
@@ -90,6 +105,7 @@ pub struct Qwen4Kernels {
     pub lm_head_residual_l2_nvfp4: CudaFunction,
     pub lm_head_norm_and_hot_bf16: CudaFunction,
     pub lm_head_screen_nvfp4_exact: CudaFunction,
+    pub lm_head_screen_nvfp4_exact_t1: CudaFunction,
     pub lm_head_verify_surviving_bf16: CudaFunction,
     pub lm_head_unpack_argmax: CudaFunction,
     pub verify_greedy_and_roll: CudaFunction,
@@ -124,6 +140,11 @@ impl Qwen4Kernels {
         gdn_recurrent_chronostate16.set_max_dynamic_smem_bytes(36864)?;
         let gdn_recurrent_fp32 = m_gdn.function("gdn_recurrent_fp32")?;
         gdn_recurrent_fp32.set_max_dynamic_smem_bytes(36864)?;
+        let gdn_recurrent_chronostate16_fused =
+            m_gdn.function("gdn_recurrent_chronostate16_fused")?;
+        gdn_recurrent_chronostate16_fused.set_max_dynamic_smem_bytes(36864)?;
+        let gdn_recurrent_fp32_fused = m_gdn.function("gdn_recurrent_fp32_fused")?;
+        gdn_recurrent_fp32_fused.set_max_dynamic_smem_bytes(36864)?;
 
         let dflash_top16_stage1_bf16 = m_df.function("dflash_top16_stage1_bf16")?;
         dflash_top16_stage1_bf16.set_max_dynamic_smem_bytes(49152)?;
@@ -151,6 +172,8 @@ impl Qwen4Kernels {
         lm_head_norm_and_hot_bf16.set_max_dynamic_smem_bytes(49152)?;
         let lm_head_screen_nvfp4_exact = m_df.function("lm_head_screen_nvfp4_exact")?;
         lm_head_screen_nvfp4_exact.set_max_dynamic_smem_bytes(49152)?;
+        let lm_head_screen_nvfp4_exact_t1 = m_df.function("lm_head_screen_nvfp4_exact_t1")?;
+        lm_head_screen_nvfp4_exact_t1.set_max_dynamic_smem_bytes(49152)?;
 
         let out = Self {
             reduce_absmax_bf16: m_lin.function("reduce_absmax_bf16")?,
@@ -167,6 +190,8 @@ impl Qwen4Kernels {
             linear_fp8_gr_scatter: m_lin.function("linear_fp8_gr_scatter")?,
             linear_fp8_shared_add: m_lin.function("linear_fp8_shared_add")?,
             linear_fp8_swiglu: m_lin.function("linear_fp8_swiglu")?,
+            linear_fp8_2way_bf16: m_lin.function("linear_fp8_2way_bf16")?,
+            linear_fp8_splitk_f32: m_lin.function("linear_fp8_splitk_f32")?,
             gemv_nvfp4_t1_bf16,
             gemv_nvfp4_t1_f32,
             gemv_nvfp4_t1_gr_scatter,
@@ -179,16 +204,25 @@ impl Qwen4Kernels {
             linear_nvfp4_swiglu: m_lin.function("linear_nvfp4_swiglu")?,
             linear_nvfp4_4way_t1,
             linear_nvfp4_4way_t8: m_lin.function("linear_nvfp4_4way_t8")?,
+            linear_nvfp4_4way_32r_t8: m_lin.function("linear_nvfp4_4way_32r_t8")?,
+            linear_nvfp4_splitk_f32: m_lin.function("linear_nvfp4_splitk_f32")?,
+            linear_splitk_reduce_bf16: m_lin.function("linear_splitk_reduce_bf16")?,
+            linear_splitk_reduce_gr_scatter: m_lin.function("linear_splitk_reduce_gr_scatter")?,
             embed_gather_4stream: m_gr.function("embed_gather_4stream")?,
             gr_norm_grouped: m_gr.function("gr_norm_grouped")?,
             gr_down_silu_inject: m_gr.function("gr_down_silu_inject")?,
             gr_down_silu_inject_t1: m_gr.function("gr_down_silu_inject_t1")?,
             gr_down_silu_inject_batch: m_gr.function("gr_down_silu_inject_batch")?,
+            gr_down_mma_splitk: m_gr.function("gr_down_mma_splitk")?,
+            gr_down_mma_packed_splitk: m_gr.function("gr_down_mma_packed_splitk")?,
+            gr_down_splitk_reduce: m_gr.function("gr_down_splitk_reduce")?,
             gr_down_silu_inject_fp8_t1: m_gr.function("gr_down_silu_inject_fp8_t1")?,
             gr_down_silu_inject_fp8_batch: m_gr.function("gr_down_silu_inject_fp8_batch")?,
             gr_up_mix_reduce: m_gr.function("gr_up_mix_reduce")?,
             gr_up_mix_reduce_t1: m_gr.function("gr_up_mix_reduce_t1")?,
             gr_up_mix_reduce_batch: m_gr.function("gr_up_mix_reduce_batch")?,
+            gr_up_mix_reduce_packed_t1: m_gr.function("gr_up_mix_reduce_packed_t1")?,
+            gr_up_mix_reduce_packed_batch: m_gr.function("gr_up_mix_reduce_packed_batch")?,
             gr_up_mix_reduce_fp8_t1: m_gr.function("gr_up_mix_reduce_fp8_t1")?,
             gr_up_mix_reduce_fp8_batch: m_gr.function("gr_up_mix_reduce_fp8_batch")?,
             gr_residual_inject: m_gr.function("gr_residual_inject")?,
@@ -201,6 +235,8 @@ impl Qwen4Kernels {
             gdn_gating: m_gdn.function("gdn_gating")?,
             gdn_recurrent_chronostate16,
             gdn_recurrent_fp32,
+            gdn_recurrent_chronostate16_fused,
+            gdn_recurrent_fp32_fused,
             gdn_commit_all_layers: m_gdn.function("gdn_commit_all_layers")?,
             gdn_out_norm_sigmoid: m_gdn.function("gdn_out_norm_sigmoid")?,
             qsa_qk_norm_rope_kv_append: m_qsa.function("qsa_qk_norm_rope_kv_append")?,
@@ -210,6 +246,7 @@ impl Qwen4Kernels {
             qsa_attention_merge_sigmoid: m_qsa.function("qsa_attention_merge_sigmoid")?,
             moe_route_and_shared_gate: m_moe.function("moe_route_and_shared_gate")?,
             moe_compact_unique: m_moe.function("moe_compact_unique")?,
+            moe_reduce_route_compact_t8: m_moe.function("moe_reduce_route_compact_t8")?,
             moe_up_swiglu_nvfp4_t1: m_moe.function("moe_up_swiglu_nvfp4_t1")?,
             moe_up_swiglu_nvfp4_dedup: m_moe.function("moe_up_swiglu_nvfp4_dedup")?,
             moe_down_combine_nvfp4_t1: m_moe.function("moe_down_combine_nvfp4_t1")?,
@@ -227,6 +264,7 @@ impl Qwen4Kernels {
             lm_head_residual_l2_nvfp4: m_df.function("lm_head_residual_l2_nvfp4")?,
             lm_head_norm_and_hot_bf16,
             lm_head_screen_nvfp4_exact,
+            lm_head_screen_nvfp4_exact_t1,
             lm_head_verify_surviving_bf16: m_df.function("lm_head_verify_surviving_bf16")?,
             lm_head_unpack_argmax: m_df.function("lm_head_unpack_argmax")?,
             verify_greedy_and_roll: m_df.function("verify_greedy_and_roll")?,
@@ -328,6 +366,10 @@ impl QuantSwiGlu {
 
 pub enum GrMatrix {
     Bf16(CudaBuffer),
+    Bf16Packed {
+        buf: CudaBuffer,
+        k_blocks: u32,
+    },
     Fp8 {
         w: CudaBuffer,
         scales: CudaBuffer,
@@ -338,6 +380,7 @@ impl GrMatrix {
     pub fn byte_len(&self) -> usize {
         match self {
             Self::Bf16(b) => b.bytes,
+            Self::Bf16Packed { buf, .. } => buf.bytes,
             Self::Fp8 { w, scales } => w.bytes + scales.bytes,
         }
     }
@@ -890,18 +933,39 @@ fn load_gr_mixer(
                 .copy_from_slice(&up_raw[src_row * lr..(src_row + 1) * lr]);
         }
     }
-    let inj_w = if has_inject {
-        let iw = tensor_u16_bf16(source, &format!("{prefix}.block_inject_weight.weight"))?;
-        Some(upload_slice(ctx, stream, &iw)?)
+    let iw_vec = if has_inject {
+        Some(tensor_u16_bf16(source, &format!("{prefix}.block_inject_weight.weight"))?)
     } else {
         None
     };
 
-    let (down_w, up_perm) = match gr_quant {
-        DenseQuantMode::Bf16 => (
-            GrMatrix::Bf16(upload_slice(ctx, stream, &down_vec)?),
-            GrMatrix::Bf16(upload_slice(ctx, stream, &up_perm_vec)?),
-        ),
+    let (down_w, up_perm, inj_w) = match gr_quant {
+        DenseQuantMode::Bf16 => {
+            let down_rows = if has_inject { lr + s_cnt } else { lr };
+            let sh = s_cnt * h;
+            let down_packed = if let Some(ref iw) = iw_vec {
+                let mut down_comb = Vec::with_capacity(down_vec.len() + iw.len());
+                down_comb.extend_from_slice(&down_vec);
+                down_comb.extend_from_slice(iw);
+                pack_bf16_mma_16x32(&down_comb, down_rows, sh)
+            } else {
+                pack_bf16_mma_16x32(&down_vec, down_rows, sh)
+            };
+            let dw = GrMatrix::Bf16Packed {
+                buf: upload_slice(ctx, stream, &down_packed)?,
+                k_blocks: sh.div_ceil(32) as u32,
+            };
+            let up = if s_cnt == 4 {
+                let up_packed = pack_bf16_mma_16x32(&up_perm_vec, h * s_cnt, lr);
+                GrMatrix::Bf16Packed {
+                    buf: upload_slice(ctx, stream, &up_packed)?,
+                    k_blocks: lr.div_ceil(32) as u32,
+                }
+            } else {
+                GrMatrix::Bf16(upload_slice(ctx, stream, &up_perm_vec)?)
+            };
+            (dw, up, None)
+        }
         DenseQuantMode::Fp8 => {
             let dw = match quantize_bf16_matrix_gpu(
                 ctx,
@@ -929,7 +993,11 @@ fn load_gr_mixer(
                 QuantLinear::Fp8 { w, scales, .. } => GrMatrix::Fp8 { w, scales },
                 _ => unreachable!(),
             };
-            (dw, up)
+            let inj = match iw_vec {
+                Some(ref iw) => Some(upload_slice(ctx, stream, iw)?),
+                None => None,
+            };
+            (dw, up, inj)
         }
         DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad => {
             return Err(RuntimeError::InvalidArgument(

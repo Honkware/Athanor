@@ -5,8 +5,10 @@ pub fn build_gdn_module(target: PtxTarget) -> String {
 
     m.add_kernel("gdn_conv4_silu", emit_gdn_conv4_silu);
     m.add_kernel("gdn_gating", emit_gdn_gating);
-    m.add_kernel("gdn_recurrent_chronostate16", |k| emit_gdn_recurrent(k, true));
-    m.add_kernel("gdn_recurrent_fp32", |k| emit_gdn_recurrent(k, false));
+    m.add_kernel("gdn_recurrent_chronostate16", |k| emit_gdn_recurrent(k, true, false));
+    m.add_kernel("gdn_recurrent_fp32", |k| emit_gdn_recurrent(k, false, false));
+    m.add_kernel("gdn_recurrent_chronostate16_fused", |k| emit_gdn_recurrent(k, true, true));
+    m.add_kernel("gdn_recurrent_fp32_fused", |k| emit_gdn_recurrent(k, false, true));
     m.add_kernel("gdn_commit_all_layers", emit_gdn_commit_all_layers);
     m.add_kernel("gdn_out_norm_sigmoid", emit_gdn_out_norm_sigmoid);
 
@@ -181,10 +183,27 @@ fn emit_gdn_gating(k: &mut PtxKernel) {
 /// Split-GDN-16 tiles `dv in 0..128` across `ctaid.y in 0..16` (`8` columns/tile x `4` `dk` quarters = 32 lanes)
 /// holding only `32` state registers per thread and reducing `kv_mem`/`y` in 2 butterfly shuffles!
 /// Grid: `(v_heads, 16, 1)`, Block: `32`.
-fn emit_gdn_recurrent(k: &mut PtxKernel, state_is_fp16: bool) {
+fn emit_gdn_recurrent(k: &mut PtxKernel, state_is_fp16: bool, fused_gating: bool) {
     let qkv = k.param_u64("qkv");
-    let g = k.param_u64("g");
-    let beta = k.param_u64("beta");
+    let (g, beta, g_a, g_b, dt_bias, a_log) = if fused_gating {
+        (
+            None,
+            None,
+            Some(k.param_u64("g_a")),
+            Some(k.param_u64("g_b")),
+            Some(k.param_u64("dt_bias")),
+            Some(k.param_u64("a_log")),
+        )
+    } else {
+        (
+            Some(k.param_u64("g")),
+            Some(k.param_u64("beta")),
+            None,
+            None,
+            None,
+            None,
+        )
+    };
     let state = k.param_u64("state");
     let state_scale = k.param_u64("state_scale");
     let out_y = k.param_u64("out_y");
@@ -330,6 +349,19 @@ fn emit_gdn_recurrent(k: &mut PtxKernel, state_is_fp16: bool) {
     let snap_inv = k.reg(PtxType::F32);
     k.emit(format!("mov.f32 {snap_scale}, 0f3f800000;"));
 
+    let (fused_dtf, fused_ea) = if fused_gating {
+        let dtp = k.addr_add_u32_elem(dt_bias.unwrap(), vh, 4);
+        let alp = k.addr_add_u32_elem(a_log.unwrap(), vh, 4);
+        let dtf = k.reg(PtxType::F32);
+        let alf = k.reg(PtxType::F32);
+        k.emit(format!("ld.global.nc.f32 {dtf}, [{dtp}];"));
+        k.emit(format!("ld.global.nc.f32 {alf}, [{alp}];"));
+        let ea = k.exp_f32(alf);
+        (Some(dtf), Some(ea))
+    } else {
+        (None, None)
+    };
+
     let d_qk = k.reg(PtxType::U32);
     k.emit(format!("shl.b32 {d_qk}, {lane}, 2;")); // 4 consecutive q/k dims per lane
 
@@ -453,16 +485,35 @@ fn emit_gdn_recurrent(k: &mut PtxKernel, state_is_fp16: bool) {
     k.emit(format!("mad.lo.u32 {k_sp}, {d_qk}, 4, {k_smem};"));
     k.emit(format!("st.shared.v4.f32 [{q_sp}], {{{qn0}, {qn1}, {qn2}, {qn3}}};"));
     k.emit(format!("st.shared.v4.f32 [{k_sp}], {{{kn0}, {kn1}, {kn2}, {kn3}}};"));
-    k.bar_sync();
+    k.emit("bar.warp.sync 0xffffffff;");
 
     let gb_idx = k.reg(PtxType::U32);
     k.emit(format!("mad.lo.u32 {gb_idx}, {t}, {v_heads}, {vh};"));
-    let gp = k.addr_add_u32_elem(g, gb_idx, 4);
-    let bp = k.addr_add_u32_elem(beta, gb_idx, 4);
     let g_v = k.reg(PtxType::F32);
     let beta_v = k.reg(PtxType::F32);
-    k.emit(format!("ld.global.nc.f32 {g_v}, [{gp}];"));
-    k.emit(format!("ld.global.nc.f32 {beta_v}, [{bp}];"));
+    if fused_gating {
+        let ap = k.addr_add_u32_elem(g_a.unwrap(), gb_idx, 2);
+        let bp = k.addr_add_u32_elem(g_b.unwrap(), gb_idx, 2);
+        let ar = k.reg(PtxType::U16);
+        let br = k.reg(PtxType::U16);
+        k.emit(format!("ld.global.nc.u16 {ar}, [{ap}];"));
+        k.emit(format!("ld.global.nc.u16 {br}, [{bp}];"));
+        let af = k.bf16_to_f32(ar);
+        let bf = k.bf16_to_f32(br);
+        let sum_a = k.reg(PtxType::F32);
+        k.emit(format!("add.f32 {sum_a}, {af}, {};", fused_dtf.unwrap()));
+        let sp = k.softplus_f32(sum_a);
+        let prod = k.reg(PtxType::F32);
+        k.emit(format!("mul.f32 {prod}, {}, {sp};", fused_ea.unwrap()));
+        k.emit(format!("neg.f32 {g_v}, {prod};"));
+        let sig = k.sigmoid_f32(bf);
+        k.emit(format!("mov.f32 {beta_v}, {sig};"));
+    } else {
+        let gp = k.addr_add_u32_elem(g.unwrap(), gb_idx, 4);
+        let bp = k.addr_add_u32_elem(beta.unwrap(), gb_idx, 4);
+        k.emit(format!("ld.global.nc.f32 {g_v}, [{gp}];"));
+        k.emit(format!("ld.global.nc.f32 {beta_v}, [{bp}];"));
+    }
     let decay = k.exp_f32(g_v);
 
     let kv_part = k.reg(PtxType::F32);

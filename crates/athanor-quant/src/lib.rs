@@ -41,7 +41,7 @@ pub use pack_abi::{
     probe_cuda_device, run_cuda_graph_bench,
 };
 pub use ple::{HostPleStore, NgramHistory, PLE_NGRAM_HEADS, PLE_SHARDS, PLE_TOKEN_BYTES, PleParams};
-pub use ptx::PtxTarget;
+pub use ptx::{PtxTarget, pack_bf16_mma_16x32};
 pub use tokenizer::Tokenizer;
 pub use vocab_trim::{
     HyperConeBounds, HyperConeIndex, LmHeadClusterCert, VocabTrimMap, build_hot_vocab_ids,
