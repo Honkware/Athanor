@@ -6773,5 +6773,178 @@ fn cell_transformer_parity() -> Result<(), String> {
         }
     }
 
+    check_unified_engine_parity()?;
+
+    Ok(())
+}
+
+fn check_unified_engine_parity() -> Result<(), String> {
+    use athanor_ir::model::{LayerKind, ModelConfig};
+    use athanor_ir::vram::{HardwareProbe, SyntheticHardwareProbe};
+    use athanor_quant::GgufArchive;
+    use athanor_runtime::engine::build_synthetic_gguf_bytes;
+    use athanor_runtime::{LoadedModel, UnifiedEngine, UnifiedOptions, UnifiedQuantPref};
+
+    let mut cfg = ModelConfig::tiny_dense();
+    cfg.hidden_size = 512;
+    cfg.intermediate_size = 1024;
+    cfg.num_layers = 2;
+    cfg.num_heads = 8;
+    cfg.num_kv_heads = 4;
+    cfg.head_dim = 64;
+    cfg.vocab_size = 256;
+    cfg.max_seq_len = 64;
+    cfg.layer_kinds = vec![LayerKind::FullAttention; 2];
+    cfg.has_qk_norm = true;
+    cfg.rope_neox = true;
+
+    let gguf_bytes = build_synthetic_gguf_bytes(&cfg, 0xA7A0_4090)
+        .map_err(|e| format!("unified parity gguf build failed: {e}"))?;
+    let gguf = GgufArchive::from_bytes(gguf_bytes)
+        .map_err(|e| format!("unified parity gguf parse failed: {e}"))?;
+
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .map_err(|e| format!("unified parity cpu probe failed: {e}"))?;
+    let mut cpu = LoadedModel::load_from_source(&gguf, Some(cfg.clone()), None, &hw)
+        .map_err(|e| format!("unified parity cpu load failed: {e}"))?;
+
+    let prompt = [1u32, 7, 19, 43, 101];
+    let cpu_hidden = cpu
+        .extract_hidden_states(&prompt)
+        .map_err(|e| format!("unified parity cpu hidden_states failed: {e}"))?;
+    let cpu_pre = cpu
+        .prefill(0, &prompt)
+        .map_err(|e| format!("unified parity cpu prefill failed: {e}"))?;
+    let (cpu_toks, _) = cpu
+        .decode_greedy_loop(0, cpu_pre.next_token, 4, false)
+        .map_err(|e| format!("unified parity cpu decode failed: {e}"))?;
+    cpu.reset_sequence(0)
+        .map_err(|e| format!("unified parity cpu reset failed: {e}"))?;
+
+    let cpu_hidden_f64: Vec<f64> = cpu_hidden.iter().map(|&v| v as f64).collect();
+    let cpu_logits_f64: Vec<f64> = cpu_pre.logits.iter().map(|&v| v as f64).collect();
+
+    for (quant_pref, min_hidden_cos, min_logit_cos, require_cpu_tok_match) in [
+        (UnifiedQuantPref::Bf16, 0.998f64, 0.998f64, true),
+        (UnifiedQuantPref::Fp8, 0.99f64, 0.99f64, false),
+        (UnifiedQuantPref::Nvfp4, 0.96f64, 0.96f64, false),
+    ] {
+        let opts = UnifiedOptions {
+            device_ordinal: 0,
+            max_seq_len: 64,
+            max_slots: 1,
+            quant: quant_pref,
+            use_graphs: true,
+            use_pdl: true,
+        };
+        let mut eng = UnifiedEngine::open_from_source(&gguf, cfg.clone(), opts)
+            .map_err(|e| format!("unified parity {quant_pref:?} open failed: {e}"))?;
+
+        let gpu_hidden = eng
+            .hidden_states(&prompt)
+            .map_err(|e| format!("unified parity {quant_pref:?} hidden_states failed: {e}"))?;
+        if gpu_hidden.len() != cpu_hidden.len() || !gpu_hidden.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "unified parity {quant_pref:?} hidden_states shape/finite mismatch: {} vs {}",
+                gpu_hidden.len(),
+                cpu_hidden.len()
+            ));
+        }
+        let gpu_hidden_f64: Vec<f64> = gpu_hidden.iter().map(|&v| v as f64).collect();
+        let hidden_cos = cosine_f64(&gpu_hidden_f64, &cpu_hidden_f64);
+        if !(hidden_cos >= min_hidden_cos) {
+            return Err(format!(
+                "unified parity {quant_pref:?} hidden cosine {hidden_cos:.6} < {min_hidden_cos}"
+            ));
+        }
+
+        eng.reset_slot(0)
+            .map_err(|e| format!("unified parity {quant_pref:?} reset failed: {e}"))?;
+        let (gpu_pre_tok, gpu_pre_logits) = eng
+            .prefill_with_logits(0, &prompt)
+            .map_err(|e| format!("unified parity {quant_pref:?} prefill_with_logits failed: {e}"))?;
+        if gpu_pre_logits.len() != cpu_pre.logits.len()
+            || !gpu_pre_logits.iter().all(|v| v.is_finite())
+        {
+            return Err(format!(
+                "unified parity {quant_pref:?} logits shape/finite mismatch: {} vs {}",
+                gpu_pre_logits.len(),
+                cpu_pre.logits.len()
+            ));
+        }
+        let gpu_logits_f64: Vec<f64> = gpu_pre_logits.iter().map(|&v| v as f64).collect();
+        let logit_cos = cosine_f64(&gpu_logits_f64, &cpu_logits_f64);
+        if !(logit_cos >= min_logit_cos) {
+            return Err(format!(
+                "unified parity {quant_pref:?} logits cosine {logit_cos:.6} < {min_logit_cos}"
+            ));
+        }
+
+        eng.reset_slot(0)
+            .map_err(|e| format!("unified parity {quant_pref:?} reset failed: {e}"))?;
+        let greedy_pre_tok = eng
+            .prefill_greedy(0, &prompt)
+            .map_err(|e| format!("unified parity {quant_pref:?} prefill_greedy failed: {e}"))?;
+        if greedy_pre_tok != gpu_pre_tok {
+            return Err(format!(
+                "unified parity {quant_pref:?} prefill_greedy {greedy_pre_tok} != prefill_with_logits {gpu_pre_tok}"
+            ));
+        }
+
+        eng.set_use_graphs(false);
+        let mut eager_toks = Vec::with_capacity(4);
+        let mut cur = greedy_pre_tok;
+        for _ in 0..4 {
+            let next = eng
+                .decode_step_greedy(0, cur)
+                .map_err(|e| format!("unified parity {quant_pref:?} eager decode failed: {e}"))?;
+            eager_toks.push(next);
+            cur = next;
+        }
+
+        eng.reset_slot(0)
+            .map_err(|e| format!("unified parity {quant_pref:?} reset failed: {e}"))?;
+        let graph_pre_tok = eng
+            .prefill_greedy(0, &prompt)
+            .map_err(|e| format!("unified parity {quant_pref:?} graph prefill failed: {e}"))?;
+        eng.set_use_graphs(true);
+        let mut graph_toks = Vec::with_capacity(4);
+        let mut cur_g = graph_pre_tok;
+        for _ in 0..4 {
+            let next = eng
+                .decode_step_greedy(0, cur_g)
+                .map_err(|e| format!("unified parity {quant_pref:?} graph decode failed: {e}"))?;
+            graph_toks.push(next);
+            cur_g = next;
+        }
+        if eager_toks != graph_toks {
+            return Err(format!(
+                "unified parity {quant_pref:?} eager {eager_toks:?} != graph {graph_toks:?}"
+            ));
+        }
+        if require_cpu_tok_match && (gpu_pre_tok != cpu_pre.next_token || eager_toks != cpu_toks) {
+            return Err(format!(
+                "unified parity {quant_pref:?} token mismatch vs cpu: pre ({gpu_pre_tok} vs {}), dec {eager_toks:?} vs {cpu_toks:?}",
+                cpu_pre.next_token
+            ));
+        }
+
+        eng.reset_slot(0)
+            .map_err(|e| format!("unified parity {quant_pref:?} reset failed: {e}"))?;
+        let _ = eng
+            .prefill_greedy(0, &prompt)
+            .map_err(|e| format!("unified parity {quant_pref:?} verify prefill failed: {e}"))?;
+        let verify_input = [greedy_pre_tok, eager_toks[0], eager_toks[1], eager_toks[2]];
+        let verified = eng
+            .verify_tokens_greedy(0, &verify_input)
+            .map_err(|e| format!("unified parity {quant_pref:?} verify_tokens_greedy failed: {e}"))?;
+        if verified != eager_toks {
+            return Err(format!(
+                "unified parity {quant_pref:?} verify_tokens_greedy {verified:?} != decode {eager_toks:?}"
+            ));
+        }
+    }
+
     Ok(())
 }

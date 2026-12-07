@@ -687,6 +687,39 @@ impl LoadedModel {
         }
     }
 
+    pub fn verify_tokens_greedy(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+    ) -> Result<Vec<u32>, RuntimeError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.verify_tokens_greedy(slot as usize, tokens),
+            ExecutionBackend::Cpu(_) => {
+                let mut out = Vec::with_capacity(tokens.len());
+                for &tok in tokens {
+                    let (next_tok, _) = self.decode_step_greedy(slot, tok)?;
+                    out.push(next_tok);
+                }
+                Ok(out)
+            }
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let mut out = Vec::with_capacity(tokens.len());
+                for &tok in tokens {
+                    out.push(q.decode_step_greedy(tok)?);
+                }
+                Ok(out)
+            }
+        }
+    }
+
     pub fn cache_probe(&self, tokens: &[u32]) -> usize {
         if tokens.len() < KV_PAGE_TOKENS as usize {
             return 0;
@@ -707,6 +740,45 @@ impl LoadedModel {
                 Err(RuntimeError::InvalidArgument(
                     "hidden_states extraction is not supported on GPU backends".into(),
                 ))
+            }
+        }
+    }
+
+    pub fn extract_hidden_states(&mut self, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
+        match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => cpu.hidden_states(tokens),
+            ExecutionBackend::Ptx(eng) => eng.hidden_states(tokens),
+            ExecutionBackend::Qwen4(_) => {
+                let _ = tokens;
+                Err(RuntimeError::InvalidArgument(
+                    "hidden_states extraction is not supported on qwen4 backend".into(),
+                ))
+            }
+        }
+    }
+
+    fn register_prefill_prefix(&mut self, slot: u32, tokens: &[u32]) {
+        let page_toks = KV_PAGE_TOKENS as usize;
+        if tokens.len() >= page_toks {
+            let need_pages = tokens.len() / page_toks;
+            if self.radix_pool.counts().free < need_pages {
+                let _ = self.radix.evict_pages(&mut self.radix_pool, need_pages); // ignore: best-effort prefix cache eviction when full
+            }
+            if self.radix_pool.counts().free >= need_pages {
+                let payload = if self.config.gdn_layer_count() > 0 {
+                    RetainedPayload::HybridCheckpoint {
+                        state_slot: slot,
+                        tail_page: None,
+                    }
+                } else {
+                    RetainedPayload::KvPagesOnly
+                };
+                let _ = self.radix.insert_text_tokens(
+                    &mut self.radix_pool,
+                    tokens,
+                    payload,
+                    false,
+                ); // ignore: prefix registration is advisory
             }
         }
     }
@@ -766,29 +838,7 @@ impl LoadedModel {
             }
         };
 
-        let page_toks = KV_PAGE_TOKENS as usize;
-        if tokens.len() >= page_toks {
-            let need_pages = tokens.len() / page_toks;
-            if self.radix_pool.counts().free < need_pages {
-                let _ = self.radix.evict_pages(&mut self.radix_pool, need_pages); // ignore: best-effort prefix cache eviction when full
-            }
-            if self.radix_pool.counts().free >= need_pages {
-                let payload = if self.config.gdn_layer_count() > 0 {
-                    RetainedPayload::HybridCheckpoint {
-                        state_slot: slot,
-                        tail_page: None,
-                    }
-                } else {
-                    RetainedPayload::KvPagesOnly
-                };
-                let _ = self.radix.insert_text_tokens(
-                    &mut self.radix_pool,
-                    tokens,
-                    payload,
-                    false,
-                ); // ignore: prefix registration is advisory
-            }
-        }
+        self.register_prefill_prefix(slot, tokens);
 
         Ok(StepResult {
             next_token,
@@ -799,6 +849,75 @@ impl LoadedModel {
                 gpu_compute_ns: total_gpu_ns,
             },
         })
+    }
+
+    pub fn prefill_greedy(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+    ) -> Result<(u32, StepTimingsNs), RuntimeError> {
+        if tokens.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "prefill_greedy requires at least one token".into(),
+            ));
+        }
+
+        let mut total_submit = 0u64;
+        let mut total_compute = 0u64;
+        let total_gpu_ns: Option<u64> = None;
+        let next_token = match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => {
+                cpu.reset_slot(slot as usize)?;
+                let bucket = ContextBucket::for_seq_len(self.config.max_seq_len);
+                let slot_arr = [slot as i32];
+                let mut out_tok = [0i32];
+
+                for (pos, &tok) in tokens.iter().enumerate() {
+                    let input_arr = [tok as i32];
+                    let pos_arr = [pos as i32];
+                    let args = StepArgs {
+                        batch_size: 1,
+                        bucket,
+                        slots: &slot_arr,
+                        reuse_device_loopback: false,
+                        host_input_ids: &input_arr,
+                        host_positions: &pos_arr,
+                    };
+                    let t = cpu.step(&self.decode_plan, &args, &mut out_tok)?;
+                    total_submit = total_submit.saturating_add(t.host_submit_ns);
+                    total_compute = total_compute.saturating_add(t.compute_ns);
+                }
+                out_tok[0] as u32
+            }
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let t0 = Instant::now();
+                let next_tok = q.prefill(tokens)?;
+                total_compute = t0.elapsed().as_nanos() as u64;
+                next_tok
+            }
+            ExecutionBackend::Ptx(eng) => {
+                let t0 = Instant::now();
+                let next_tok = eng.prefill_greedy(slot as usize, tokens)?;
+                total_compute = t0.elapsed().as_nanos() as u64;
+                next_tok
+            }
+        };
+
+        self.register_prefill_prefix(slot, tokens);
+
+        Ok((
+            next_token,
+            StepTimingsNs {
+                host_submit_ns: total_submit,
+                compute_ns: total_compute,
+                gpu_compute_ns: total_gpu_ns,
+            },
+        ))
     }
 
     pub fn decode_step_into(
@@ -945,20 +1064,28 @@ impl LoadedModel {
         steps: u32,
         use_graph: bool,
     ) -> Result<(Vec<u32>, f64), RuntimeError> {
-        match &mut self.backend {
-            ExecutionBackend::Cpu(_) | ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) => {
-                let _ = use_graph;
-                let t0 = Instant::now();
-                let mut toks = Vec::with_capacity(steps as usize);
-                let mut cur = first_token;
-                for _ in 0..steps {
-                    let (next_tok, _) = self.decode_step_greedy(slot, cur)?;
-                    toks.push(next_tok);
-                    cur = next_tok;
-                }
-                Ok((toks, t0.elapsed().as_secs_f64() * 1000.0))
+        let prev_graphs = if let ExecutionBackend::Ptx(eng) = &mut self.backend {
+            let prev = eng.opts.use_graphs;
+            eng.set_use_graphs(use_graph);
+            Some(prev)
+        } else {
+            None
+        };
+        let t0 = Instant::now();
+        let res = (|| {
+            let mut toks = Vec::with_capacity(steps as usize);
+            let mut cur = first_token;
+            for _ in 0..steps {
+                let (next_tok, _) = self.decode_step_greedy(slot, cur)?;
+                toks.push(next_tok);
+                cur = next_tok;
             }
+            Ok((toks, t0.elapsed().as_secs_f64() * 1000.0))
+        })();
+        if let (ExecutionBackend::Ptx(eng), Some(prev)) = (&mut self.backend, prev_graphs) {
+            eng.set_use_graphs(prev);
         }
+        res
     }
 
     pub fn record_trace_span(

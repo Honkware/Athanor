@@ -704,6 +704,7 @@ fn upload_gated_pair(
                     let mut u_s2 = [0.0f32; 1];
                     gs2.dtoh_async(&mut g_s2, stream)?;
                     us2.dtoh_async(&mut u_s2, stream)?;
+                    stream.sync()?;
                     let half_w = inter * cols / 2;
                     let half_s = inter * cols / 16;
                     let packed = ctx.alloc(half_w * 2)?;
@@ -717,6 +718,7 @@ fn upload_gated_pair(
                     up_buf.dtoh_async(&mut host_p[half_w..], stream)?;
                     gs.dtoh_async(&mut host_s[..half_s], stream)?;
                     us.dtoh_async(&mut host_s[half_s..], stream)?;
+                    stream.sync()?;
                     packed.htod_async(&host_p, stream)?;
                     scales.htod_async(&host_s, stream)?;
                     stream.sync()?;

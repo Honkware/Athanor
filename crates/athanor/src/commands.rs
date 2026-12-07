@@ -337,6 +337,8 @@ struct CliTurnSummary {
     ttft_ms: f64,
     decode_tps: f64,
     backend_name: &'static str,
+    drafted_tokens: usize,
+    accepted_tokens: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -413,6 +415,8 @@ fn generate_cli_turn(
             ttft_ms: stats.ttft_ms,
             decode_tps,
             backend_name,
+            drafted_tokens: stats.drafted_tokens,
+            accepted_tokens: stats.accepted_tokens,
         });
     }
 
@@ -466,6 +470,8 @@ fn generate_cli_turn(
                 ttft_ms: stats.ttft_ms,
                 decode_tps: stats.decode_tps,
                 backend_name,
+                drafted_tokens: 0,
+                accepted_tokens: 0,
             });
         }
     }
@@ -641,6 +647,8 @@ fn generate_cli_turn(
         ttft_ms,
         decode_tps,
         backend_name,
+        drafted_tokens: 0,
+        accepted_tokens: 0,
     })
 }
 
@@ -724,15 +732,29 @@ pub fn run_once(
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
     println!("{}", summary.text);
-    eprintln!(
-        "backend={} prompt_tokens={} generated_tokens={} ttft_ms={:.3} decode_tps={:.2} total_ms={:.3}",
-        summary.backend_name,
-        prompt_tokens.len(),
-        summary.generated_tokens,
-        summary.ttft_ms,
-        summary.decode_tps,
-        total_ms
-    );
+    if summary.drafted_tokens > 0 {
+        eprintln!(
+            "backend={} prompt_tokens={} generated_tokens={} drafted={} accepted={} ttft_ms={:.3} decode_tps={:.2} total_ms={:.3}",
+            summary.backend_name,
+            prompt_tokens.len(),
+            summary.generated_tokens,
+            summary.drafted_tokens,
+            summary.accepted_tokens,
+            summary.ttft_ms,
+            summary.decode_tps,
+            total_ms
+        );
+    } else {
+        eprintln!(
+            "backend={} prompt_tokens={} generated_tokens={} ttft_ms={:.3} decode_tps={:.2} total_ms={:.3}",
+            summary.backend_name,
+            prompt_tokens.len(),
+            summary.generated_tokens,
+            summary.ttft_ms,
+            summary.decode_tps,
+            total_ms
+        );
+    }
     Ok(())
 }
 
@@ -1368,8 +1390,8 @@ pub fn parity_cmd(
             prompt_tokens.push(cpu_model.config().bos_token_id.unwrap_or(0));
         }
 
-        let cpu_hidden = cpu_model.hidden_states(&prompt_tokens)?;
-        let gpu_hidden = gpu_model.hidden_states(&prompt_tokens)?;
+        let cpu_hidden = cpu_model.extract_hidden_states(&prompt_tokens)?;
+        let gpu_hidden = gpu_model.extract_hidden_states(&prompt_tokens)?;
 
         cpu_model.reset_sequence(0)?;
         let cpu_pre = cpu_model.prefill(0, &prompt_tokens)?;
@@ -1454,7 +1476,7 @@ pub fn parity_cmd(
         prompt_tokens.push(model.config().bos_token_id.unwrap_or(0));
     }
 
-    let hidden = model.hidden_states(&prompt_tokens)?;
+    let hidden = model.extract_hidden_states(&prompt_tokens)?;
     model.reset_sequence(0)?;
     let step_res = model.prefill(0, &prompt_tokens)?;
     model.reset_sequence(0)?;

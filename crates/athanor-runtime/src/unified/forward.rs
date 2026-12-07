@@ -133,6 +133,8 @@ impl UnifiedScratch {
         let lm_topk_out_ids = ctx.alloc(UNIFIED_MAX_GPU_TOPK * 4)?;
         let lm_logits_dev = ctx.alloc(vocab * 4)?;
 
+        x_res.memset_zero_async(x_res.bytes, stream)?;
+        x_norm.memset_zero_async(x_norm.bytes, stream)?;
         shared_scale.memset_zero_async(shared_scale.bytes, stream)?;
         shared_y.memset_zero_async(shared_y.bytes, stream)?;
         y_accum.memset_zero_async(y_accum.bytes, stream)?;
@@ -1332,6 +1334,10 @@ impl UnifiedEngine {
         self.kv_mgr.rewind_slot(slot, new_len)
     }
 
+    pub fn set_use_graphs(&mut self, use_graphs: bool) {
+        self.opts.use_graphs = use_graphs;
+    }
+
     pub fn verify_tokens_with_logits(
         &mut self,
         slot: usize,
@@ -1350,6 +1356,25 @@ impl UnifiedEngine {
                 self.read_logits_row(row_idx, &mut row_logits)?;
                 out.push(row_logits);
             }
+        }
+        Ok(out)
+    }
+
+    pub fn verify_tokens_greedy(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<Vec<u32>, RuntimeError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(tokens.len());
+        for chunk in tokens.chunks(UNIFIED_T_CHUNK) {
+            let start_pos = self.kv_mgr.slot_seq_len(slot)?;
+            let _last_row = self.run_hidden_forward_chunk(slot, chunk, start_pos)?;
+            let old_len = out.len();
+            out.resize(old_len + chunk.len(), 0);
+            self.greedy_argmax_rows_into(0, &mut out[old_len..])?;
         }
         Ok(out)
     }
@@ -1408,7 +1433,7 @@ impl UnifiedEngine {
         // SAFETY: tok_dev holds t_u token IDs and x_res holds [t_u, hidden] BF16.
         unsafe {
             kernels.embed_gather_scaled_bf16.launch(
-                (t_u, 1, 1),
+                (h_u.div_ceil(256), t_u, 1),
                 (256, 1, 1),
                 0,
                 stream,
@@ -2144,22 +2169,35 @@ impl UnifiedEngine {
         Ok((scores, ids))
     }
 
-    fn greedy_argmax_row(&self, row_idx: usize) -> Result<u32, RuntimeError> {
+    fn greedy_argmax_rows_into(&self, start_row: usize, out: &mut [u32]) -> Result<(), RuntimeError> {
+        let count = out.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if start_row + count > UNIFIED_T_CHUNK {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "greedy_argmax_rows range [{start_row}..{}) exceeds chunk limit {UNIFIED_T_CHUNK}",
+                start_row + count
+            )));
+        }
         let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
         let h_u = self.config.hidden_size;
-        if h_u <= 3072 {
-            self.scratch.lm_best_packed.memset_zero_async(8, &self.stream)?;
+        if h_u <= 3072 && h_u.is_multiple_of(32) {
+            self.scratch
+                .lm_best_packed
+                .memset_zero_async(count * 8, &self.stream)?;
             let mut h_p = self
                 .scratch
                 .x_norm
-                .slice_ptr(row_idx * (h_u as usize) * 2);
+                .slice_ptr(start_row * (h_u as usize) * 2);
             let mut bp_p = self.scratch.lm_best_packed.dev_ptr();
             let mut arg_p = self.scratch.lm_argmax_out.dev_ptr();
-            let mut t_u = 1u32;
+            let mut t_u = count as u32;
             let mut v_u = self.config.vocab_size;
             let mut h_u_mut = h_u;
             let full_smem = 8 * h_u * 2;
             let full_ctas = (self.sm_count * 2).clamp(32, 512);
+            let grid_y = t_u.div_ceil(8);
 
             match &self.weights.lm_head {
                 QuantLinear::Bf16 { w, .. } => {
@@ -2172,10 +2210,10 @@ impl UnifiedEngine {
                         std::ptr::addr_of_mut!(v_u).cast(),
                         std::ptr::addr_of_mut!(h_u_mut).cast(),
                     ];
-                    // SAFETY: lm_head_full_argmax_bf16 computes row argmax into best_packed[0].
+                    // SAFETY: lm_head_full_argmax_bf16 computes row argmax into lm_best_packed[0..t_u].
                     unsafe {
                         self.kernels.lm_head_full_argmax_bf16.launch(
-                            (full_ctas, 1, 1),
+                            (full_ctas, grid_y, 1),
                             (128, 1, 1),
                             full_smem,
                             &self.stream,
@@ -2196,10 +2234,10 @@ impl UnifiedEngine {
                         std::ptr::addr_of_mut!(v_u).cast(),
                         std::ptr::addr_of_mut!(h_u_mut).cast(),
                     ];
-                    // SAFETY: lm_head_full_argmax_fp8 computes row argmax into best_packed[0].
+                    // SAFETY: lm_head_full_argmax_fp8 computes row argmax into lm_best_packed[0..t_u].
                     unsafe {
                         self.kernels.lm_head_full_argmax_fp8.launch(
-                            (full_ctas, 1, 1),
+                            (full_ctas, grid_y, 1),
                             (128, 1, 1),
                             full_smem,
                             &self.stream,
@@ -2227,10 +2265,10 @@ impl UnifiedEngine {
                         std::ptr::addr_of_mut!(v_u).cast(),
                         std::ptr::addr_of_mut!(h_u_mut).cast(),
                     ];
-                    // SAFETY: lm_head_full_argmax_nvfp4 computes row argmax into best_packed[0].
+                    // SAFETY: lm_head_full_argmax_nvfp4 computes row argmax into lm_best_packed[0..t_u].
                     unsafe {
                         self.kernels.lm_head_full_argmax_nvfp4.launch(
-                            (full_ctas, 1, 1),
+                            (full_ctas, grid_y, 1),
                             (128, 1, 1),
                             full_smem,
                             &self.stream,
@@ -2246,7 +2284,7 @@ impl UnifiedEngine {
                 std::ptr::addr_of_mut!(arg_p).cast(),
                 std::ptr::addr_of_mut!(t_u).cast(),
             ];
-            // SAFETY: lm_head_unpack_argmax extracts best token ID to lm_argmax_out[0].
+            // SAFETY: lm_head_unpack_argmax extracts best token IDs to lm_argmax_out[0..t_u].
             unsafe {
                 self.kernels.lm_head_unpack_argmax.launch(
                     (1, 1, 1),
@@ -2257,14 +2295,32 @@ impl UnifiedEngine {
                     &mut unpk_params,
                 )?;
             }
-            let mut out = [0u32; UNIFIED_T_CHUNK];
-            self.scratch.lm_argmax_out.dtoh_async(&mut out, &self.stream)?;
+            self.scratch.lm_argmax_out.dtoh_async(out, &self.stream)?;
             self.stream.sync()?;
-            return Ok(out[0]);
+            return Ok(());
         }
 
-        let (_, ids) = self.launch_lm_head_topk_row(row_idx, 1, false)?;
-        Ok(ids.first().copied().unwrap_or(0))
+        for (r, dst) in out.iter_mut().enumerate() {
+            let (_, ids) = self.launch_lm_head_topk_row(start_row + r, 1, false)?;
+            *dst = ids.first().copied().unwrap_or(0);
+        }
+        Ok(())
+    }
+
+    pub fn greedy_argmax_rows(
+        &self,
+        start_row: usize,
+        count: usize,
+    ) -> Result<Vec<u32>, RuntimeError> {
+        let mut out = vec![0u32; count];
+        self.greedy_argmax_rows_into(start_row, &mut out)?;
+        Ok(out)
+    }
+
+    fn greedy_argmax_row(&self, row_idx: usize) -> Result<u32, RuntimeError> {
+        let mut tok = [0u32; 1];
+        self.greedy_argmax_rows_into(row_idx, &mut tok)?;
+        Ok(tok[0])
     }
 
     fn run_prefill_sequence(&mut self, slot: usize, tokens: &[u32]) -> Result<usize, RuntimeError> {
@@ -2330,6 +2386,44 @@ impl UnifiedEngine {
         let start_pos = self.kv_mgr.slot_seq_len(slot)?;
         let last_row = self.run_hidden_forward_chunk(slot, &[token], start_pos)?;
         self.greedy_argmax_row(last_row)
+    }
+
+    pub fn prefill_greedy(&mut self, slot: usize, tokens: &[u32]) -> Result<u32, RuntimeError> {
+        if tokens.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "prefill_greedy requires non-empty tokens".into(),
+            ));
+        }
+        let last_row = self.run_prefill_sequence(slot, tokens)?;
+        self.greedy_argmax_row(last_row)
+    }
+
+    pub fn hidden_states(&mut self, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.kv_mgr.reset_slot(0)?;
+        let hidden = self.config.hidden_size as usize;
+        let mut out = Vec::with_capacity(tokens.len() * hidden);
+        let mut bf16_buf = vec![0u16; tokens.len().min(UNIFIED_T_CHUNK) * hidden];
+        let mut cursor = 0usize;
+        for chunk in tokens.chunks(UNIFIED_T_CHUNK) {
+            let _last_row = self.run_hidden_forward_chunk(0, chunk, cursor)?;
+            let elem_count = chunk.len() * hidden;
+            self.scratch
+                .x_norm
+                .dtoh_async(&mut bf16_buf[..elem_count], &self.stream)?;
+            self.stream.sync()?;
+            out.extend(
+                bf16_buf[..elem_count]
+                    .iter()
+                    .copied()
+                    .map(|b| half::bf16::from_bits(b).to_f32()),
+            );
+            cursor += chunk.len();
+        }
+        self.kv_mgr.reset_slot(0)?;
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2520,14 +2614,14 @@ impl UnifiedEngine {
         };
 
         let last_row = self.run_prefill_sequence(slot, prompt_ids)?;
-        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut ttft_ms: Option<f64> = None;
+        let mut decode_start: Option<Instant> = None;
 
         let mut generated = Vec::with_capacity(max_new_tokens);
         let mut repetition_stopped = false;
         let mut utf8_tail = [0u8; 8];
         let mut utf8_len = 0usize;
         let mut piece_scratch = [0u8; 64];
-        let decode_start = Instant::now();
 
         if max_new_tokens > 0 && !cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             let mut row_idx = last_row;
@@ -2561,6 +2655,10 @@ impl UnifiedEngine {
                     schema_active,
                     &mut rng,
                 )?;
+                if step == 0 {
+                    ttft_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    decode_start = Some(Instant::now());
+                }
                 let Some((tok, is_forced_schema)) = picked else {
                     if guard_action == Some(GuardAction::StopRepetition) {
                         repetition_stopped = true;
@@ -2610,7 +2708,15 @@ impl UnifiedEngine {
             }
         }
 
-        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = if let Some(ms) = ttft_ms {
+            ms
+        } else {
+            self.stream.sync()?;
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        let decode_ms = decode_start
+            .map(|start| start.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         let gen_decode_cnt = generated.len().saturating_sub(1);
         let decode_tps = if gen_decode_cnt > 0 && decode_ms > 0.0 {
             (gen_decode_cnt as f64) / (decode_ms / 1000.0)

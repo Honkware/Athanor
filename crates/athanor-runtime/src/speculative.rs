@@ -486,6 +486,22 @@ where
         );
     }
 
+    let greedy = !sampling.temperature.is_finite() || sampling.temperature <= 0.0;
+    if greedy && !sampling.has_token_penalties() && automaton.is_none() {
+        return generate_speculative_greedy_fast(
+            target,
+            draft,
+            slot,
+            prompt_ids,
+            max_new_tokens,
+            draft_k,
+            sampling,
+            guard,
+            cancel,
+            on_token,
+        );
+    }
+
     let draft_slot = 0u32;
     let k_step = draft_k.clamp(1, 16);
     let max_ctx = (target.config().max_seq_len as usize).min(draft.config().max_seq_len as usize);
@@ -813,6 +829,379 @@ where
     ))
 }
 
+enum StepPred {
+    Greedy(u32),
+    Logits(Vec<f32>),
+}
+
+fn next_step_needs_logits(
+    sampling: &SamplingParams,
+    history: &[u32],
+    guard: Option<&LoopGuard>,
+) -> bool {
+    guard.is_some_and(|g| matches!(g.next_action(), GuardAction::BiasToken { .. }))
+        || sampling.needs_full_logits(history, None)
+}
+
+fn prefill_pred(
+    model: &mut LoadedModel,
+    slot: u32,
+    tokens: &[u32],
+    need_logits: bool,
+) -> Result<StepPred, RuntimeError> {
+    if need_logits {
+        Ok(StepPred::Logits(model.prefill(slot, tokens)?.logits))
+    } else {
+        let (tok, _) = model.prefill_greedy(slot, tokens)?;
+        Ok(StepPred::Greedy(tok))
+    }
+}
+
+fn decode_pred(
+    model: &mut LoadedModel,
+    slot: u32,
+    token: u32,
+    need_logits: bool,
+) -> Result<StepPred, RuntimeError> {
+    if need_logits {
+        Ok(StepPred::Logits(model.decode_step(slot, token)?.logits))
+    } else {
+        let (tok, _) = model.decode_step_greedy(slot, token)?;
+        Ok(StepPred::Greedy(tok))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn generate_speculative_greedy_fast<F>(
+    target: &mut LoadedModel,
+    draft: &mut LoadedModel,
+    slot: u32,
+    prompt_ids: &[u32],
+    max_new_tokens: usize,
+    draft_k: usize,
+    sampling: &SamplingParams,
+    mut guard: Option<&mut LoopGuard>,
+    cancel: Option<&AtomicBool>,
+    mut on_token: F,
+) -> Result<(Vec<u32>, SpeculativeRunStats), RuntimeError>
+where
+    F: FnMut(u32) -> bool,
+{
+    let draft_slot = 0u32;
+    let k_step = draft_k.clamp(1, 16);
+    let max_ctx = (target.config().max_seq_len as usize).min(draft.config().max_seq_len as usize);
+    if prompt_ids.len() >= max_ctx {
+        return Err(RuntimeError::InvalidArgument(format!(
+            "prompt len {} exceeds context limit {max_ctx}",
+            prompt_ids.len()
+        )));
+    }
+
+    let eos = target.config().eos_token_ids.first().copied().unwrap_or(2);
+    let track_history = sampling.has_token_penalties() || sampling.has_dry() || guard.is_some();
+    let mut history = if track_history {
+        prompt_ids.to_vec()
+    } else {
+        Vec::new()
+    };
+
+    let t0 = Instant::now();
+    target.reset_sequence(slot)?;
+    draft.reset_sequence(draft_slot)?;
+    let init_need = next_step_needs_logits(sampling, &history, guard.as_deref());
+    let mut cur_target = prefill_pred(target, slot, prompt_ids, init_need)?;
+    let mut cur_draft = prefill_pred(draft, draft_slot, prompt_ids, false)?;
+    let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut generated = Vec::with_capacity(max_new_tokens);
+    let mut rng = SplitMix64(sampling.seed);
+    let mut drafted_tokens_total = 0usize;
+    let mut accepted_tokens_total = 0usize;
+    let mut repetition_stopped = false;
+    let mut utf8 = StackUtf8::new();
+    let mut piece_buf = [0u8; 64];
+    let decode_start = Instant::now();
+
+    while generated.len() < max_new_tokens {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let guard_action = guard.as_deref().map(LoopGuard::next_action);
+        if guard_action == Some(GuardAction::StopRepetition) {
+            repetition_stopped = true;
+            break;
+        }
+
+        let committed_len = prompt_ids.len() + generated.len();
+        let remaining_ctx = max_ctx.saturating_sub(committed_len);
+        if remaining_ctx == 0 {
+            break;
+        }
+        let remaining_gen = max_new_tokens - generated.len();
+        let guard_intervening = guard_action.is_some_and(|act| act != GuardAction::Continue);
+
+        if remaining_gen == 1
+            || remaining_ctx <= 2
+            || guard_intervening
+            || matches!(cur_target, StepPred::Logits(_))
+        {
+            let tok = if let Some(GuardAction::ForceToken(ftok)) = guard_action {
+                ftok
+            } else {
+                match &cur_target {
+                    StepPred::Logits(logits) => {
+                        let Some((t, _)) = pick_single_step_token(
+                            logits,
+                            sampling,
+                            &history,
+                            None,
+                            None,
+                            guard.as_deref(),
+                            eos,
+                            &mut rng,
+                        )?
+                        else {
+                            if guard
+                                .as_deref()
+                                .is_some_and(|g| g.next_action() == GuardAction::StopRepetition)
+                            {
+                                repetition_stopped = true;
+                            }
+                            break;
+                        };
+                        t
+                    }
+                    StepPred::Greedy(t) => *t,
+                }
+            };
+
+            let is_eos = target.config().eos_token_ids.contains(&tok)
+                || target.tokenizer().eos_id() == Some(tok);
+            generated.push(tok);
+            if track_history {
+                history.push(tok);
+            }
+            let cont = on_token(tok);
+            let guard_stop = if !is_eos
+                && let Some(g) = guard.as_deref_mut()
+            {
+                let piece = utf8.push(tok, target.tokenizer(), &mut piece_buf);
+                g.observe_token(tok, piece, false) == GuardAction::StopRepetition
+            } else {
+                false
+            };
+            if guard_stop {
+                repetition_stopped = true;
+                break;
+            }
+            if !cont || is_eos || generated.len() >= max_new_tokens || committed_len + 1 >= max_ctx {
+                break;
+            }
+            let next_need = next_step_needs_logits(sampling, &history, guard.as_deref());
+            cur_target = decode_pred(target, slot, tok, next_need)?;
+            cur_draft = decode_pred(draft, draft_slot, tok, false)?;
+            continue;
+        }
+
+        let t0_tok = match cur_target {
+            StepPred::Greedy(tok) => tok,
+            StepPred::Logits(_) => unreachable!("Logits branch handled by single-step guard"),
+        };
+        let d0_tok = match cur_draft {
+            StepPred::Greedy(tok) => tok,
+            StepPred::Logits(_) => unreachable!("draft never uses Logits on fast greedy path"),
+        };
+
+        let block_k = k_step.min(remaining_gen - 1).min(remaining_ctx - 1);
+        let mut draft_tokens = Vec::with_capacity(block_k);
+        draft_tokens.push(d0_tok);
+        let mut prev_d = d0_tok;
+        for _ in 1..block_k {
+            let (next_d, _) = draft.decode_step_greedy(draft_slot, prev_d)?;
+            draft_tokens.push(next_d);
+            prev_d = next_d;
+        }
+        drafted_tokens_total += draft_tokens.len();
+
+        let dry_triggers_in_block = if sampling.has_dry() {
+            let mut probe_hist = history.clone();
+            let mut triggered = false;
+            for &dt in &draft_tokens {
+                probe_hist.push(dt);
+                if sampling.needs_full_logits(&probe_hist, None) {
+                    triggered = true;
+                    break;
+                }
+            }
+            triggered
+        } else {
+            false
+        };
+
+        let mut accepted = Vec::with_capacity(block_k + 1);
+        if !dry_triggers_in_block {
+            let verified_toks = target.verify_tokens_greedy(slot, &draft_tokens)?;
+            let mut mismatch = false;
+            for i in 0..block_k {
+                let expected = if i == 0 {
+                    t0_tok
+                } else {
+                    verified_toks[i - 1]
+                };
+                if draft_tokens[i] == expected {
+                    accepted.push(draft_tokens[i]);
+                } else {
+                    accepted.push(expected);
+                    mismatch = true;
+                    break;
+                }
+            }
+            if !mismatch && let Some(&bonus) = verified_toks.get(block_k - 1) {
+                accepted.push(bonus);
+            }
+        } else {
+            let verified_rows = target.verify_tokens_with_logits(slot, &draft_tokens)?;
+            let mut cand_hist = history.clone();
+            let mut mismatch = false;
+            for i in 0..block_k {
+                let expected = if i == 0 {
+                    t0_tok
+                } else {
+                    let Some(tok) = sample_logits_with_bias(
+                        &verified_rows[i - 1],
+                        None,
+                        None,
+                        &cand_hist,
+                        sampling,
+                        None,
+                        &mut rng,
+                    ) else {
+                        mismatch = true;
+                        break;
+                    };
+                    tok
+                };
+                if draft_tokens[i] == expected {
+                    accepted.push(draft_tokens[i]);
+                    cand_hist.push(draft_tokens[i]);
+                } else {
+                    accepted.push(expected);
+                    mismatch = true;
+                    break;
+                }
+            }
+            if !mismatch
+                && let Some(bonus_row) = verified_rows.get(block_k - 1)
+                && let Some(bonus) = sample_logits_with_bias(
+                    bonus_row,
+                    None,
+                    None,
+                    &cand_hist,
+                    sampling,
+                    None,
+                    &mut rng,
+                )
+            {
+                accepted.push(bonus);
+            }
+        }
+
+        if accepted.is_empty() {
+            target.rewind_slot(slot, committed_len)?;
+            draft.rewind_slot(draft_slot, committed_len)?;
+            break;
+        }
+        if accepted.len() > remaining_gen {
+            accepted.truncate(remaining_gen);
+        }
+
+        let mut commit_count = 0usize;
+        let mut done = false;
+        for &tok in &accepted {
+            let is_eos = target.config().eos_token_ids.contains(&tok)
+                || target.tokenizer().eos_id() == Some(tok);
+            generated.push(tok);
+            commit_count += 1;
+            if track_history {
+                history.push(tok);
+            }
+
+            let cont = on_token(tok);
+            let mut guard_intervene = false;
+            if !is_eos
+                && let Some(g) = guard.as_deref_mut()
+            {
+                let piece = utf8.push(tok, target.tokenizer(), &mut piece_buf);
+                let act = g.observe_token(tok, piece, false);
+                if act == GuardAction::StopRepetition {
+                    repetition_stopped = true;
+                    done = true;
+                    break;
+                }
+                guard_intervene = act != GuardAction::Continue;
+            }
+            if !cont || is_eos || generated.len() >= max_new_tokens {
+                done = true;
+                break;
+            }
+            if guard_intervene {
+                break;
+            }
+        }
+
+        let matching_draft = draft_tokens
+            .iter()
+            .zip(&accepted[..commit_count])
+            .take_while(|(d, a)| d == a)
+            .count();
+        accepted_tokens_total += matching_draft;
+
+        if done || generated.len() >= max_new_tokens {
+            break;
+        }
+
+        let next_need = next_step_needs_logits(sampling, &history, guard.as_deref());
+        let target_keep = committed_len + commit_count - 1;
+        if commit_count <= block_k {
+            target.rewind_slot(slot, target_keep)?;
+            cur_target = decode_pred(target, slot, accepted[commit_count - 1], next_need)?;
+        } else {
+            cur_target = decode_pred(target, slot, accepted[block_k], next_need)?;
+        }
+
+        if commit_count <= block_k {
+            let draft_keep = committed_len + commit_count - 1;
+            if draft.sequence_len(draft_slot)? > draft_keep {
+                draft.rewind_slot(draft_slot, draft_keep)?;
+            }
+            cur_draft = decode_pred(draft, draft_slot, accepted[commit_count - 1], false)?;
+        } else {
+            let tail_toks = [draft_tokens[block_k - 1], accepted[block_k]];
+            let tail = draft.verify_tokens_greedy(draft_slot, &tail_toks)?;
+            cur_draft = StepPred::Greedy(*tail.last().expect("two tail predictions returned"));
+        }
+    }
+
+    target.reset_sequence(slot)?;
+    draft.reset_sequence(draft_slot)?;
+
+    let events = guard
+        .as_deref()
+        .map(|g| g.events().to_vec())
+        .unwrap_or_default();
+    Ok((
+        generated,
+        SpeculativeRunStats {
+            drafted_tokens: drafted_tokens_total,
+            accepted_tokens: accepted_tokens_total,
+            events,
+            repetition_stopped,
+            ttft_ms,
+            decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,5 +1385,87 @@ mod tests {
         .unwrap();
         assert_eq!(gdn_toks.len(), 6);
         assert_eq!(gdn_stats.drafted_tokens, 0);
+    }
+
+    #[test]
+    fn oracle_speculative_fast_greedy_matches_target_only_with_dry_c() {
+        let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+            .probe()
+            .unwrap();
+        let cfg = ModelConfig::tiny_dense();
+        let target_bytes = build_synthetic_gguf_bytes(&cfg, 0x2026).unwrap();
+        let draft_diff_bytes = build_synthetic_gguf_bytes(&cfg, 0x7777).unwrap();
+
+        let target_gguf = GgufArchive::from_bytes(target_bytes.clone()).unwrap();
+        let same_draft_gguf = GgufArchive::from_bytes(target_bytes).unwrap();
+        let diff_draft_gguf = GgufArchive::from_bytes(draft_diff_bytes).unwrap();
+
+        let mut target =
+            LoadedModel::load_from_source(&target_gguf, Some(cfg.clone()), None, &hw).unwrap();
+        let mut same_draft =
+            LoadedModel::load_from_source(&same_draft_gguf, Some(cfg.clone()), None, &hw).unwrap();
+        let mut diff_draft =
+            LoadedModel::load_from_source(&diff_draft_gguf, Some(cfg), None, &hw).unwrap();
+
+        let prompt = [1u32, 17, 42, 65, 99];
+        let aggressive_dry = SamplingParams {
+            dry_count_multiplier: 5.0,
+            dry_count_base: 1.75,
+            dry_count_allowed: 1,
+            dry_count_min_match: 1,
+            dry_penalty_last_n: 64,
+            ..SamplingParams::default()
+        };
+
+        for sampling in [SamplingParams::interactive_default(), aggressive_dry] {
+            let (expected, _) = run_target_only_fallback(
+                &mut target,
+                0,
+                &prompt,
+                32,
+                &sampling,
+                None,
+                false,
+                None,
+                None,
+                |_| true,
+            )
+            .unwrap();
+            assert!(!expected.is_empty());
+
+            let (spec_same, stats_same) = generate_speculative_stream(
+                &mut target,
+                &mut same_draft,
+                0,
+                &prompt,
+                32,
+                4,
+                &sampling,
+                None,
+                None,
+                None,
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(spec_same, expected);
+            assert!(stats_same.drafted_tokens > 0);
+
+            let (spec_diff, stats_diff) = generate_speculative_stream(
+                &mut target,
+                &mut diff_draft,
+                0,
+                &prompt,
+                32,
+                4,
+                &sampling,
+                None,
+                None,
+                None,
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(spec_diff, expected);
+            assert!(stats_diff.drafted_tokens > 0);
+        }
     }
 }
