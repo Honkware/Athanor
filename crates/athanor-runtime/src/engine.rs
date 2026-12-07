@@ -4,7 +4,7 @@ use crate::backend::{
 use crate::trace::TraceRecorder;
 use athanor_ir::model::{ArchitectureKind, DType, GgufMetaValue, LayerKind, ModelConfig};
 use athanor_ir::plan::{ContextBucket, DecodePlan, build_decode_plan};
-use athanor_ir::vram::{HostHardwareProfile, VramPlan, plan_vram};
+use athanor_ir::vram::{HostHardwareProfile, VramPlan, load_config_from_dir, plan_vram};
 use athanor_quant::checkpoint::{
     DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GgmlType, GgufArchive, SafetensorsArchive, TensorSource,
     write_gguf_file_with_arrays, write_safetensors_file,
@@ -14,6 +14,7 @@ use athanor_quant::tokenizer::Tokenizer;
 use athanor_sched::radix::{
     KV_PAGE_TOKENS, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
 };
+use athanor_verify::automaton::JsonSchemaAutomaton;
 use athanor_verify::parity::LayerTap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +22,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -66,9 +68,11 @@ pub struct StepResult {
     pub timings: StepTimingsNs,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ExecutionBackend {
     Cpu(CpuReferenceBackend),
     Cuda(GpuDenseModel),
+    Qwen4(Box<crate::qwen4::Qwen4Engine>),
 }
 
 pub struct LoadedModel {
@@ -199,6 +203,40 @@ impl LoadedModel {
         })
     }
 
+    pub fn open_qwen4(
+        dir: impl AsRef<Path>,
+        opts: crate::qwen4::Qwen4Options,
+        hw: &HostHardwareProfile,
+    ) -> Result<Self, RuntimeError> {
+        let dir = dir.as_ref();
+        let engine = crate::qwen4::Qwen4Engine::open(dir, opts)?;
+        let config = engine.config().clone();
+        let tokenizer = Tokenizer::open_model_dir(dir)?
+            .ok_or_else(|| RuntimeError::InvalidArgument("missing tokenizer in model dir".into()))?;
+        let mut vram_plan = plan_vram(&config, hw, None)?;
+        // Qwen4Engine holds one resident sequence state on GPU; serialize slot checkouts to slot 0.
+        vram_plan.max_concurrent_slots = 1;
+        let page_size = KV_PAGE_TOKENS as usize;
+        let max_seq_cap = (config.max_seq_len as usize).min(8192);
+        let pages_per_slot = max_seq_cap.div_ceil(page_size).max(2);
+        let decode_plan = build_decode_plan(&config, 1, 1, pages_per_slot as u32);
+        let total_pages = pages_per_slot.max(16);
+        let is_hybrid = config.gdn_layer_count() > 0;
+        let radix_pool = PhysicalPagePool::new(total_pages);
+        let radix = RadixState::new((total_pages * 2).max(16), is_hybrid)?;
+
+        Ok(Self {
+            config,
+            tokenizer,
+            vram_plan,
+            decode_plan,
+            backend: ExecutionBackend::Qwen4(Box::new(engine)),
+            radix_pool,
+            radix,
+            trace: TraceRecorder::new(),
+        })
+    }
+
     pub fn open_path(
         path: impl AsRef<Path>,
         hw: &HostHardwareProfile,
@@ -239,12 +277,29 @@ impl LoadedModel {
             return Self::load_from_source_with_backend(&gguf, None, tok, hw, pref);
         }
 
-        let st = SafetensorsArchive::open(path)?;
         let base_dir = if path.is_dir() {
             path
         } else {
             path.parent().unwrap_or_else(|| Path::new("."))
         };
+        if pref != BackendPreference::Cpu && base_dir.join("config.json").is_file() {
+            let want_cuda = match pref {
+                BackendPreference::Cpu => false,
+                BackendPreference::Cuda => true,
+                BackendPreference::Auto => {
+                    hw.cards.iter().any(|c| c.total_vram_bytes > 0)
+                        && probe_cuda_device(0).is_some()
+                }
+            };
+            if want_cuda
+                && let Ok(cfg) = load_config_from_dir(base_dir)
+                && cfg.is_qwen4_moe()
+            {
+                return Self::open_qwen4(base_dir, crate::qwen4::Qwen4Options::default(), hw);
+            }
+        }
+
+        let st = SafetensorsArchive::open(path)?;
         let tok = Tokenizer::open_model_dir(base_dir)?;
         Self::load_from_source_with_backend(&st, None, tok, hw, pref)
     }
@@ -287,28 +342,64 @@ impl LoadedModel {
         &self.decode_plan
     }
 
+    pub fn is_qwen4(&self) -> bool {
+        matches!(self.backend, ExecutionBackend::Qwen4(_))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_generate_qwen4_stream<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        sampling: &crate::qwen4::Qwen4SamplingParams,
+        automaton: Option<&mut JsonSchemaAutomaton>,
+        cancel: Option<&AtomicBool>,
+        on_token: F,
+    ) -> Result<Option<(Vec<u32>, crate::qwen4::Qwen4RunStats)>, RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        match &mut self.backend {
+            ExecutionBackend::Qwen4(q) => Ok(Some(q.generate_stream(
+                prompt_ids,
+                max_new_tokens,
+                stop_on_eos,
+                sampling,
+                automaton,
+                cancel,
+                on_token,
+            )?)),
+            ExecutionBackend::Cpu(_) | ExecutionBackend::Cuda(_) => Ok(None),
+        }
+    }
+
     pub fn backend_name(&self) -> &'static str {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.backend_name(),
             ExecutionBackend::Cuda(gpu) => gpu.backend_name(),
+            ExecutionBackend::Qwen4(_) => "cuda-qwen4",
         }
     }
 
     pub fn is_cuda(&self) -> bool {
-        matches!(self.backend, ExecutionBackend::Cuda(_))
+        matches!(
+            self.backend,
+            ExecutionBackend::Cuda(_) | ExecutionBackend::Qwen4(_)
+        )
     }
 
     pub fn cpu_backend(&self) -> Option<&CpuReferenceBackend> {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => Some(cpu),
-            ExecutionBackend::Cuda(_) => None,
+            ExecutionBackend::Cuda(_) | ExecutionBackend::Qwen4(_) => None,
         }
     }
 
     pub fn cpu_backend_mut(&mut self) -> Option<&mut CpuReferenceBackend> {
         match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => Some(cpu),
-            ExecutionBackend::Cuda(_) => None,
+            ExecutionBackend::Cuda(_) | ExecutionBackend::Qwen4(_) => None,
         }
     }
 
@@ -322,6 +413,14 @@ impl LoadedModel {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.slot_seq_len(slot as usize),
             ExecutionBackend::Cuda(gpu) => gpu.slot_seq_len(slot as usize),
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                Ok(q.seq_pos)
+            }
         }
     }
 
@@ -329,6 +428,14 @@ impl LoadedModel {
         match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.reset_slot(slot as usize),
             ExecutionBackend::Cuda(gpu) => gpu.reset_slot(slot as usize),
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                q.reset()
+            }
         }
     }
 
@@ -348,6 +455,12 @@ impl LoadedModel {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.hidden_states(tokens),
             ExecutionBackend::Cuda(gpu) => gpu.hidden_states(tokens),
+            ExecutionBackend::Qwen4(_) => {
+                let _ = tokens;
+                Err(RuntimeError::InvalidArgument(
+                    "hidden_states extraction is not supported on cuda-qwen4".into(),
+                ))
+            }
         }
     }
 
@@ -402,6 +515,17 @@ impl LoadedModel {
                 total_compute = total_compute.saturating_add(t.compute_ns);
                 gpu_ns_acc = gpu_ns_acc.saturating_add(t.gpu_compute_ns.unwrap_or(0));
                 total_gpu_ns = Some(gpu_ns_acc);
+                (next_tok, logits)
+            }
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let t0 = Instant::now();
+                let (next_tok, logits) = q.prefill_with_logits(tokens)?;
+                total_compute = t0.elapsed().as_nanos() as u64;
                 (next_tok, logits)
             }
         };
@@ -478,6 +602,25 @@ impl LoadedModel {
             ExecutionBackend::Cuda(gpu) => {
                 gpu.step_into(slot as usize, token, true, Some(&mut out_logits[..vocab]))
             }
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let t0 = Instant::now();
+                let (next_tok, logits) = q.decode_step_with_logits(token)?;
+                out_logits[..vocab].copy_from_slice(&logits[..vocab]);
+                let compute_ns = t0.elapsed().as_nanos() as u64;
+                Ok((
+                    next_tok,
+                    StepTimingsNs {
+                        host_submit_ns: 0,
+                        compute_ns,
+                        gpu_compute_ns: None,
+                    },
+                ))
+            }
         }
     }
 
@@ -516,6 +659,24 @@ impl LoadedModel {
                 Ok((out_tok[0] as u32, timings))
             }
             ExecutionBackend::Cuda(gpu) => gpu.step_into(slot as usize, token, true, None),
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let t0 = Instant::now();
+                let next_tok = q.decode_step_greedy(token)?;
+                let compute_ns = t0.elapsed().as_nanos() as u64;
+                Ok((
+                    next_tok,
+                    StepTimingsNs {
+                        host_submit_ns: 0,
+                        compute_ns,
+                        gpu_compute_ns: None,
+                    },
+                ))
+            }
         }
     }
 
@@ -530,7 +691,7 @@ impl LoadedModel {
             ExecutionBackend::Cuda(gpu) => {
                 gpu.decode_greedy_loop(slot as usize, first_token, steps, use_graph)
             }
-            ExecutionBackend::Cpu(_) => {
+            ExecutionBackend::Cpu(_) | ExecutionBackend::Qwen4(_) => {
                 let _ = use_graph;
                 let t0 = Instant::now();
                 let mut toks = Vec::with_capacity(steps as usize);
@@ -1161,3 +1322,116 @@ pub fn write_synthetic_safetensors_dir(
     write_safetensors_file(&dir.join("model.safetensors"), &entries, None)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use athanor_ir::vram::{HardwareProbe, SyntheticHardwareProbe};
+    use std::sync::atomic::AtomicBool;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_engine_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn non_qwen4_model_reports_false_and_skips_qwen4_stream() {
+        let hw = SyntheticHardwareProbe::with_single_card(0, 8, (0, 0))
+            .probe()
+            .unwrap();
+        let mut model = LoadedModel::synthetic_tiny(ArchitectureKind::DenseTransformer, &hw)
+            .unwrap();
+        assert!(!model.is_qwen4());
+        let cancel = AtomicBool::new(false);
+        let res = model
+            .try_generate_qwen4_stream(
+                &[1, 2, 3],
+                4,
+                true,
+                &crate::qwen4::Qwen4SamplingParams::default(),
+                None,
+                Some(&cancel),
+                |_| true,
+            )
+            .unwrap();
+        assert!(res.is_none());
+    }
+
+    #[test]
+    fn open_path_routes_qwen4_moe_strictly_by_backend_and_gpu_presence() {
+        let dir = unique_tmp_dir("qwen4_route");
+        let cfg_json = r#"{
+            "model_type": "qwen4_moe",
+            "hidden_size": 2048,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 512,
+            "rms_norm_eps": 1e-6,
+            "layer_types": ["linear_attention"],
+            "hc_count": 4,
+            "hc_lowrank": 32,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 2048,
+            "partial_rotary_factor": 0.25,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 512
+        }"#;
+        fs::write(dir.join("config.json"), cfg_json).unwrap();
+
+        let hw_cpu = SyntheticHardwareProbe::with_single_card(0, 8, (0, 0))
+            .probe()
+            .unwrap();
+        let err_cpu = match LoadedModel::open_path_with_backend(&dir, &hw_cpu, BackendPreference::Cpu)
+        {
+            Err(e) => e,
+            Ok(_) => panic!("expected missing safetensors error on Cpu backend"),
+        };
+        assert!(
+            !matches!(err_cpu, RuntimeError::InvalidArgument(ref m) if m.contains("tokenizer")),
+            "Cpu preference must not route into open_qwen4: {err_cpu}"
+        );
+
+        let err_auto_no_gpu =
+            match LoadedModel::open_path_with_backend(&dir, &hw_cpu, BackendPreference::Auto) {
+                Err(e) => e,
+                Ok(_) => panic!("expected missing safetensors error when no GPU is present"),
+            };
+        assert!(
+            !matches!(err_auto_no_gpu, RuntimeError::InvalidArgument(ref m) if m.contains("tokenizer")),
+            "Auto without GPU must not route into open_qwen4: {err_auto_no_gpu}"
+        );
+
+        let err_cuda =
+            match LoadedModel::open_path_with_backend(&dir, &hw_cpu, BackendPreference::Cuda) {
+                Err(e) => e,
+                Ok(_) => panic!("expected open_qwen4 error on directory without tokenizer/weights"),
+            };
+        assert!(
+            matches!(err_cuda, RuntimeError::InvalidArgument(ref m) if m.contains("missing tokenizer")),
+            "Cuda preference on qwen4_moe must route to open_qwen4 first, got: {err_cuda}"
+        );
+
+        let _ = fs::remove_dir_all(&dir); // ignore: best-effort temp test directory cleanup
+    }
+}
+

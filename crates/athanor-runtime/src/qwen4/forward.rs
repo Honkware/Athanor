@@ -1,20 +1,33 @@
 use crate::engine::RuntimeError;
 use crate::qwen4::dflash::DFlash2Module;
+use crate::qwen4::sampling::sample_logits;
 use crate::qwen4::weights::{AttnBranchWeights, QuantLinear, QuantSwiGlu, Qwen4Kernels, Qwen4Weights};
 use crate::qwen4::{
     CapturedRoundGraph, LmHeadMode, QWEN4_QSA_SPLITS, QWEN4_T_MAX, Qwen4Dims, Qwen4Engine,
-    Qwen4Options, Qwen4Profile, Qwen4RunStats, SpecMode,
+    Qwen4Options, Qwen4Profile, Qwen4RunStats, Qwen4SamplingParams, SpecMode,
 };
 use athanor_quant::ple::{NgramHistory, PLE_TOKEN_BYTES};
 use athanor_quant::ptx::LinearEpilogue;
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaEvent, CudaPinnedBuf, CudaStream, HostPleStore, QuantError,
 };
+use athanor_sched::spec::SplitMix64;
 use athanor_sched::voi::SpecArbiterPlan;
+use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 pub const QWEN4_MAX_LM_SURV: usize = 8192;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FusedGrNormParams {
+    pub hc_norm_ptr: u64,
+    pub xn_ptr: u64,
+    pub w_stride: u32,
+    pub add_one: f32,
+    pub eps: f32,
+}
 
 pub struct Qwen4State {
     pub gdn_state_arena: CudaBuffer,
@@ -567,6 +580,44 @@ pub(crate) fn launch_linear_splitk(
     max_k_splits: usize,
     pdl: bool,
 ) -> Result<(), RuntimeError> {
+    launch_linear_splitk_fused(
+        stream,
+        kernels,
+        mat,
+        x,
+        out,
+        aux,
+        x_streams,
+        0,
+        t_count,
+        epi,
+        splitk_part,
+        max_splitk_rows,
+        max_k_splits,
+        pdl,
+        None,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_linear_splitk_fused(
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    mat: &QuantLinear,
+    x: u64,
+    out: u64,
+    aux: u64,
+    x_streams: u64,
+    s_streams: u32,
+    t_count: usize,
+    epi: LinearEpilogue,
+    splitk_part: u64,
+    max_splitk_rows: usize,
+    max_k_splits: usize,
+    pdl: bool,
+    fused_norm: Option<FusedGrNormParams>,
+) -> Result<bool, RuntimeError> {
     if let QuantLinear::Nvfp4 {
         packed,
         scales,
@@ -619,6 +670,41 @@ pub(crate) fn launch_linear_splitk(
                     &mut sk_params,
                 )?;
             }
+            if epi == LinearEpilogue::GrScatterAdd
+                && s_streams > 0
+                && let Some(mut fn_p) = fused_norm
+                && n_u <= 2048
+                && n_u.is_multiple_of(8)
+                && fn_p.w_stride.is_multiple_of(4)
+            {
+                let mut s_u = s_streams;
+                let mut fused_params = [
+                    std::ptr::addr_of_mut!(pp).cast(),
+                    std::ptr::addr_of_mut!(op).cast(),
+                    std::ptr::addr_of_mut!(ap).cast(),
+                    std::ptr::addr_of_mut!(fn_p.hc_norm_ptr).cast(),
+                    std::ptr::addr_of_mut!(fn_p.xn_ptr).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(n_u).cast(),
+                    std::ptr::addr_of_mut!(s_u).cast(),
+                    std::ptr::addr_of_mut!(ks_reg).cast(),
+                    std::ptr::addr_of_mut!(fn_p.w_stride).cast(),
+                    std::ptr::addr_of_mut!(fn_p.add_one).cast(),
+                    std::ptr::addr_of_mut!(fn_p.eps).cast(),
+                ];
+                // SAFETY: linear_splitk_reduce_gr_scatter_norm fuses GR scatter-add and RMSNorm into xn.
+                unsafe {
+                    kernels.linear_splitk_reduce_gr_scatter_norm.launch(
+                        (t_u * s_u, 1, 1),
+                        (256, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut fused_params,
+                    )?;
+                }
+                return Ok(true);
+            }
             let red_fn = match epi {
                 LinearEpilogue::StoreBf16 => &kernels.linear_splitk_reduce_bf16,
                 LinearEpilogue::GrScatterAdd => &kernels.linear_splitk_reduce_gr_scatter,
@@ -644,10 +730,11 @@ pub(crate) fn launch_linear_splitk(
                     &mut red_params,
                 )?;
             }
-            return Ok(());
+            return Ok(false);
         }
     }
-    launch_linear(stream, kernels, mat, x, out, aux, x_streams, t_count, epi, pdl)
+    launch_linear(stream, kernels, mat, x, out, aux, x_streams, t_count, epi, pdl)?;
+    Ok(false)
 }
 
 #[allow(clippy::type_complexity)]
@@ -1043,6 +1130,7 @@ impl Qwen4Engine {
         let n_taps = target_layers.len() as u32;
         let max_tap_l = target_layers.iter().map(|&tl| tl + 1).max();
         let mut ingest_launched = false;
+        let mut skip_attn_norm = false;
 
         for l in 0..dims.num_layers {
             let lw = &weights.layers[l];
@@ -1060,6 +1148,7 @@ impl Qwen4Engine {
                     write_in_place,
                     pdl,
                 )?;
+                skip_attn_norm = false;
             }
 
             if let Some((ref s, _)) = ev_stage0 {
@@ -1079,6 +1168,7 @@ impl Qwen4Engine {
                 add_one_f,
                 eps_f,
                 true,
+                skip_attn_norm,
                 pdl,
             )?;
             if let Some((ref s, ref e)) = ev_stage0
@@ -1139,10 +1229,17 @@ impl Qwen4Engine {
             if let Some((ref s, _)) = ev_stage0 {
                 s.record(stream)?;
             }
-            match &lw.attn {
+            let fused_attn_norm = FusedGrNormParams {
+                hc_norm_ptr: lw.mlp_hc.hc_norm.dev_ptr(),
+                xn_ptr: state.xn.dev_ptr(),
+                w_stride: w_stride_u,
+                add_one: add_one_f,
+                eps: eps_f,
+            };
+            let skip_mlp_norm = match &lw.attn {
                 AttnBranchWeights::Gdn(gdn) => {
                     let g_idx = dims.gdn_index_of_layer[l].expect("gdn index");
-                    Self::launch_gdn_branch(
+                    let fused = Self::launch_gdn_branch(
                         stream,
                         kernels,
                         gdn,
@@ -1154,6 +1251,7 @@ impl Qwen4Engine {
                         write_in_place,
                         pdl,
                         prof.is_none(),
+                        Some(fused_attn_norm),
                     )?;
                     if let Some((ref s, ref e)) = ev_stage0
                         && let Some(ref mut p) = prof
@@ -1162,10 +1260,11 @@ impl Qwen4Engine {
                         e.sync()?;
                         p.gdn_ms += s.elapsed_ms(e)? as f64;
                     }
+                    fused
                 }
                 AttnBranchWeights::Qsa(qsa) => {
                     let q_idx = dims.qsa_index_of_layer[l].expect("qsa index");
-                    Self::launch_qsa_branch(
+                    let fused = Self::launch_qsa_branch(
                         stream,
                         kernels,
                         qsa,
@@ -1178,6 +1277,7 @@ impl Qwen4Engine {
                         start_pos,
                         scb_pos_ptr,
                         pdl,
+                        Some(fused_attn_norm),
                     )?;
                     if let Some((ref s, ref e)) = ev_stage0
                         && let Some(ref mut p) = prof
@@ -1186,8 +1286,9 @@ impl Qwen4Engine {
                         e.sync()?;
                         p.qsa_ms += s.elapsed_ms(e)? as f64;
                     }
+                    fused
                 }
-            }
+            };
 
             if let Some((ref s, _)) = ev_stage0 {
                 s.record(stream)?;
@@ -1206,6 +1307,7 @@ impl Qwen4Engine {
                 add_one_f,
                 eps_f,
                 true,
+                skip_mlp_norm,
                 pdl,
             )?;
             if let Some((ref s, ref e)) = ev_stage0
@@ -1219,7 +1321,42 @@ impl Qwen4Engine {
             if let Some((ref s, _)) = ev_stage1 {
                 s.record(stream)?;
             }
-            Self::launch_moe_branch(stream, kernels, &lw.moe, state, dims, opts, t_count, pdl)?;
+            let next_hc_norm = if l + 1 < dims.num_layers {
+                if !opts.ple_post_mlp
+                    && weights.layers.get(l + 1).is_some_and(|nx| nx.ple.is_none())
+                {
+                    Some(FusedGrNormParams {
+                        hc_norm_ptr: weights.layers[l + 1].attn_hc.hc_norm.dev_ptr(),
+                        xn_ptr: state.xn.dev_ptr(),
+                        w_stride: w_stride_u,
+                        add_one: add_one_f,
+                        eps: eps_f,
+                    })
+                } else {
+                    None
+                }
+            } else if !opts.ple_post_mlp || lw.ple.is_none() {
+                Some(FusedGrNormParams {
+                    hc_norm_ptr: weights.final_mixer.hc_norm.dev_ptr(),
+                    xn_ptr: state.xn.dev_ptr(),
+                    w_stride: w_stride_u,
+                    add_one: add_one_f,
+                    eps: eps_f,
+                })
+            } else {
+                None
+            };
+            skip_attn_norm = Self::launch_moe_branch(
+                stream,
+                kernels,
+                &lw.moe,
+                state,
+                dims,
+                opts,
+                t_count,
+                pdl,
+                next_hc_norm,
+            )?;
             if let Some((ref s, ref e)) = ev_stage1
                 && let Some(ref mut p) = prof
             {
@@ -1242,8 +1379,8 @@ impl Qwen4Engine {
                     write_in_place,
                     pdl,
                 )?;
+                skip_attn_norm = false;
             }
-
         }
 
         Self::launch_gr_mix(
@@ -1260,6 +1397,7 @@ impl Qwen4Engine {
             add_one_f,
             eps_f,
             false,
+            skip_attn_norm,
             pdl,
         )?;
 
@@ -1330,33 +1468,36 @@ impl Qwen4Engine {
         mut add_one_f: f32,
         mut eps_f: f32,
         with_inject: bool,
+        skip_norm: bool,
         pdl: bool,
     ) -> Result<(), RuntimeError> {
-        let mut r_p = state.r.dev_ptr();
-        let mut hn_p = hc.hc_norm.dev_ptr();
         let mut xn_p = state.xn.dev_ptr();
         let mut t_reg = t_count as u32;
-        let mut norm_params = [
-            std::ptr::addr_of_mut!(r_p).cast(),
-            std::ptr::addr_of_mut!(hn_p).cast(),
-            std::ptr::addr_of_mut!(xn_p).cast(),
-            std::ptr::addr_of_mut!(t_reg).cast(),
-            std::ptr::addr_of_mut!(h_u).cast(),
-            std::ptr::addr_of_mut!(s_u).cast(),
-            std::ptr::addr_of_mut!(w_stride_u).cast(),
-            std::ptr::addr_of_mut!(add_one_f).cast(),
-            std::ptr::addr_of_mut!(eps_f).cast(),
-        ];
-        // SAFETY: gr_norm_grouped normalizes R[t_reg, s_u, h_u] -> xn.
-        unsafe {
-            kernels.gr_norm_grouped.launch(
-                (t_reg * s_u, 1, 1),
-                (256, 1, 1),
-                0,
-                stream,
-                pdl,
-                &mut norm_params,
-            )?;
+        if !skip_norm {
+            let mut r_p = state.r.dev_ptr();
+            let mut hn_p = hc.hc_norm.dev_ptr();
+            let mut norm_params = [
+                std::ptr::addr_of_mut!(r_p).cast(),
+                std::ptr::addr_of_mut!(hn_p).cast(),
+                std::ptr::addr_of_mut!(xn_p).cast(),
+                std::ptr::addr_of_mut!(t_reg).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+                std::ptr::addr_of_mut!(s_u).cast(),
+                std::ptr::addr_of_mut!(w_stride_u).cast(),
+                std::ptr::addr_of_mut!(add_one_f).cast(),
+                std::ptr::addr_of_mut!(eps_f).cast(),
+            ];
+            // SAFETY: gr_norm_grouped normalizes R[t_reg, s_u, h_u] -> xn.
+            unsafe {
+                kernels.gr_norm_grouped.launch(
+                    (t_reg * s_u, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut norm_params,
+                )?;
+            }
         }
 
         let mut gr_r_p = state.gr_r.dev_ptr();
@@ -1791,7 +1932,8 @@ impl Qwen4Engine {
         write_in_place: bool,
         pdl: bool,
         async_aux: bool,
-    ) -> Result<(), RuntimeError> {
+        fused_attn_norm: Option<FusedGrNormParams>,
+    ) -> Result<bool, RuntimeError> {
         let x_p = state.x.dev_ptr();
         let mut qkv_p = state.qkv.dev_ptr();
         let mut z_p = state.z.dev_ptr();
@@ -2070,7 +2212,7 @@ impl Qwen4Engine {
 
         let r_p = state.r.dev_ptr();
         let inj_p = state.gr_inj.dev_ptr();
-        launch_linear_splitk(
+        launch_linear_splitk_fused(
             stream,
             kernels,
             &gdn.out_proj,
@@ -2078,14 +2220,15 @@ impl Qwen4Engine {
             r_p,
             inj_p,
             r_p,
+            dims.hc_count as u32,
             t_count,
             LinearEpilogue::GrScatterAdd,
             state.lin_splitk_part.dev_ptr(),
             dims.hidden_size,
             16,
             pdl,
-        )?;
-        Ok(())
+            fused_attn_norm,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2102,7 +2245,8 @@ impl Qwen4Engine {
         start_pos: u32,
         scb_pos_ptr: u64,
         pdl: bool,
-    ) -> Result<(), RuntimeError> {
+        fused_attn_norm: Option<FusedGrNormParams>,
+    ) -> Result<bool, RuntimeError> {
         let x_p = state.x.dev_ptr();
         let qg_p = state.q_gate.dev_ptr();
         let k_p = state.k_in.dev_ptr();
@@ -2354,7 +2498,7 @@ impl Qwen4Engine {
 
         let r_p = state.r.dev_ptr();
         let inj_p = state.gr_inj.dev_ptr();
-        launch_linear_splitk(
+        launch_linear_splitk_fused(
             stream,
             kernels,
             &qsa.o_proj,
@@ -2362,14 +2506,15 @@ impl Qwen4Engine {
             r_p,
             inj_p,
             r_p,
+            dims.hc_count as u32,
             t_count,
             LinearEpilogue::GrScatterAdd,
             state.lin_splitk_part.dev_ptr(),
             dims.hidden_size,
             16,
             pdl,
-        )?;
-        Ok(())
+            fused_attn_norm,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2382,7 +2527,8 @@ impl Qwen4Engine {
         opts: &Qwen4Options,
         t_count: usize,
         pdl: bool,
-    ) -> Result<(), RuntimeError> {
+        next_hc_norm: Option<FusedGrNormParams>,
+    ) -> Result<bool, RuntimeError> {
         let mut x_p = state.x.dev_ptr();
         let mut rl_p = state.router_logits.dev_ptr();
         state.ev_aux_start.record(stream)?;
@@ -2680,6 +2826,40 @@ impl Qwen4Engine {
         let mut sy_p = state.shared_y.dev_ptr();
         let mut inj_p = state.gr_inj.dev_ptr();
         let mut s_u = dims.hc_count as u32;
+        if let Some(mut fn_p) = next_hc_norm
+            && h_u <= 2048
+            && h_u.is_multiple_of(8)
+            && fn_p.w_stride.is_multiple_of(4)
+        {
+            let mut fin_params = [
+                std::ptr::addr_of_mut!(r_p).cast(),
+                std::ptr::addr_of_mut!(yacc_p).cast(),
+                std::ptr::addr_of_mut!(sy_p).cast(),
+                std::ptr::addr_of_mut!(ssc_p).cast(),
+                std::ptr::addr_of_mut!(inj_p).cast(),
+                std::ptr::addr_of_mut!(fn_p.hc_norm_ptr).cast(),
+                std::ptr::addr_of_mut!(fn_p.xn_ptr).cast(),
+                std::ptr::addr_of_mut!(t_u).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+                std::ptr::addr_of_mut!(s_u).cast(),
+                std::ptr::addr_of_mut!(tk_u).cast(),
+                std::ptr::addr_of_mut!(fn_p.w_stride).cast(),
+                std::ptr::addr_of_mut!(fn_p.add_one).cast(),
+                std::ptr::addr_of_mut!(fn_p.eps).cast(),
+            ];
+            // SAFETY: moe_shared_gr_finalize_norm reduces y_accum + shared_y, updates R, and writes normalized xn.
+            unsafe {
+                kernels.moe_shared_gr_finalize_norm.launch(
+                    (t_u * s_u, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    stream,
+                    pdl,
+                    &mut fin_params,
+                )?;
+            }
+            return Ok(true);
+        }
         let mut fin_params = [
             std::ptr::addr_of_mut!(r_p).cast(),
             std::ptr::addr_of_mut!(yacc_p).cast(),
@@ -2702,7 +2882,7 @@ impl Qwen4Engine {
                 &mut fin_params,
             )?;
         }
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3291,6 +3471,8 @@ impl Qwen4Engine {
             .scb_pos
             .htod_async(&[self.seq_pos as u32], &self.stream)?;
         self.stream.sync()?;
+        self.last_prefix_tokens.extend_from_slice(prompt_ids);
+        self.last_prefix_pred = Some(last_pred);
         Ok(last_pred)
     }
 
@@ -3606,252 +3788,219 @@ impl Qwen4Engine {
         Ok(())
     }
 
-    pub fn generate_greedy(
-        &mut self,
-        prompt_ids: &[u32],
-        max_new_tokens: usize,
-        stop_on_eos: bool,
-    ) -> Result<(Vec<u32>, Qwen4RunStats), RuntimeError> {
-        if max_new_tokens == 0 {
-            return Ok((
-                Vec::new(),
-                Qwen4RunStats {
-                    prompt_tokens: prompt_ids.len(),
-                    generated_tokens: 0,
-                    ttft_ms: 0.0,
-                    decode_ms: 0.0,
-                    decode_tps: 0.0,
-                    active_bytes_per_token: self.active_bytes_per_token(),
-                    effective_bw_gb_s: 0.0,
-                    vram_used_bytes: 0,
-                    vram_total_bytes: self.weights.total_vram_bytes,
-                    device_name: self.ctx.info.name.clone(),
-                    sm_count: self.ctx.info.sm_count,
-                    measured_d2d_gb_s: self.measured_d2d_gb_s,
-                    theoretical_bw_gb_s: self.ctx.info.theoretical_bw_gb_s(),
-                    mean_accept_len: 1.0,
-                    profile: None,
-                },
+    pub fn compute_logits(&mut self, t_count: usize) -> Result<Vec<f32>, RuntimeError> {
+        if t_count == 0 {
+            return Ok(Vec::new());
+        }
+        if t_count > QWEN4_T_MAX {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "compute_logits t_count {t_count} > QWEN4_T_MAX {QWEN4_T_MAX}"
+            )));
+        }
+        self.ctx.make_current()?;
+        let vocab = self.dims.vocab_size;
+        let need_bytes = QWEN4_T_MAX * vocab * 4;
+        if self.logits_dev.as_ref().is_none_or(|b| b.bytes < need_bytes) {
+            self.logits_dev = Some(self.ctx.alloc(need_bytes)?);
+        }
+        let mut out_logits_p = self.logits_dev.as_ref().expect("logits_dev allocated").dev_ptr();
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let mut fh_p = self.state.final_h.dev_ptr();
+        let mut t_u = t_count as u32;
+        let mut v_u = vocab as u32;
+        let mut h_u = self.dims.hidden_size as u32;
+        let gx = v_u.div_ceil(4);
+
+        match &self.weights.lm_head {
+            QuantLinear::Bf16 { w, .. } => {
+                let mut w_p = w.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(w_p).cast(),
+                    std::ptr::addr_of_mut!(out_logits_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: lm_head_logits_bf16 writes [t_u, vocab] f32 logits into logits_dev.
+                unsafe {
+                    self.kernels.lm_head_logits_bf16.launch(
+                        (gx, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Nvfp4 {
+                packed,
+                scales,
+                scale2,
+                ..
+            } => {
+                let mut tensor_scale = match self.logits_nvfp4_scale {
+                    Some(s) => s,
+                    None => {
+                        let mut sc = [0.0f32; 1];
+                        scale2.dtoh_async(&mut sc, &self.stream)?;
+                        self.stream.sync()?;
+                        self.logits_nvfp4_scale = Some(sc[0]);
+                        sc[0]
+                    }
+                };
+                let mut wp_p = packed.dev_ptr();
+                let mut ws_p = scales.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(wp_p).cast(),
+                    std::ptr::addr_of_mut!(ws_p).cast(),
+                    std::ptr::addr_of_mut!(tensor_scale).cast(),
+                    std::ptr::addr_of_mut!(out_logits_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: lm_head_logits_nvfp4 writes [t_u, vocab] scaled f32 logits into logits_dev.
+                unsafe {
+                    self.kernels.lm_head_logits_nvfp4.launch(
+                        (gx, t_u, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Fp8 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head must be bf16 or nvfp4".into(),
+                ));
+            }
+        }
+
+        let mut host_logits = vec![0.0f32; t_count * vocab];
+        self.logits_dev
+            .as_ref()
+            .expect("logits_dev allocated")
+            .dtoh_async(&mut host_logits, &self.stream)?;
+        self.stream.sync()?;
+        Ok(host_logits)
+    }
+
+    pub fn prefill_with_logits(&mut self, prompt_ids: &[u32]) -> Result<(u32, Vec<f32>), RuntimeError> {
+        if prompt_ids.is_empty() {
+            return Err(RuntimeError::InvalidArgument(
+                "prefill requires at least one token".into(),
             ));
         }
         self.reset()?;
-        let t0 = Instant::now();
-        let mut next_tok = self.prefill(prompt_ids)?;
-        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let pred = self.prefill(prompt_ids)?;
+        let last_chunk_len = ((prompt_ids.len() - 1) % QWEN4_T_MAX) + 1;
+        let mut all_logits = self.compute_logits(last_chunk_len)?;
+        if last_chunk_len == 1 {
+            return Ok((pred, all_logits));
+        }
+        let vocab = self.dims.vocab_size;
+        let row_start = (last_chunk_len - 1) * vocab;
+        Ok((pred, all_logits.split_off(row_start)))
+    }
 
-        let mut generated = Vec::with_capacity(max_new_tokens);
-        generated.push(next_tok);
-        let eos = self.dims.eos_token_id;
-        let mut prof = self.opts.profile.then(Qwen4Profile::default);
-
-        let mut acc_rounds = 0usize;
-        let mut acc_tokens = 0usize;
-        let mut drafted_tokens = 0usize;
-
-        let t_dec = Instant::now();
-        let mut cur_draft_buf: Vec<u32> = Vec::new();
-        let mut has_draft = false;
-
-        while generated.len() < max_new_tokens {
-            if stop_on_eos && next_tok == eos {
-                break;
-            }
-            if self.seq_pos + QWEN4_T_MAX >= self.opts.max_seq_len {
-                break;
-            }
-            let rem = max_new_tokens - generated.len();
-            let use_spec = if rem < 2 || self.dflash.is_none() {
-                false
-            } else {
-                match self.opts.spec_mode {
-                    SpecMode::Off => false,
-                    SpecMode::DFlash2 => true,
-                    SpecMode::BayesianCascade => !matches!(
-                        self.arbiter.choose_pre_draft(0, 0, true),
-                        SpecArbiterPlan::PlainDecode
-                    ),
-                }
-            };
-
-            if !use_spec {
-                self.gather_ple_to_pinned(&[next_tok], true)?;
-                let round_start = Instant::now();
-                if self.opts.use_graphs && !self.opts.profile {
-                    if self.graphed_t1.is_none() {
-                        self.stream.begin_capture()?;
-                        Self::record_t1_round(
-                            &self.ctx,
-                            &self.stream,
-                            &self.kernels,
-                            &self.weights,
-                            &mut self.state,
-                            self.dflash.as_ref(),
-                            self.ple_store.as_ref(),
-                            &self.dims,
-                            &self.opts,
-                            None,
-                        )?;
-                        let exec = self.stream.end_capture_instantiate()?;
-                        self.graphed_t1 = Some(CapturedRoundGraph { exec });
-                    }
-                    self.graphed_t1
-                        .as_ref()
-                        .expect("graphed_t1")
-                        .exec
-                        .launch(&self.stream)?;
-                } else {
-                    Self::record_t1_round(
-                        &self.ctx,
-                        &self.stream,
-                        &self.kernels,
-                        &self.weights,
-                        &mut self.state,
-                        self.dflash.as_ref(),
-                        self.ple_store.as_ref(),
-                        &self.dims,
-                        &self.opts,
-                        prof.as_mut(),
-                    )?;
-                }
-                self.stream.sync()?;
-                let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
-                if !self.opts.profile {
-                    self.arbiter.update_step_cost(1, round_ms, None);
-                }
-                next_tok = u32::from_le_bytes(
-                    self.state.scb_pinned.as_slice()[4..8]
-                        .try_into()
-                        .map_err(|_| QuantError::CodecError("scb read".into()))?,
-                );
-                self.seq_pos += 1;
-                generated.push(next_tok);
-                acc_rounds += 1;
-                acc_tokens += 1;
-                has_draft = false;
-                if let Some(ref mut p) = prof {
-                    p.steps += 1;
-                    p.accepted_tokens += 1;
-                }
-            } else {
-                let block_size = self.dflash.as_ref().expect("dflash").block_size;
-                if !has_draft {
-                    let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
-                    let df = self.dflash.as_ref().expect("dflash");
-                    df.draft_block(
-                        &self.stream,
-                        &self.kernels,
-                        &self.weights,
-                        &self.state.scb_next_tok,
-                        self.state.scb_pos.dev_ptr(),
-                        0,
-                        self.state.lin_splitk_part.dev_ptr(),
-                        self.dims.hidden_size,
-                        pdl,
-                    )?;
-                    cur_draft_buf.resize(block_size, 0);
-                    df.draft_tokens.dtoh_async(&mut cur_draft_buf, &self.stream)?;
-                    self.stream.sync()?;
-                }
-
-                self.gather_ple_to_pinned(&cur_draft_buf[..block_size], false)?;
-                let round_start = Instant::now();
-                let df = self.dflash.as_ref().expect("dflash");
-                if self.opts.use_graphs && !self.opts.profile {
-                    if !self.graphed_spec.contains_key(&block_size) {
-                        self.stream.begin_capture()?;
-                        Self::record_spec_round(
-                            &self.ctx,
-                            &self.stream,
-                            &self.kernels,
-                            &self.weights,
-                            &mut self.state,
-                            df,
-                            self.ple_store.as_ref(),
-                            &self.dims,
-                            &self.opts,
-                            block_size,
-                            None,
-                        )?;
-                        let exec = self.stream.end_capture_instantiate()?;
-                        self.graphed_spec
-                            .insert(block_size, CapturedRoundGraph { exec });
-                    }
-                    self.graphed_spec[&block_size].exec.launch(&self.stream)?;
-                } else {
-                    Self::record_spec_round(
-                        &self.ctx,
-                        &self.stream,
-                        &self.kernels,
-                        &self.weights,
-                        &mut self.state,
-                        df,
-                        self.ple_store.as_ref(),
-                        &self.dims,
-                        &self.opts,
-                        block_size,
-                        prof.as_mut(),
-                    )?;
-                }
-                self.stream.sync()?;
-                let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
-
-                let scb_bytes = self.state.scb_pinned.as_slice();
-                let rd_u32 = |off: usize| -> u32 {
-                    u32::from_le_bytes([
-                        scb_bytes[off],
-                        scb_bytes[off + 1],
-                        scb_bytes[off + 2],
-                        scb_bytes[off + 3],
-                    ])
-                };
-                let acc = (rd_u32(0) as usize).clamp(1, block_size);
-                next_tok = rd_u32(4);
-
-                let consumed_ple: Vec<i32> =
-                    cur_draft_buf[..acc].iter().map(|&v| v as i32).collect();
-                self.state.ple_history = self
-                    .state
-                    .ple_history
-                    .advance(&consumed_ple, eos as i32);
-
-                let mut committed = Vec::with_capacity(acc);
-                for j in 0..acc {
-                    committed.push(rd_u32(12 + j * 4));
-                }
-                cur_draft_buf.resize(block_size, 0);
-                for (j, slot) in cur_draft_buf.iter_mut().enumerate() {
-                    *slot = rd_u32(76 + j * 4);
-                }
-
-                self.arbiter.observe_dflash_round(block_size - 1, acc - 1);
-                if !self.opts.profile {
-                    self.arbiter.dflash_round_ms = 0.0;
-                    self.arbiter.update_step_cost(block_size, round_ms, None);
-                }
-
-                self.seq_pos += acc;
-                acc_rounds += 1;
-                acc_tokens += acc;
-                drafted_tokens += block_size - 1;
-                if let Some(ref mut p) = prof {
-                    p.steps += 1;
-                    p.accepted_tokens += acc;
-                    p.drafted_tokens += block_size - 1;
-                }
-
-                for tok in committed {
-                    generated.push(tok);
-                    if generated.len() >= max_new_tokens || (stop_on_eos && tok == eos) {
-                        next_tok = tok;
-                        break;
-                    }
-                }
-                has_draft = true;
+    fn step_t1_inner(&mut self, token: u32) -> Result<u32, RuntimeError> {
+        self.ctx.make_current()?;
+        if self.seq_pos + 1 >= self.opts.max_seq_len {
+            return Err(RuntimeError::InvalidArgument(
+                "decode exceeds max_seq_len".into(),
+            ));
+        }
+        if (token as usize) >= self.dims.vocab_size {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "token {token} >= vocab_size {}",
+                self.dims.vocab_size
+            )));
+        }
+        self.gather_ple_to_pinned(&[token], true)?;
+        if self.ple_store.is_some() {
+            // SAFETY: ple_pinned holds at least PLE_TOKEN_BYTES bytes.
+            unsafe {
+                self.stream.htod_ptr_async(
+                    self.state.ple_fp8_dev.dev_ptr(),
+                    self.state.ple_pinned.as_ptr(),
+                    PLE_TOKEN_BYTES,
+                )?;
             }
         }
+        self.state.tok_ids_dev.htod_async(&[token], &self.stream)?;
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        Self::record_forward_batch(
+            &self.ctx,
+            &self.stream,
+            &self.kernels,
+            &self.weights,
+            &self.state,
+            self.dflash.as_ref(),
+            self.ple_store.as_ref(),
+            &self.dims,
+            &self.opts,
+            1,
+            true,
+            self.seq_pos as u32,
+            0,
+            false,
+            None,
+        )?;
+        if let Some(ref df) = self.dflash
+            && self.opts.spec_mode != SpecMode::Off
+        {
+            df.ingest_context_taps(
+                &self.stream,
+                &self.kernels,
+                self.state.tap_buf.dev_ptr(),
+                1,
+                0,
+                self.seq_pos as u32,
+                pdl,
+            )?;
+        }
+        let mut out_arg = [0u32; 1];
+        self.state.target_argmax.dtoh_async(&mut out_arg, &self.stream)?;
+        self.stream.sync()?;
+        let pred = out_arg[0];
+        self.seq_pos += 1;
+        self.state.scb_next_tok.htod_async(&[pred], &self.stream)?;
+        self.state
+            .scb_pos
+            .htod_async(&[self.seq_pos as u32], &self.stream)?;
+        self.stream.sync()?;
+        Ok(pred)
+    }
 
-        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
-        let decode_gen = generated.len().saturating_sub(1);
+    pub fn decode_step_greedy(&mut self, token: u32) -> Result<u32, RuntimeError> {
+        self.step_t1_inner(token)
+    }
+
+    pub fn decode_step_with_logits(&mut self, token: u32) -> Result<(u32, Vec<f32>), RuntimeError> {
+        let pred = self.step_t1_inner(token)?;
+        let logits = self.compute_logits(1)?;
+        Ok((pred, logits))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_run_stats(
+        &self,
+        prompt_tokens: usize,
+        generated_tokens: usize,
+        ttft_ms: f64,
+        decode_ms: f64,
+        acc_rounds: usize,
+        acc_tokens: usize,
+        drafted_tokens: usize,
+        mut prof: Option<Qwen4Profile>,
+        query_vram: bool,
+    ) -> Qwen4RunStats {
+        let decode_gen = generated_tokens.saturating_sub(1);
         let decode_tps = if decode_ms > 0.0 && decode_gen > 0 {
             (decode_gen as f64) / (decode_ms / 1000.0)
         } else {
@@ -3864,39 +4013,452 @@ impl Qwen4Engine {
         } else {
             1.0
         };
-        let (free_vram, total_vram) = self
-            .ctx
-            .mem_free_total()
-            .unwrap_or((0, self.weights.total_vram_bytes));
-        let vram_used_bytes = total_vram.saturating_sub(free_vram);
-
+        let true_round_ms = if acc_rounds > 0 {
+            decode_ms / (acc_rounds as f64)
+        } else {
+            0.0
+        };
+        let (vram_used_bytes, vram_total_bytes) = if query_vram {
+            let (free_vram, total_vram) = self
+                .ctx
+                .mem_free_total()
+                .unwrap_or((0, self.weights.total_vram_bytes));
+            (total_vram.saturating_sub(free_vram), total_vram)
+        } else {
+            (0, self.weights.total_vram_bytes)
+        };
         if let Some(ref mut p) = prof {
             p.drafted_tokens = drafted_tokens;
             if p.steps > 0 {
                 p.hypercone_surviving_pct /= p.steps as f64;
             }
         }
-        let generated_tokens = generated.len();
+        Qwen4RunStats {
+            prompt_tokens,
+            generated_tokens,
+            ttft_ms,
+            decode_ms,
+            decode_tps,
+            active_bytes_per_token: active_bpt,
+            effective_bw_gb_s,
+            vram_used_bytes,
+            vram_total_bytes,
+            device_name: self.ctx.info.name.clone(),
+            sm_count: self.ctx.info.sm_count,
+            measured_d2d_gb_s: self.measured_d2d_gb_s,
+            theoretical_bw_gb_s: self.ctx.info.theoretical_bw_gb_s(),
+            mean_accept_len,
+            decode_rounds: acc_rounds,
+            true_round_ms,
+            profile: prof,
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_stream<F>(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        sampling: &Qwen4SamplingParams,
+        mut automaton: Option<&mut JsonSchemaAutomaton>,
+        cancel: Option<&AtomicBool>,
+        mut on_token: F,
+    ) -> Result<(Vec<u32>, Qwen4RunStats), RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        if max_new_tokens == 0 || cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Ok((
+                Vec::new(),
+                self.build_run_stats(prompt_ids.len(), 0, 0.0, 0.0, 0, 0, 0, None, false),
+            ));
+        }
+
+        let greedy_fast_path = sampling.temperature <= 0.0
+            && sampling.repetition_penalty == 1.0
+            && sampling.top_k == 0
+            && (sampling.top_p >= 1.0 || !sampling.top_p.is_finite())
+            && automaton.is_none();
+
+        if greedy_fast_path {
+            self.reset()?;
+            let t0 = Instant::now();
+            let mut next_tok = self.prefill(prompt_ids)?;
+            let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            let mut generated = Vec::with_capacity(max_new_tokens);
+            let eos = self.dims.eos_token_id;
+            let mut prof = self.opts.profile.then(Qwen4Profile::default);
+
+            let mut acc_rounds = 0usize;
+            let mut acc_tokens = 0usize;
+            let mut drafted_tokens = 0usize;
+
+            let mut keep_going = !cancel.is_some_and(|c| c.load(Ordering::Acquire));
+            if keep_going {
+                generated.push(next_tok);
+                keep_going = on_token(next_tok) && !(stop_on_eos && next_tok == eos);
+            }
+
+            let t_dec = Instant::now();
+            let mut cur_draft_buf: Vec<u32> = Vec::new();
+            let mut has_draft = false;
+
+            while keep_going && generated.len() < max_new_tokens {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    break;
+                }
+                if self.seq_pos + QWEN4_T_MAX >= self.opts.max_seq_len {
+                    break;
+                }
+                let rem = max_new_tokens - generated.len();
+                let use_spec = if rem < 2 || self.dflash.is_none() {
+                    false
+                } else {
+                    match self.opts.spec_mode {
+                        SpecMode::Off => false,
+                        SpecMode::DFlash2 => true,
+                        SpecMode::BayesianCascade => !matches!(
+                            self.arbiter.choose_pre_draft(0, 0, true),
+                            SpecArbiterPlan::PlainDecode
+                        ),
+                    }
+                };
+
+                if !use_spec {
+                    self.gather_ple_to_pinned(&[next_tok], true)?;
+                    let round_start = Instant::now();
+                    if self.opts.use_graphs && !self.opts.profile {
+                        if self.graphed_t1.is_none() {
+                            self.stream.begin_capture()?;
+                            Self::record_t1_round(
+                                &self.ctx,
+                                &self.stream,
+                                &self.kernels,
+                                &self.weights,
+                                &mut self.state,
+                                self.dflash.as_ref(),
+                                self.ple_store.as_ref(),
+                                &self.dims,
+                                &self.opts,
+                                None,
+                            )?;
+                            let exec = self.stream.end_capture_instantiate()?;
+                            self.graphed_t1 = Some(CapturedRoundGraph { exec });
+                        }
+                        self.graphed_t1
+                            .as_ref()
+                            .expect("graphed_t1")
+                            .exec
+                            .launch(&self.stream)?;
+                    } else {
+                        Self::record_t1_round(
+                            &self.ctx,
+                            &self.stream,
+                            &self.kernels,
+                            &self.weights,
+                            &mut self.state,
+                            self.dflash.as_ref(),
+                            self.ple_store.as_ref(),
+                            &self.dims,
+                            &self.opts,
+                            prof.as_mut(),
+                        )?;
+                    }
+                    self.stream.sync()?;
+                    let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
+                    if !self.opts.profile {
+                        self.arbiter.update_step_cost(1, round_ms, None);
+                    }
+                    next_tok = u32::from_le_bytes(
+                        self.state.scb_pinned.as_slice()[4..8]
+                            .try_into()
+                            .map_err(|_| QuantError::CodecError("scb read".into()))?,
+                    );
+                    self.seq_pos += 1;
+                    generated.push(next_tok);
+                    acc_rounds += 1;
+                    acc_tokens += 1;
+                    has_draft = false;
+                    if let Some(ref mut p) = prof {
+                        p.steps += 1;
+                        p.accepted_tokens += 1;
+                    }
+                    if !on_token(next_tok) || (stop_on_eos && next_tok == eos) {
+                        break;
+                    }
+                } else {
+                    let block_size = self.dflash.as_ref().expect("dflash").block_size;
+                    if !has_draft {
+                        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+                        let df = self.dflash.as_ref().expect("dflash");
+                        df.draft_block(
+                            &self.stream,
+                            &self.kernels,
+                            &self.weights,
+                            &self.state.scb_next_tok,
+                            self.state.scb_pos.dev_ptr(),
+                            0,
+                            self.state.lin_splitk_part.dev_ptr(),
+                            self.dims.hidden_size,
+                            pdl,
+                        )?;
+                        cur_draft_buf.resize(block_size, 0);
+                        df.draft_tokens.dtoh_async(&mut cur_draft_buf, &self.stream)?;
+                        self.stream.sync()?;
+                    }
+
+                    self.gather_ple_to_pinned(&cur_draft_buf[..block_size], false)?;
+                    let round_start = Instant::now();
+                    let df = self.dflash.as_ref().expect("dflash");
+                    if self.opts.use_graphs && !self.opts.profile {
+                        if !self.graphed_spec.contains_key(&block_size) {
+                            self.stream.begin_capture()?;
+                            Self::record_spec_round(
+                                &self.ctx,
+                                &self.stream,
+                                &self.kernels,
+                                &self.weights,
+                                &mut self.state,
+                                df,
+                                self.ple_store.as_ref(),
+                                &self.dims,
+                                &self.opts,
+                                block_size,
+                                None,
+                            )?;
+                            let exec = self.stream.end_capture_instantiate()?;
+                            self.graphed_spec
+                                .insert(block_size, CapturedRoundGraph { exec });
+                        }
+                        self.graphed_spec[&block_size].exec.launch(&self.stream)?;
+                    } else {
+                        Self::record_spec_round(
+                            &self.ctx,
+                            &self.stream,
+                            &self.kernels,
+                            &self.weights,
+                            &mut self.state,
+                            df,
+                            self.ple_store.as_ref(),
+                            &self.dims,
+                            &self.opts,
+                            block_size,
+                            prof.as_mut(),
+                        )?;
+                    }
+                    self.stream.sync()?;
+                    let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
+
+                    let scb_bytes = self.state.scb_pinned.as_slice();
+                    let rd_u32 = |off: usize| -> u32 {
+                        u32::from_le_bytes([
+                            scb_bytes[off],
+                            scb_bytes[off + 1],
+                            scb_bytes[off + 2],
+                            scb_bytes[off + 3],
+                        ])
+                    };
+                    let acc = (rd_u32(0) as usize).clamp(1, block_size);
+                    next_tok = rd_u32(4);
+
+                    let consumed_ple: Vec<i32> =
+                        cur_draft_buf[..acc].iter().map(|&v| v as i32).collect();
+                    self.state.ple_history = self
+                        .state
+                        .ple_history
+                        .advance(&consumed_ple, eos as i32);
+
+                    let mut committed = Vec::with_capacity(acc);
+                    for j in 0..acc {
+                        committed.push(rd_u32(12 + j * 4));
+                    }
+                    cur_draft_buf.resize(block_size, 0);
+                    for (j, slot) in cur_draft_buf.iter_mut().enumerate() {
+                        *slot = rd_u32(76 + j * 4);
+                    }
+
+                    self.arbiter.observe_dflash_round(block_size - 1, acc - 1);
+                    if !self.opts.profile {
+                        self.arbiter.dflash_round_ms = 0.0;
+                        self.arbiter.update_step_cost(block_size, round_ms, None);
+                    }
+
+                    self.seq_pos += acc;
+                    acc_rounds += 1;
+                    acc_tokens += acc;
+                    drafted_tokens += block_size - 1;
+                    if let Some(ref mut p) = prof {
+                        p.steps += 1;
+                        p.accepted_tokens += acc;
+                        p.drafted_tokens += block_size - 1;
+                    }
+
+                    for tok in committed {
+                        generated.push(tok);
+                        if !on_token(tok)
+                            || generated.len() >= max_new_tokens
+                            || (stop_on_eos && tok == eos)
+                        {
+                            next_tok = tok;
+                            keep_going = false;
+                            break;
+                        }
+                    }
+                    has_draft = true;
+                }
+            }
+
+            let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+            let generated_tokens = generated.len();
+            return Ok((
+                generated,
+                self.build_run_stats(
+                    prompt_ids.len(),
+                    generated_tokens,
+                    ttft_ms,
+                    decode_ms,
+                    acc_rounds,
+                    acc_tokens,
+                    drafted_tokens,
+                    prof,
+                    true,
+                ),
+            ));
+        }
+
+        // Exact T=1 logit path keeps GDN recurrence and 9-frame PLE state synchronized when
+        // sampling or schema constraints diverge from greedy argmax.
+        enum MaskChoice {
+            None,
+            AllAllowed,
+            Forced(u32),
+            Bitmask,
+        }
+
+        let t0 = Instant::now();
+        let (_, mut logits) = self.prefill_with_logits(prompt_ids)?;
+        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut generated = Vec::with_capacity(max_new_tokens);
+        let eos = self.dims.eos_token_id;
+        let vocab = self.dims.vocab_size;
+        let mut bitmask = automaton.as_ref().map(|_| TokenBitmask::new(vocab));
+        let mut rng = SplitMix64(sampling.seed);
+        let use_penalty = sampling.repetition_penalty.is_finite()
+            && sampling.repetition_penalty > 0.0
+            && sampling.repetition_penalty != 1.0;
+        let mut recent = if use_penalty {
+            let tail = prompt_ids.len().saturating_sub(64);
+            prompt_ids[tail..].to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let mut acc_rounds = 0usize;
+        let mut acc_tokens = 0usize;
+        let t_dec = Instant::now();
+
+        for step in 0..max_new_tokens {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                break;
+            }
+            let mask_choice = if let Some(auto) = automaton.as_deref_mut() {
+                let mask_buf = bitmask.as_mut().expect("bitmask initialized");
+                match auto
+                    .compute_mask_into(mask_buf)
+                    .map_err(|e| RuntimeError::InvalidArgument(format!("automaton mask: {e}")))?
+                {
+                    MaskResult::Terminated => break,
+                    MaskResult::AllAllowed => MaskChoice::AllAllowed,
+                    MaskResult::ForcedTokens(ff) => match ff.first().copied() {
+                        Some(tok) => MaskChoice::Forced(tok),
+                        None => break,
+                    },
+                    MaskResult::Bitmask(_) => MaskChoice::Bitmask,
+                }
+            } else {
+                MaskChoice::None
+            };
+
+            if step > 0 {
+                if self.seq_pos + 1 >= self.opts.max_seq_len {
+                    break;
+                }
+                let cur_tok = *generated.last().expect("step > 0 implies generated non-empty");
+                let (_, next_logits) = self.decode_step_with_logits(cur_tok)?;
+                logits = next_logits;
+                acc_rounds += 1;
+                acc_tokens += 1;
+            }
+
+            let chosen_opt = match mask_choice {
+                MaskChoice::None | MaskChoice::AllAllowed => {
+                    sample_logits(&logits, None, None, &recent, sampling, &mut rng)
+                }
+                MaskChoice::Forced(tok) => {
+                    sample_logits(&logits, None, Some(&[tok]), &recent, sampling, &mut rng)
+                }
+                MaskChoice::Bitmask => {
+                    let mask_buf = bitmask.as_ref().expect("bitmask initialized");
+                    sample_logits(&logits, Some(mask_buf), None, &recent, sampling, &mut rng)
+                }
+            };
+
+            let Some(chosen) = chosen_opt else {
+                break;
+            };
+            if let Some(auto) = automaton.as_deref_mut() {
+                let accepted = auto
+                    .try_accept_token(chosen)
+                    .map_err(|e| RuntimeError::InvalidArgument(format!("automaton accept: {e}")))?;
+                if !accepted {
+                    break;
+                }
+            }
+
+            generated.push(chosen);
+            if use_penalty {
+                recent.push(chosen);
+            }
+            if !on_token(chosen) || (stop_on_eos && chosen == eos) {
+                break;
+            }
+        }
+
+        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let generated_tokens = generated.len();
         Ok((
             generated,
-            Qwen4RunStats {
-                prompt_tokens: prompt_ids.len(),
+            self.build_run_stats(
+                prompt_ids.len(),
                 generated_tokens,
                 ttft_ms,
                 decode_ms,
-                decode_tps,
-                active_bytes_per_token: active_bpt,
-                effective_bw_gb_s,
-                vram_used_bytes,
-                vram_total_bytes: total_vram,
-                device_name: self.ctx.info.name.clone(),
-                sm_count: self.ctx.info.sm_count,
-                measured_d2d_gb_s: self.measured_d2d_gb_s,
-                theoretical_bw_gb_s: self.ctx.info.theoretical_bw_gb_s(),
-                mean_accept_len,
-                profile: prof,
-            },
+                acc_rounds,
+                acc_tokens,
+                0,
+                None,
+                true,
+            ),
         ))
+    }
+
+    pub fn generate_greedy(
+        &mut self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+    ) -> Result<(Vec<u32>, Qwen4RunStats), RuntimeError> {
+        self.generate_stream(
+            prompt_ids,
+            max_new_tokens,
+            stop_on_eos,
+            &Qwen4SamplingParams::default(),
+            None,
+            None,
+            |_| true,
+        )
     }
 }

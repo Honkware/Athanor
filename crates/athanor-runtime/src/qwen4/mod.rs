@@ -1,7 +1,7 @@
 use crate::engine::RuntimeError;
 use athanor_ir::model::ModelConfig;
 use athanor_quant::{
-    CudaDriverContext, CudaGraphExec, CudaStream, HostPleStore, PtxTarget, Tokenizer,
+    CudaBuffer, CudaDriverContext, CudaGraphExec, CudaStream, HostPleStore, PtxTarget, Tokenizer,
 };
 use athanor_sched::voi::BayesianVoiArbiter;
 use std::collections::HashMap;
@@ -10,10 +10,14 @@ use std::sync::Arc;
 
 pub mod dflash;
 pub mod forward;
+pub mod prefix_cache;
+pub mod sampling;
 pub mod weights;
 
 pub use dflash::DFlash2Module;
 pub use forward::Qwen4State;
+pub use prefix_cache::{PrefixMatch, PrefixSnapshotStore};
+pub use sampling::Qwen4SamplingParams;
 pub use weights::{
     AttnBranchWeights, GpuQuantScratch, QuantLinear, Qwen4Kernels, Qwen4Weights,
     build_rademacher_signs, dequant_nvfp4_row_f32, quantize_bf16_matrix_gpu, upload_slice,
@@ -169,6 +173,8 @@ pub struct Qwen4RunStats {
     pub measured_d2d_gb_s: f64,
     pub theoretical_bw_gb_s: f64,
     pub mean_accept_len: f64,
+    pub decode_rounds: usize,
+    pub true_round_ms: f64,
     pub profile: Option<Qwen4Profile>,
 }
 
@@ -311,6 +317,10 @@ pub struct Qwen4Engine {
     pub seq_pos: usize,
     pub graphed_t1: Option<CapturedRoundGraph>,
     pub graphed_spec: HashMap<usize, CapturedRoundGraph>,
+    pub logits_dev: Option<CudaBuffer>,
+    pub logits_nvfp4_scale: Option<f32>,
+    pub last_prefix_tokens: Vec<u32>,
+    pub last_prefix_pred: Option<u32>,
     pub ctx: Arc<CudaDriverContext>,
 }
 
@@ -354,6 +364,10 @@ impl Qwen4Engine {
             seq_pos: 0,
             graphed_t1: None,
             graphed_spec: HashMap::new(),
+            logits_dev: None,
+            logits_nvfp4_scale: None,
+            last_prefix_tokens: Vec::new(),
+            last_prefix_pred: None,
             ctx,
         })
     }
@@ -380,6 +394,8 @@ impl Qwen4Engine {
 
     pub fn reset(&mut self) -> Result<(), RuntimeError> {
         self.seq_pos = 0;
+        self.last_prefix_tokens.clear();
+        self.last_prefix_pred = None;
         self.arbiter = BayesianVoiArbiter::default();
         self.state.reset(&self.ctx, &self.stream, &self.dims)?;
         if let Some(df) = &mut self.dflash {
