@@ -10,17 +10,20 @@ use athanor::pull::{
     PullError, PullOptions, download_file, hf_resolve_url, part_path_for, bitmap_path_for,
     safe_join_rel, sha256_file_hex,
 };
+use athanor::qwen4_cli::{DEFAULT_L2_CAP_MB, Qwen4CliArgs, is_qwen4_model_dir, stats_to_json};
 use athanor::server::{AppState, ServerConfig, build_router};
 use athanor::tool_stream::{STOPS, ToolStreamEmitter, ToolStreamEvent};
 use athanor_ir::model::ArchitectureKind;
 use athanor_ir::vram::{CardClass, HardwareProbe, SyntheticHardwareProbe};
+use athanor_runtime::qwen4::{Qwen4RunStats, Qwen4SamplingParams};
+use clap::Parser;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -831,6 +834,408 @@ async fn server_openai_anthropic_and_ws_responses() {
     }
     assert!(saw_pong, "pings should receive pongs while idle");
     assert!(closed_by_idle, "idle timeout must close WS even while pings arrive");
+
+    srv_handle.abort();
+}
+
+#[derive(Parser)]
+struct Qwen4CliWrap {
+    #[command(flatten)]
+    qwen4: Qwen4CliArgs,
+}
+
+#[test]
+fn qwen4_cli_sampling_detection_and_stats_contract() {
+    assert_eq!(DEFAULT_L2_CAP_MB, 96);
+
+    let defaults = Qwen4CliWrap::try_parse_from(["athanor"])
+        .expect("default parse")
+        .qwen4;
+    assert_eq!(defaults.l2_cap_mb, DEFAULT_L2_CAP_MB);
+    assert_eq!(defaults.top_k, 0);
+    assert_eq!(defaults.top_p, 1.0);
+    assert_eq!(defaults.repetition_penalty, 1.0);
+    assert_eq!(defaults.seed, 0x4154_484E_4F52_0001);
+    assert_eq!(
+        defaults.to_sampling_params(0.0),
+        Qwen4SamplingParams::default()
+    );
+
+    let custom = Qwen4CliWrap::try_parse_from([
+        "athanor",
+        "--top-k",
+        "16",
+        "--top-p",
+        "0.85",
+        "--repetition-penalty",
+        "1.15",
+        "--seed",
+        "12345",
+        "--l2-cap-mb",
+        "64",
+    ])
+    .expect("custom parse")
+    .qwen4;
+    assert_eq!(custom.to_options().l2_cap_mb, 64);
+    assert_eq!(
+        custom.to_sampling_params(0.7),
+        Qwen4SamplingParams {
+            temperature: 0.7,
+            top_k: 16,
+            top_p: 0.85,
+            repetition_penalty: 1.15,
+            seed: 12345,
+        }
+    );
+
+    let root = temp_test_dir("qwen4_detect");
+    let qwen4_dir = root.join("qwen4_model");
+    let llama_dir = root.join("llama_model");
+    fs::create_dir_all(&qwen4_dir).unwrap();
+    fs::create_dir_all(&llama_dir).unwrap();
+    fs::write(
+        qwen4_dir.join("config.json"),
+        json!({
+            "model_type": "qwen4_moe",
+            "hidden_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "vocab_size": 1024
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        llama_dir.join("config.json"),
+        json!({
+            "model_type": "llama",
+            "hidden_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "vocab_size": 1024
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    assert!(is_qwen4_model_dir(&qwen4_dir));
+    assert!(!is_qwen4_model_dir(&llama_dir));
+    assert!(!is_qwen4_model_dir(&root.join("missing")));
+    let _ = fs::remove_dir_all(&root); // ignore: temporary test directory cleanup.
+
+    let stats = Qwen4RunStats {
+        prompt_tokens: 12,
+        generated_tokens: 32,
+        ttft_ms: 9.5,
+        decode_ms: 36.0,
+        decode_tps: 888.88,
+        active_bytes_per_token: 4_000_000,
+        effective_bw_gb_s: 3.55,
+        vram_used_bytes: 2 * 1024 * 1024 * 1024,
+        vram_total_bytes: 32 * 1024 * 1024 * 1024,
+        device_name: "Test Device".into(),
+        sm_count: 64,
+        measured_d2d_gb_s: 1500.0,
+        theoretical_bw_gb_s: 1700.0,
+        mean_accept_len: 4.0,
+        decode_rounds: 8,
+        true_round_ms: 4.5,
+        profile: None,
+    };
+    let json_val = stats_to_json(&stats);
+    assert_eq!(json_val["decode_rounds"], 8);
+    assert_eq!(json_val["true_round_ms"], 4.5);
+    assert_eq!(json_val["vram_used_gib"], 2.0);
+    let dumped = json_val.to_string().to_lowercase();
+    assert!(!dumped.contains("5090"));
+    assert!(!dumped.contains("imput"));
+}
+
+#[test]
+fn athanor_crate_has_zero_extrapolated_bench_refs() {
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_rs(&p, out);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("rs") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src_dir, &mut files);
+    assert!(!files.is_empty());
+
+    let pat_rtx_imp = concat!("rtx5090", "_imputation");
+    let pat_imp_5090 = concat!("imputed_", "5090");
+    let pat_spec_tps = concat!("5090_", "spec_tps");
+
+    for path in files {
+        let content = fs::read_to_string(&path).expect("read source file").to_lowercase();
+        assert!(
+            !content.contains(pat_rtx_imp)
+                && !content.contains(pat_imp_5090)
+                && !content.contains(pat_spec_tps),
+            "forbidden imputed 5090 reference found in {}",
+            path.display()
+        );
+        if path.file_name().and_then(|s| s.to_str()) == Some("qwen4_cli.rs") {
+            assert!(
+                !content.contains("5090") && !content.contains("imput"),
+                "qwen4_cli.rs must contain zero 5090/imputation references"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn server_sampling_sse_schema_and_stop_truncation() {
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+    let loader = Arc::new(SyntheticTestLoader::new());
+    let supervisor = ModelSupervisor::start_with(
+        loader,
+        hw,
+        "synthetic-dense".into(),
+        ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+    )
+    .await
+    .expect("start supervisor");
+
+    let state = AppState::new(supervisor, ServerConfig::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await; // ignore: test server terminates on abort.
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Seeded OpenAI chat completion determinism across non-stream and SSE streaming.
+    let mut chosen_seed = 42u64;
+    let mut baseline_text = String::new();
+    for cand_seed in 42u64..106u64 {
+        let resp: Value = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "synthetic-dense",
+                "messages": [{"role": "user", "content": "sample"}],
+                "max_tokens": 16,
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "top_k": 8,
+                "seed": cand_seed
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let txt = resp["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if txt.chars().count() >= 2 {
+            chosen_seed = cand_seed;
+            baseline_text = txt;
+            break;
+        }
+    }
+    assert!(
+        baseline_text.chars().count() >= 2,
+        "expected >= 2 chars from synthetic seeded generation"
+    );
+
+    let repeat_resp: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "sample"}],
+            "max_tokens": 16,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 8,
+            "seed": chosen_seed
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        repeat_resp["choices"][0]["message"]["content"].as_str(),
+        Some(baseline_text.as_str())
+    );
+
+    let sse_text = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "sample"}],
+            "max_tokens": 16,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 8,
+            "seed": chosen_seed,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(sse_text.contains("data: [DONE]"));
+    let mut streamed = String::new();
+    for line in sse_text.lines() {
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let trimmed = payload.trim();
+        if trimmed == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(trimmed).unwrap();
+        if let Some(delta) = chunk["choices"][0]["delta"]["content"].as_str() {
+            streamed.push_str(delta);
+        }
+    }
+    assert_eq!(streamed, baseline_text);
+
+    // Stop sequence truncation on OpenAI /v1/chat/completions.
+    let stop_char: String = baseline_text.chars().nth(1).unwrap().to_string();
+    let expected_prefix: String = baseline_text
+        .split_once(&stop_char)
+        .map(|(head, _)| head.to_string())
+        .unwrap_or_default();
+    let stopped_resp: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "sample"}],
+            "max_tokens": 16,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 8,
+            "seed": chosen_seed,
+            "stop": [stop_char]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(stopped_resp["choices"][0]["finish_reason"], "stop");
+    let stopped_content = stopped_resp["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap();
+    assert_eq!(stopped_content, expected_prefix);
+
+    // Sampled JSON schema response_format check.
+    let schema_resp: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "synthetic-dense",
+            "messages": [{"role": "user", "content": "ok"}],
+            "max_tokens": 256,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 8,
+            "seed": 42,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "status",
+                    "schema": {
+                        "type": "object",
+                        "properties": { "ok": { "type": "boolean" } },
+                        "required": ["ok"],
+                        "additionalProperties": false
+                    }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let schema_str = schema_resp["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("schema json string");
+    let parsed_schema: Value = serde_json::from_str(schema_str).expect("valid schema json");
+    assert!(parsed_schema["ok"].is_boolean());
+
+    // Anthropic /v1/messages sampling + stop_sequences truncation.
+    let mut anth_seed = 42u64;
+    let mut anth_base = String::new();
+    for cand_seed in 42u64..106u64 {
+        let anth_resp: Value = client
+            .post(format!("{base}/v1/messages"))
+            .json(&json!({
+                "max_tokens": 16,
+                "temperature": 0.7,
+                "top_p": 0.9,
+                "top_k": 8,
+                "seed": cand_seed,
+                "messages": [{"role": "user", "content": "sample"}]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let txt = anth_resp["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if txt.chars().count() >= 2 {
+            anth_seed = cand_seed;
+            anth_base = txt;
+            break;
+        }
+    }
+    assert!(anth_base.chars().count() >= 2);
+    let anth_stop: String = anth_base.chars().nth(1).unwrap().to_string();
+    let anth_prefix: String = anth_base
+        .split_once(&anth_stop)
+        .map(|(head, _)| head.to_string())
+        .unwrap_or_default();
+    let anth_stopped: Value = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({
+            "max_tokens": 16,
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 8,
+            "seed": anth_seed,
+            "stop_sequences": [anth_stop],
+            "messages": [{"role": "user", "content": "sample"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anth_stopped["stop_reason"], "stop_sequence");
+    assert_eq!(
+        anth_stopped["content"][0]["text"].as_str(),
+        Some(anth_prefix.as_str())
+    );
 
     srv_handle.abort();
 }

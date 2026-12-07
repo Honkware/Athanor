@@ -103,31 +103,31 @@ pub fn run_ptx_checks(
     }
 
     if matches_filter("ptx.linear_nvfp4_parity") {
-        tracker.run_cell("ptx.linear_nvfp4_parity", || cell_linear_nvfp4())?;
+        tracker.run_cell("ptx.linear_nvfp4_parity", cell_linear_nvfp4)?;
     }
 
     if matches_filter("ptx.gr_ple_parity") {
-        tracker.run_cell("ptx.gr_ple_parity", || cell_gr_ple())?;
+        tracker.run_cell("ptx.gr_ple_parity", cell_gr_ple)?;
     }
 
     if matches_filter("ptx.gdn_chronostate_parity") {
-        tracker.run_cell("ptx.gdn_chronostate_parity", || cell_gdn_chronostate())?;
+        tracker.run_cell("ptx.gdn_chronostate_parity", cell_gdn_chronostate)?;
     }
 
     if matches_filter("ptx.qsa_sparse_parity") {
-        tracker.run_cell("ptx.qsa_sparse_parity", || cell_qsa_sparse())?;
+        tracker.run_cell("ptx.qsa_sparse_parity", cell_qsa_sparse)?;
     }
 
     if matches_filter("ptx.moe_dedup_parity") {
-        tracker.run_cell("ptx.moe_dedup_parity", || cell_moe_dedup())?;
+        tracker.run_cell("ptx.moe_dedup_parity", cell_moe_dedup)?;
     }
 
     if matches_filter("ptx.hypercone_exact_parity") {
-        tracker.run_cell("ptx.hypercone_exact_parity", || cell_hypercone_exact())?;
+        tracker.run_cell("ptx.hypercone_exact_parity", cell_hypercone_exact)?;
     }
 
     if matches_filter("ptx.dflash2_block_parity") {
-        tracker.run_cell("ptx.dflash2_block_parity", || cell_dflash2_block())?;
+        tracker.run_cell("ptx.dflash2_block_parity", cell_dflash2_block)?;
     }
 
     Ok(())
@@ -2328,6 +2328,143 @@ fn cell_gr_ple() -> Result<(), String> {
             }
         }
     }
+
+    // Fused linear_splitk_reduce_gr_scatter_norm vs unfused splitk_reduce_gr_scatter + gr_norm_grouped + CPU FP64.
+    {
+        let ft = 4usize;
+        let fh = 512usize;
+        let fs = 4usize;
+        let fks = 3usize;
+        let fsh = fs * fh;
+        let part_host = make_f32_vec(fks * ft * fh, 391, 0.2);
+        let r_init = make_bf16_vec(ft * fsh, 392, 0.25);
+        let inj_host = make_f32_vec(ft * fs, 393, 0.35);
+        let hcn_host = make_f32_vec(fsh, 394, 0.2);
+
+        let part_dev = upload_slice(&ctx, &stream, &part_host).map_err(|e| e.to_string())?;
+        let r_unf_dev = upload_slice(&ctx, &stream, &r_init).map_err(|e| e.to_string())?;
+        let r_fus_dev = upload_slice(&ctx, &stream, &r_init).map_err(|e| e.to_string())?;
+        let inj_dev = upload_slice(&ctx, &stream, &inj_host).map_err(|e| e.to_string())?;
+        let hcn_dev = upload_slice(&ctx, &stream, &hcn_host).map_err(|e| e.to_string())?;
+        let xn_unf_dev = alloc_dev_bytes(&ctx, &stream, ft * fsh * 2)?;
+        let xn_fus_dev = alloc_dev_bytes(&ctx, &stream, ft * fsh * 2)?;
+
+        let mut pp = part_dev.dev_ptr();
+        let mut zero_out = 0u64;
+        let mut inj_p = inj_dev.dev_ptr();
+        let mut ru_p = r_unf_dev.dev_ptr();
+        let mut rf_p = r_fus_dev.dev_ptr();
+        let mut hn_fp = hcn_dev.dev_ptr();
+        let mut xnu_p = xn_unf_dev.dev_ptr();
+        let mut xnf_p = xn_fus_dev.dev_ptr();
+        let mut ft_u = ft as u32;
+        let mut fh_u = fh as u32;
+        let mut fs_u = fs as u32;
+        let mut fks_u = fks as u32;
+        let mut fws_u = fh as u32;
+        let mut f_add1 = 1.0f32;
+        let mut f_eps = eps;
+
+        let mut unf_sk_p = [
+            addr_of_mut!(pp).cast(),
+            addr_of_mut!(zero_out).cast(),
+            addr_of_mut!(inj_p).cast(),
+            addr_of_mut!(ru_p).cast(),
+            addr_of_mut!(ft_u).cast(),
+            addr_of_mut!(fh_u).cast(),
+            addr_of_mut!(fks_u).cast(),
+        ];
+        let mut unf_nm_p = [
+            addr_of_mut!(ru_p).cast(),
+            addr_of_mut!(hn_fp).cast(),
+            addr_of_mut!(xnu_p).cast(),
+            addr_of_mut!(ft_u).cast(),
+            addr_of_mut!(fh_u).cast(),
+            addr_of_mut!(fs_u).cast(),
+            addr_of_mut!(fws_u).cast(),
+            addr_of_mut!(f_add1).cast(),
+            addr_of_mut!(f_eps).cast(),
+        ];
+        let mut fus_p = [
+            addr_of_mut!(pp).cast(),
+            addr_of_mut!(rf_p).cast(),
+            addr_of_mut!(inj_p).cast(),
+            addr_of_mut!(hn_fp).cast(),
+            addr_of_mut!(xnf_p).cast(),
+            addr_of_mut!(ft_u).cast(),
+            addr_of_mut!(fh_u).cast(),
+            addr_of_mut!(fs_u).cast(),
+            addr_of_mut!(fks_u).cast(),
+            addr_of_mut!(fws_u).cast(),
+            addr_of_mut!(f_add1).cast(),
+            addr_of_mut!(f_eps).cast(),
+        ];
+        // SAFETY: Partials, streams, and hc_norm buffers match [ft, fs, fh] and [fks, ft, fh] bounds.
+        unsafe {
+            kernels
+                .linear_splitk_reduce_gr_scatter
+                .launch((fh_u.div_ceil(64), ft_u, 1), (64, 1, 1), 0, &stream, false, &mut unf_sk_p)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .gr_norm_grouped
+                .launch((ft_u * fs_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut unf_nm_p)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .linear_splitk_reduce_gr_scatter_norm
+                .launch((ft_u * fs_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut fus_p)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut r_unf_h = vec![0u16; ft * fsh];
+        let mut r_fus_h = vec![0u16; ft * fsh];
+        let mut xn_unf_h = vec![0u16; ft * fsh];
+        let mut xn_fus_h = vec![0u16; ft * fsh];
+        r_unf_dev.dtoh_async(&mut r_unf_h, &stream).map_err(|e| e.to_string())?;
+        r_fus_dev.dtoh_async(&mut r_fus_h, &stream).map_err(|e| e.to_string())?;
+        xn_unf_dev.dtoh_async(&mut xn_unf_h, &stream).map_err(|e| e.to_string())?;
+        xn_fus_dev.dtoh_async(&mut xn_fus_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for t in 0..ft {
+            let mut sum_d = vec![0.0f64; fh];
+            for k in 0..fks {
+                for d in 0..fh {
+                    sum_d[d] += part_host[(k * ft + t) * fh + d] as f64;
+                }
+            }
+            for s in 0..fs {
+                let g = inj_host[t * fs + s] as f64;
+                let mut r_ref = vec![0.0f64; fh];
+                let mut sq = 0.0f64;
+                for d in 0..fh {
+                    let idx = (t * fs + s) * fh + d;
+                    let r_old = bf16_bits_to_f32(r_init[idx]) as f64;
+                    let rn = g * sum_d[d] + r_old;
+                    r_ref[d] = rn;
+                    sq += rn * rn;
+                    let rf = bf16_bits_to_f32(r_fus_h[idx]) as f64;
+                    let ru = bf16_bits_to_f32(r_unf_h[idx]) as f64;
+                    if (rf - rn).abs() > 2e-2 || (rf - ru).abs() > 1e-2 {
+                        return Err(format!(
+                            "linear_splitk_reduce_gr_scatter_norm R err ({t},{s},{d}): fused={rf} unfused={ru} ref={rn}"
+                        ));
+                    }
+                }
+                let rms_inv = 1.0 / (sq / (fh as f64) + f_eps as f64).sqrt();
+                for d in 0..fh {
+                    let idx = (t * fs + s) * fh + d;
+                    let xn_ref = r_ref[d] * rms_inv * ((hcn_host[s * fh + d] as f64) + f_add1 as f64);
+                    let xf = bf16_bits_to_f32(xn_fus_h[idx]) as f64;
+                    let xu = bf16_bits_to_f32(xn_unf_h[idx]) as f64;
+                    if (xf - xn_ref).abs() > 3e-2 || (xf - xu).abs() > 2e-2 {
+                        return Err(format!(
+                            "linear_splitk_reduce_gr_scatter_norm xn err ({t},{s},{d}): fused={xf} unfused={xu} ref={xn_ref}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4176,6 +4313,155 @@ fn cell_moe_dedup() -> Result<(), String> {
         }
     }
 
+    // Fused moe_shared_gr_finalize_norm vs unfused moe_shared_and_gr_finalize + gr_norm_grouped + CPU FP64.
+    for mt_k in [8usize, 4usize] {
+        let mt = 4usize;
+        let mh = 1024usize;
+        let ms = 4usize;
+        let msh = ms * mh;
+        let y_acc_host = make_f32_vec(mt * mt_k * mh, 751 + mt_k as u64, 0.15);
+        let sy_host = make_bf16_vec(mt * mh, 752 + mt_k as u64, 0.25);
+        let ssc_host = make_f32_vec(mt, 753 + mt_k as u64, 0.5);
+        let minj_host = make_f32_vec(mt * ms, 754 + mt_k as u64, 0.35);
+        let mr_init = make_bf16_vec(mt * msh, 755 + mt_k as u64, 0.2);
+        let mhcn_host = make_f32_vec(msh, 756 + mt_k as u64, 0.25);
+
+        let y_acc_dev = upload_slice(&ctx, &stream, &y_acc_host).map_err(|e| e.to_string())?;
+        let sy_dev = upload_slice(&ctx, &stream, &sy_host).map_err(|e| e.to_string())?;
+        let ssc_dev = upload_slice(&ctx, &stream, &ssc_host).map_err(|e| e.to_string())?;
+        let minj_dev = upload_slice(&ctx, &stream, &minj_host).map_err(|e| e.to_string())?;
+        let mr_unf_dev = upload_slice(&ctx, &stream, &mr_init).map_err(|e| e.to_string())?;
+        let mr_fus_dev = upload_slice(&ctx, &stream, &mr_init).map_err(|e| e.to_string())?;
+        let mhcn_dev = upload_slice(&ctx, &stream, &mhcn_host).map_err(|e| e.to_string())?;
+        let mxn_unf_dev = alloc_dev_bytes(&ctx, &stream, mt * msh * 2)?;
+        let mxn_fus_dev = alloc_dev_bytes(&ctx, &stream, mt * msh * 2)?;
+
+        let mut ru_p = mr_unf_dev.dev_ptr();
+        let mut rf_p = mr_fus_dev.dev_ptr();
+        let mut ya_p = y_acc_dev.dev_ptr();
+        let mut sy_p = sy_dev.dev_ptr();
+        let mut ssc_p = ssc_dev.dev_ptr();
+        let mut inj_p = minj_dev.dev_ptr();
+        let mut hcn_p = mhcn_dev.dev_ptr();
+        let mut xnu_p = mxn_unf_dev.dev_ptr();
+        let mut xnf_p = mxn_fus_dev.dev_ptr();
+        let mut mt_u = mt as u32;
+        let mut mh_u = mh as u32;
+        let mut ms_u = ms as u32;
+        let mut mtk_u = mt_k as u32;
+        let mut mws_u = mh as u32;
+        let mut m_add1 = 1.0f32;
+        let mut m_eps = 1e-6f32;
+
+        let mut unf_fin_p = [
+            addr_of_mut!(ru_p).cast(),
+            addr_of_mut!(ya_p).cast(),
+            addr_of_mut!(sy_p).cast(),
+            addr_of_mut!(ssc_p).cast(),
+            addr_of_mut!(inj_p).cast(),
+            addr_of_mut!(mt_u).cast(),
+            addr_of_mut!(mh_u).cast(),
+            addr_of_mut!(ms_u).cast(),
+            addr_of_mut!(mtk_u).cast(),
+        ];
+        let mut unf_nm_p = [
+            addr_of_mut!(ru_p).cast(),
+            addr_of_mut!(hcn_p).cast(),
+            addr_of_mut!(xnu_p).cast(),
+            addr_of_mut!(mt_u).cast(),
+            addr_of_mut!(mh_u).cast(),
+            addr_of_mut!(ms_u).cast(),
+            addr_of_mut!(mws_u).cast(),
+            addr_of_mut!(m_add1).cast(),
+            addr_of_mut!(m_eps).cast(),
+        ];
+        let mut fus_fin_p = [
+            addr_of_mut!(rf_p).cast(),
+            addr_of_mut!(ya_p).cast(),
+            addr_of_mut!(sy_p).cast(),
+            addr_of_mut!(ssc_p).cast(),
+            addr_of_mut!(inj_p).cast(),
+            addr_of_mut!(hcn_p).cast(),
+            addr_of_mut!(xnf_p).cast(),
+            addr_of_mut!(mt_u).cast(),
+            addr_of_mut!(mh_u).cast(),
+            addr_of_mut!(ms_u).cast(),
+            addr_of_mut!(mtk_u).cast(),
+            addr_of_mut!(mws_u).cast(),
+            addr_of_mut!(m_add1).cast(),
+            addr_of_mut!(m_eps).cast(),
+        ];
+        // SAFETY: Buffers sized to [mt, mt_k, mh] and [mt, ms, mh] for fused vs unfused finalize+norm.
+        unsafe {
+            kernels
+                .moe_shared_and_gr_finalize
+                .launch((mh_u.div_ceil(256), mt_u, 1), (256, 1, 1), 0, &stream, false, &mut unf_fin_p)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .gr_norm_grouped
+                .launch((mt_u * ms_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut unf_nm_p)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .moe_shared_gr_finalize_norm
+                .launch((mt_u * ms_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut fus_fin_p)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut mr_unf_h = vec![0u16; mt * msh];
+        let mut mr_fus_h = vec![0u16; mt * msh];
+        let mut mxn_unf_h = vec![0u16; mt * msh];
+        let mut mxn_fus_h = vec![0u16; mt * msh];
+        mr_unf_dev.dtoh_async(&mut mr_unf_h, &stream).map_err(|e| e.to_string())?;
+        mr_fus_dev.dtoh_async(&mut mr_fus_h, &stream).map_err(|e| e.to_string())?;
+        mxn_unf_dev.dtoh_async(&mut mxn_unf_h, &stream).map_err(|e| e.to_string())?;
+        mxn_fus_dev.dtoh_async(&mut mxn_fus_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for t in 0..mt {
+            let mut tot_d = vec![0.0f64; mh];
+            let sg = ssc_host[t] as f64;
+            for d in 0..mh {
+                let mut acc = 0.0f64;
+                for k in 0..mt_k {
+                    acc += y_acc_host[(t * mt_k + k) * mh + d] as f64;
+                }
+                let sf = bf16_bits_to_f32(sy_host[t * mh + d]) as f64;
+                tot_d[d] = sg * sf + acc;
+            }
+            for s in 0..ms {
+                let g = minj_host[t * ms + s] as f64;
+                let mut r_ref = vec![0.0f64; mh];
+                let mut sq = 0.0f64;
+                for d in 0..mh {
+                    let idx = (t * ms + s) * mh + d;
+                    let r_old = bf16_bits_to_f32(mr_init[idx]) as f64;
+                    let rn = g * tot_d[d] + r_old;
+                    r_ref[d] = rn;
+                    sq += rn * rn;
+                    let rf = bf16_bits_to_f32(mr_fus_h[idx]) as f64;
+                    let ru = bf16_bits_to_f32(mr_unf_h[idx]) as f64;
+                    if (rf - rn).abs() > 2e-2 || (rf - ru).abs() > 1e-2 {
+                        return Err(format!(
+                            "moe_shared_gr_finalize_norm R err tk={mt_k} ({t},{s},{d}): fused={rf} unfused={ru} ref={rn}"
+                        ));
+                    }
+                }
+                let rms_inv = 1.0 / (sq / (mh as f64) + m_eps as f64).sqrt();
+                for d in 0..mh {
+                    let idx = (t * ms + s) * mh + d;
+                    let xn_ref = r_ref[d] * rms_inv * ((mhcn_host[s * mh + d] as f64) + m_add1 as f64);
+                    let xf = bf16_bits_to_f32(mxn_fus_h[idx]) as f64;
+                    let xu = bf16_bits_to_f32(mxn_unf_h[idx]) as f64;
+                    if (xf - xn_ref).abs() > 3e-2 || (xf - xu).abs() > 2e-2 {
+                        return Err(format!(
+                            "moe_shared_gr_finalize_norm xn err tk={mt_k} ({t},{s},{d}): fused={xf} unfused={xu} ref={xn_ref}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -4623,6 +4909,133 @@ fn cell_hypercone_exact() -> Result<(), String> {
     stream.sync().map_err(|e| e.to_string())?;
     if tok_tie_t1[0] != cpu_best_tie {
         return Err(format!("Cauchy-Schwarz T=1 near-tie mismatch: got {} != cpu {cpu_best_tie}", tok_tie_t1[0]));
+    }
+
+    // Full logit extraction parity: lm_head_logits_bf16 and lm_head_logits_nvfp4 vs CPU FP64 dot(h, w).
+    {
+        let tl = 4usize;
+        let mut tl_u = tl as u32;
+        let logits_bf16_dev = alloc_dev_bytes(&ctx, &stream, tl * vocab_size * 4)?;
+        let logits_nvfp4_dev = alloc_dev_bytes(&ctx, &stream, tl * vocab_size * 4)?;
+
+        let mut ts_host = [0.0f32; 1];
+        let mut sh_p_host = vec![0u8; sh_p.bytes];
+        let mut sh_s_host = vec![0u8; sh_s.bytes];
+        sh_s2.dtoh_async(&mut ts_host, &stream).map_err(|e| e.to_string())?;
+        sh_p.dtoh_async(&mut sh_p_host, &stream).map_err(|e| e.to_string())?;
+        sh_s.dtoh_async(&mut sh_s_host, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+        let mut tensor_scale = ts_host[0];
+
+        let mut lbf_p = logits_bf16_dev.dev_ptr();
+        let mut lnv_p = logits_nvfp4_dev.dev_ptr();
+        let mut bf_logit_p = [
+            addr_of_mut!(hp).cast(),
+            addr_of_mut!(lmp).cast(),
+            addr_of_mut!(lbf_p).cast(),
+            addr_of_mut!(tl_u).cast(),
+            addr_of_mut!(v_u).cast(),
+            addr_of_mut!(h_u).cast(),
+        ];
+        let mut nv_logit_p = [
+            addr_of_mut!(hp).cast(),
+            addr_of_mut!(shp).cast(),
+            addr_of_mut!(shs).cast(),
+            addr_of_mut!(tensor_scale).cast(),
+            addr_of_mut!(lnv_p).cast(),
+            addr_of_mut!(tl_u).cast(),
+            addr_of_mut!(v_u).cast(),
+            addr_of_mut!(h_u).cast(),
+        ];
+        // SAFETY: Output logit buffers sized for [tl, vocab_size] f32 elements.
+        unsafe {
+            kernels
+                .lm_head_logits_bf16
+                .launch((v_u.div_ceil(4), tl_u, 1), (128, 1, 1), 0, &stream, false, &mut bf_logit_p)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .lm_head_logits_nvfp4
+                .launch((v_u.div_ceil(4), tl_u, 1), (128, 1, 1), 0, &stream, false, &mut nv_logit_p)
+                .map_err(|e| e.to_string())?;
+        }
+
+        let mut logits_bf16_h = vec![0.0f32; tl * vocab_size];
+        let mut logits_nvfp4_h = vec![0.0f32; tl * vocab_size];
+        logits_bf16_dev.dtoh_async(&mut logits_bf16_h, &stream).map_err(|e| e.to_string())?;
+        logits_nvfp4_dev.dtoh_async(&mut logits_nvfp4_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let mut row_nv = vec![0.0f32; h_dim];
+        let mut cpu_bf_best = vec![(0u32, f64::NEG_INFINITY); tl];
+        let mut gpu_bf_best = vec![(0u32, f64::NEG_INFINITY); tl];
+        let mut cpu_nv_best = vec![(0u32, f64::NEG_INFINITY); tl];
+        let mut gpu_nv_best = vec![(0u32, f64::NEG_INFINITY); tl];
+        let mut gpu_nv_all = vec![vec![0.0f64; vocab_size]; tl];
+        let mut cpu_nv_all = vec![vec![0.0f64; vocab_size]; tl];
+
+        for v in 0..vocab_size {
+            dequant_nvfp4_row_f32(
+                &sh_p_host[v * (h_dim / 2)..(v + 1) * (h_dim / 2)],
+                &sh_s_host[v * (h_dim / 16)..(v + 1) * (h_dim / 16)],
+                tensor_scale,
+                h_dim,
+                &mut row_nv,
+            );
+            for t in 0..tl {
+                let mut dot_bf = 0.0f64;
+                let mut dot_nv = 0.0f64;
+                for d in 0..h_dim {
+                    let hv = bf16_bits_to_f32(h_bf16[t * h_dim + d]) as f64;
+                    dot_bf += hv * (bf16_bits_to_f32(lm_bf16[v * h_dim + d]) as f64);
+                    dot_nv += hv * (row_nv[d] as f64);
+                }
+                let got_bf = logits_bf16_h[t * vocab_size + v] as f64;
+                if !got_bf.is_finite() || (got_bf - dot_bf).abs() > 5e-3 {
+                    return Err(format!(
+                        "lm_head_logits_bf16 err ({t},{v}): got={got_bf} ref={dot_bf}"
+                    ));
+                }
+                let got_nv = logits_nvfp4_h[t * vocab_size + v] as f64;
+                if !got_nv.is_finite() || (got_nv - dot_nv).abs() > 1e-2 {
+                    return Err(format!(
+                        "lm_head_logits_nvfp4 err ({t},{v}): got={got_nv} ref={dot_nv}"
+                    ));
+                }
+                gpu_nv_all[t][v] = got_nv;
+                cpu_nv_all[t][v] = dot_nv;
+                let vu = v as u32;
+                if dot_bf > cpu_bf_best[t].1 {
+                    cpu_bf_best[t] = (vu, dot_bf);
+                }
+                if got_bf > gpu_bf_best[t].1 {
+                    gpu_bf_best[t] = (vu, got_bf);
+                }
+                if dot_nv > cpu_nv_best[t].1 {
+                    cpu_nv_best[t] = (vu, dot_nv);
+                }
+                if got_nv > gpu_nv_best[t].1 {
+                    gpu_nv_best[t] = (vu, got_nv);
+                }
+            }
+        }
+        for t in 0..tl {
+            if gpu_bf_best[t].0 != cpu_bf_best[t].0 || gpu_bf_best[t].0 != tok_full[t] {
+                return Err(format!(
+                    "lm_head_logits_bf16 argmax mismatch t={t}: gpu={} cpu={} full={}",
+                    gpu_bf_best[t].0, cpu_bf_best[t].0, tok_full[t]
+                ));
+            }
+            if gpu_nv_best[t].0 != cpu_nv_best[t].0 {
+                return Err(format!(
+                    "lm_head_logits_nvfp4 argmax mismatch t={t}: gpu={} cpu={}",
+                    gpu_nv_best[t].0, cpu_nv_best[t].0
+                ));
+            }
+            let cos = cosine_f64(&gpu_nv_all[t], &cpu_nv_all[t]);
+            if cos < 0.99999 {
+                return Err(format!("lm_head_logits_nvfp4 cosine {cos:.6} < 0.99999 at t={t}"));
+            }
+        }
     }
     Ok(())
 }

@@ -1,19 +1,20 @@
+use crate::lifecycle::build_tok_trie;
+use crate::tool_stream::Utf8ChunkDecoder;
 use anyhow::{Context, Result, bail};
 use athanor_ir::vram::load_config_from_dir;
 use athanor_runtime::qwen4::{
     DenseQuantMode, GdnStateMode, KvCacheMode, LmHeadMode, Qwen4Engine, Qwen4Options,
-    Qwen4RunStats, SpecMode,
+    Qwen4RunStats, Qwen4SamplingParams, SpecMode,
 };
+use athanor_verify::automaton::JsonSchemaAutomaton;
 use serde_json::json;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
-pub const RTX5090_SPEC_BW_GB_S: f64 = 1792.0;
-pub const RTX5090_D2D_BW_GB_S: f64 = 1520.0;
-pub const RTX5090_L2_CAP_MB: usize = 96;
-pub const RTX5090_BUDGET_GIB: f64 = 26.0;
-pub const RTX5090_TOTAL_GIB: f64 = 32.0;
+pub const DEFAULT_L2_CAP_MB: usize = 96;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum CliDenseQuant {
@@ -131,7 +132,7 @@ pub struct Qwen4CliArgs {
     pub ple_post_mlp: bool,
     #[arg(long)]
     pub ple_gpu: bool,
-    #[arg(long, default_value_t = RTX5090_L2_CAP_MB)]
+    #[arg(long, default_value_t = DEFAULT_L2_CAP_MB)]
     pub l2_cap_mb: usize,
     #[arg(long, default_value_t = 4096)]
     pub hot_vocab_size: usize,
@@ -147,6 +148,14 @@ pub struct Qwen4CliArgs {
     pub bench_tokens: usize,
     #[arg(long)]
     pub bench_prompt: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    pub top_k: usize,
+    #[arg(long, default_value_t = 1.0)]
+    pub top_p: f32,
+    #[arg(long, default_value_t = 1.0)]
+    pub repetition_penalty: f32,
+    #[arg(long, default_value_t = 0x4154_484E_4F52_0001)]
+    pub seed: u64,
 }
 
 impl Qwen4CliArgs {
@@ -175,6 +184,16 @@ impl Qwen4CliArgs {
             profile: self.profile,
         }
     }
+
+    pub fn to_sampling_params(&self, temperature: f32) -> Qwen4SamplingParams {
+        Qwen4SamplingParams {
+            temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            repetition_penalty: self.repetition_penalty,
+            seed: self.seed,
+        }
+    }
 }
 
 pub fn is_qwen4_model_dir(path: &Path) -> bool {
@@ -184,73 +203,13 @@ pub fn is_qwen4_model_dir(path: &Path) -> bool {
             .unwrap_or(false)
 }
 
-pub fn rtx5090_imputation(stats: &Qwen4RunStats) -> serde_json::Value {
-    rtx5090_imputation_for_tps(
-        stats.decode_tps,
-        stats.mean_accept_len,
-        stats.theoretical_bw_gb_s,
-        stats.measured_d2d_gb_s,
-        stats.vram_used_bytes,
-    )
-}
-
-pub fn rtx5090_imputation_for_tps(
-    decode_tps: f64,
-    mean_accept_len: f64,
-    theoretical_bw_gb_s: f64,
-    measured_d2d_gb_s: f64,
-    vram_used_bytes: usize,
-) -> serde_json::Value {
-    let spec_ratio = if theoretical_bw_gb_s > 0.0 {
-        RTX5090_SPEC_BW_GB_S / theoretical_bw_gb_s
-    } else {
-        1.0
-    };
-    let d2d_ratio = if measured_d2d_gb_s > 0.0 {
-        RTX5090_D2D_BW_GB_S / measured_d2d_gb_s
-    } else {
-        spec_ratio
-    };
-    let imputed_spec_tps = decode_tps * spec_ratio;
-    let imputed_d2d_tps = decode_tps * d2d_ratio;
-    let round_ms_src = if decode_tps > 0.0 {
-        1000.0 * mean_accept_len.max(1.0) / decode_tps
-    } else {
-        0.0
-    };
-    let imputed_spec_round_ms = if imputed_spec_tps > 0.0 {
-        1000.0 * mean_accept_len.max(1.0) / imputed_spec_tps
-    } else {
-        0.0
-    };
-    let imputed_d2d_round_ms = if imputed_d2d_tps > 0.0 {
-        1000.0 * mean_accept_len.max(1.0) / imputed_d2d_tps
-    } else {
-        0.0
-    };
-    let vram_used_gib = (vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-    json!({
-        "rtx5090_spec_bw_gb_s": RTX5090_SPEC_BW_GB_S,
-        "rtx5090_d2d_ref_gb_s": RTX5090_D2D_BW_GB_S,
-        "spec_bw_ratio": spec_ratio,
-        "d2d_bw_ratio": d2d_ratio,
-        "source_round_ms": round_ms_src,
-        "imputed_5090_spec_tps": imputed_spec_tps,
-        "imputed_5090_d2d_tps": imputed_d2d_tps,
-        "imputed_5090_spec_round_ms": imputed_spec_round_ms,
-        "imputed_5090_d2d_round_ms": imputed_d2d_round_ms,
-        "vram_used_gib": vram_used_gib,
-        "fits_5090_budget_26gib": vram_used_gib <= RTX5090_BUDGET_GIB,
-        "fits_5090_total_32gib": vram_used_gib <= RTX5090_TOTAL_GIB,
-    })
-}
-
-fn stats_to_json(stats: &Qwen4RunStats) -> serde_json::Value {
+pub fn stats_to_json(stats: &Qwen4RunStats) -> serde_json::Value {
     let bw_eff_pct = if stats.measured_d2d_gb_s > 0.0 {
         100.0 * stats.effective_bw_gb_s / stats.measured_d2d_gb_s
     } else {
         0.0
     };
+    let vram_used_gib = (stats.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
     let profile = stats.profile.as_ref().map(|p| {
         json!({
             "embed_ple_ms": p.embed_ple_ms,
@@ -276,6 +235,8 @@ fn stats_to_json(stats: &Qwen4RunStats) -> serde_json::Value {
         "decode_ms": stats.decode_ms,
         "decode_tps": stats.decode_tps,
         "ms_per_token": if stats.decode_tps > 0.0 { 1000.0 / stats.decode_tps } else { 0.0 },
+        "decode_rounds": stats.decode_rounds,
+        "true_round_ms": stats.true_round_ms,
         "mean_accept_len": stats.mean_accept_len,
         "active_bytes_per_token": stats.active_bytes_per_token,
         "effective_bw_gb_s": stats.effective_bw_gb_s,
@@ -284,7 +245,7 @@ fn stats_to_json(stats: &Qwen4RunStats) -> serde_json::Value {
         "bw_efficiency_pct": bw_eff_pct,
         "vram_used_bytes": stats.vram_used_bytes,
         "vram_total_bytes": stats.vram_total_bytes,
-        "rtx5090_imputation": rtx5090_imputation(stats),
+        "vram_used_gib": vram_used_gib,
         "profile": profile,
     })
 }
@@ -301,18 +262,87 @@ pub fn run_qwen4(
     model_path: &Path,
     prompt: &str,
     max_tokens: u32,
+    temperature: f32,
+    schema_arg: Option<&str>,
     qwen4: &Qwen4CliArgs,
 ) -> Result<()> {
     let mut engine = Qwen4Engine::open(model_path, qwen4.to_options())
         .with_context(|| format!("open Qwen4 engine from {}", model_path.display()))?;
+    let eos_id = engine.dims().eos_token_id;
+    let eos_ids = engine.config().eos_token_ids.clone();
+    let bos_id = engine.config().bos_token_id;
+    let trie = build_tok_trie(engine.tokenizer(), &eos_ids)?;
+    let mut automaton = if let Some(raw_or_path) = schema_arg {
+        let schema_str = if raw_or_path.trim_start().starts_with('{') {
+            raw_or_path.to_string()
+        } else {
+            fs::read_to_string(raw_or_path)
+                .with_context(|| format!("read schema file {raw_or_path}"))?
+        };
+        Some(JsonSchemaAutomaton::new(&schema_str, Arc::clone(&trie))?)
+    } else {
+        None
+    };
+
     let prompt_ids = encode_qwen4_prompt(&engine, prompt);
-    let (toks, stats) = engine.generate_greedy(&prompt_ids, max_tokens as usize, qwen4.stop_eos)?;
-    let out_text = engine.tokenizer().decode(&toks);
-    println!("{out_text}");
-    let imp = rtx5090_imputation(&stats);
+    let sampling = qwen4.to_sampling_params(temperature);
+    let mut utf8 = Utf8ChunkDecoder::default();
+    let mut schema_buf = automaton.as_ref().map(|_| String::new());
+    let mut out = std::io::stdout().lock();
+    let mut io_err: Option<std::io::Error> = None;
+
+    let (_toks, stats) = engine.generate_stream(
+        &prompt_ids,
+        max_tokens as usize,
+        qwen4.stop_eos,
+        &sampling,
+        automaton.as_mut(),
+        None,
+        |tok| {
+            let is_eos = tok == eos_id || eos_ids.contains(&tok) || trie.is_eos(tok);
+            if qwen4.stop_eos && is_eos {
+                return false;
+            }
+            if is_eos || bos_id == Some(tok) {
+                return true;
+            }
+            if let Ok(bytes) = trie.token_bytes(tok) {
+                let piece = utf8.push(bytes);
+                if !piece.is_empty() {
+                    if let Err(err) = out.write_all(piece.as_bytes()).and_then(|()| out.flush()) {
+                        io_err = Some(err);
+                        return false;
+                    }
+                    if let Some(buf) = schema_buf.as_mut() {
+                        buf.push_str(&piece);
+                        let t = buf.trim();
+                        if (t.ends_with('}') || t.ends_with(']'))
+                            && serde_json::from_str::<serde_json::Value>(t).is_ok()
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        },
+    )?;
+
+    let tail = utf8.finish();
+    if !tail.is_empty() {
+        out.write_all(tail.as_bytes())?;
+    }
+    out.write_all(b"\n")?;
+    out.flush()?;
+    drop(out);
+    if let Some(err) = io_err {
+        return Err(err.into());
+    }
+
     let summary = stats_to_json(&stats);
+    let vram_gib = (stats.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
     eprintln!(
-        "qwen4 device=\"{}\" prompt_tokens={} generated_tokens={} ttft_ms={:.3} decode_tps={:.2} mean_accept={:.2} eff_bw_gb_s={:.2} d2d_gb_s={:.2} vram_gib={:.2} imputed_5090_spec_tps={:.2} imputed_5090_d2d_tps={:.2}",
+        "qwen4 device=\"{}\" prompt_tokens={} generated_tokens={} ttft_ms={:.3} decode_tps={:.2} mean_accept={:.2} eff_bw_gb_s={:.2} d2d_gb_s={:.2} vram_gib={:.2}",
         stats.device_name,
         stats.prompt_tokens,
         stats.generated_tokens,
@@ -321,9 +351,7 @@ pub fn run_qwen4(
         stats.mean_accept_len,
         stats.effective_bw_gb_s,
         stats.measured_d2d_gb_s,
-        imp["vram_used_gib"].as_f64().unwrap_or(0.0),
-        imp["imputed_5090_spec_tps"].as_f64().unwrap_or(0.0),
-        imp["imputed_5090_d2d_tps"].as_f64().unwrap_or(0.0),
+        vram_gib,
     );
     eprintln!("{}", serde_json::to_string_pretty(&summary)?);
     Ok(())
@@ -382,6 +410,21 @@ pub fn bench_qwen4(
     ttft_vals.sort_by(f64::total_cmp);
     let median_ttft_ms = ttft_vals[ttft_vals.len() / 2];
 
+    let mut round_vals: Vec<f64> = run_stats
+        .iter()
+        .map(|s| {
+            if s.decode_rounds > 0 {
+                s.true_round_ms
+            } else if s.decode_tps > 0.0 {
+                1000.0 * s.mean_accept_len.max(1.0) / s.decode_tps
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    round_vals.sort_by(f64::total_cmp);
+    let median_round_ms = round_vals[round_vals.len() / 2];
+
     let last = run_stats.last().expect("at least one rep");
     let eff_bw = median_tps * (last.active_bytes_per_token as f64) / 1e9;
     let bw_eff_pct = if last.measured_d2d_gb_s > 0.0 {
@@ -389,18 +432,7 @@ pub fn bench_qwen4(
     } else {
         0.0
     };
-    let median_round_ms = if median_tps > 0.0 {
-        1000.0 * last.mean_accept_len.max(1.0) / median_tps
-    } else {
-        0.0
-    };
-    let imputation = rtx5090_imputation_for_tps(
-        median_tps,
-        last.mean_accept_len,
-        last.theoretical_bw_gb_s,
-        last.measured_d2d_gb_s,
-        last.vram_used_bytes,
-    );
+    let vram_used_gib = (last.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
 
     let report = json!({
         "model_path": model_path.display().to_string(),
@@ -417,7 +449,7 @@ pub fn bench_qwen4(
         "active_bytes_per_token": last.active_bytes_per_token,
         "effective_bw_gb_s": eff_bw,
         "bw_efficiency_pct": bw_eff_pct,
-        "rtx5090_imputation": imputation,
+        "vram_used_gib": vram_used_gib,
         "reps_detail": run_stats.iter().map(stats_to_json).collect::<Vec<_>>(),
     });
     let pretty = serde_json::to_string_pretty(&report)?;
@@ -453,10 +485,8 @@ pub fn bench_qwen4(
 
     println!("{pretty}");
     eprintln!(
-        "decode_tps={median_tps:.4} round_ms={median_round_ms:.4} accept={:.3} bw_eff_pct={bw_eff_pct:.2} 5090_spec_tps={:.2} 5090_d2d_tps={:.2}",
+        "decode_tps={median_tps:.4} round_ms={median_round_ms:.4} accept={:.3} bw_eff_pct={bw_eff_pct:.2} vram_gib={vram_used_gib:.2}",
         last.mean_accept_len,
-        imputation["imputed_5090_spec_tps"].as_f64().unwrap_or(0.0),
-        imputation["imputed_5090_d2d_tps"].as_f64().unwrap_or(0.0),
     );
     Ok(())
 }
@@ -585,7 +615,6 @@ pub fn parity_qwen4(model_path: &Path, qwen4: &Qwen4CliArgs) -> Result<()> {
             "first_mismatch": first_mismatch,
             "decode_tps": stats.decode_tps,
             "mean_accept_len": stats.mean_accept_len,
-            "rtx5090_imputation": rtx5090_imputation(&stats),
         });
         if is_lossy
             && let Some(obj) = entry.as_object_mut()

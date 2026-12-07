@@ -3,9 +3,9 @@ use crate::lifecycle::{
 };
 use crate::tool_stream::{ToolStreamEmitter, ToolStreamEvent, Utf8ChunkDecoder};
 use athanor_quant::Tokenizer;
+use athanor_runtime::qwen4::{Qwen4SamplingParams, sampling::sample_logits};
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
-use athanor_verify::bench_guard::greedy_pick;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Json, State};
 use axum::http::StatusCode;
@@ -53,8 +53,8 @@ pub struct ResponseHistory {
 
 impl ResponseHistory {
     pub fn insert(&mut self, id: String, transcript: String) {
-        if self.entries.contains_key(&id) {
-            self.entries.insert(id, transcript);
+        if let Some(existing) = self.entries.get_mut(&id) {
+            *existing = transcript;
             return;
         }
         if self.order.len() >= 256
@@ -318,6 +318,25 @@ struct ChatJsonSchemaSpec {
     schema: Option<Value>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct SamplingOverrides {
+    top_p: Option<f32>,
+    top_k: Option<usize>,
+    seed: Option<u64>,
+}
+
+impl SamplingOverrides {
+    fn into_qwen4_params(self, temperature: f32) -> Qwen4SamplingParams {
+        Qwen4SamplingParams {
+            temperature,
+            top_k: self.top_k.unwrap_or(0),
+            top_p: self.top_p.unwrap_or(1.0),
+            repetition_penalty: 1.0,
+            seed: self.seed.unwrap_or(0x4154_484E_4F52_0001),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct ChatCompletionRequest {
     model: Option<String>,
@@ -328,6 +347,12 @@ struct ChatCompletionRequest {
     max_completion_tokens: Option<u32>,
     #[serde(default)]
     temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
@@ -346,6 +371,12 @@ struct CompletionRequest {
     max_tokens: Option<u32>,
     #[serde(default)]
     temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
     #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
@@ -369,6 +400,12 @@ struct AnthropicMessagesRequest {
     stream: Option<bool>,
     #[serde(default)]
     temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
     #[serde(default)]
     stop_sequences: Option<Vec<String>>,
     #[serde(default)]
@@ -483,66 +520,43 @@ fn extract_schema_json(rf: Option<&ChatResponseFormat>) -> Result<Option<String>
     }
 }
 
-fn select_token_with_optional_mask(
-    logits: &[f32],
-    mask: Option<&TokenBitmask>,
-    forced: Option<&[u32]>,
-    temperature: f32,
-    rng: &mut SplitMix64,
-) -> Option<u32> {
-    if let Some(forced_toks) = forced {
-        return forced_toks.first().copied();
-    }
-    if logits.is_empty() {
+fn push_piece_with_stops(
+    generated: &mut String,
+    piece: &str,
+    stop_sequences: &[String],
+    on_piece: &mut impl FnMut(&str) -> bool,
+) -> Option<StopReason> {
+    if piece.is_empty() {
         return None;
     }
-    let mut masked = logits.to_vec();
-    if let Some(bm) = mask {
-        for (idx, val) in masked.iter_mut().enumerate() {
-            if !bm.is_allowed(idx as u32) {
-                *val = f32::NEG_INFINITY;
-            }
+    let prev_len = generated.len();
+    generated.push_str(piece);
+    let mut earliest: Option<usize> = None;
+    for s in stop_sequences {
+        if s.is_empty() {
+            continue;
+        }
+        let mut from = prev_len.saturating_sub(s.len().saturating_sub(1));
+        while !generated.is_char_boundary(from) {
+            from -= 1;
+        }
+        if let Some(rel) = generated[from..].find(s.as_str()) {
+            let abs = from + rel;
+            earliest = Some(earliest.map_or(abs, |cur| cur.min(abs)));
         }
     }
-    if temperature <= 0.0 {
-        return greedy_pick(&masked).ok();
-    }
-    let inv_t = 1.0 / (temperature as f64);
-    let mut max_v = f64::NEG_INFINITY;
-    for &v in &masked {
-        if v.is_finite() {
-            let s = (v as f64) * inv_t;
-            if s > max_v {
-                max_v = s;
-            }
+    if let Some(cut) = earliest {
+        if cut > prev_len && !on_piece(&generated[prev_len..cut]) {
+            generated.truncate(cut);
+            return Some(StopReason::Cancelled);
         }
+        generated.truncate(cut);
+        return Some(StopReason::StopSequence);
     }
-    if !max_v.is_finite() {
-        return greedy_pick(&masked).ok();
+    if !on_piece(piece) {
+        return Some(StopReason::Cancelled);
     }
-    let mut probs = Vec::with_capacity(masked.len());
-    let mut sum = 0.0f64;
-    for &v in &masked {
-        let p = if v.is_finite() {
-            (((v as f64) * inv_t) - max_v).exp()
-        } else {
-            0.0
-        };
-        sum += p;
-        probs.push(p);
-    }
-    if sum <= 0.0 || !sum.is_finite() {
-        return greedy_pick(&masked).ok();
-    }
-    let target = rng.next_f64_unit() * sum;
-    let mut cdf = 0.0f64;
-    for (idx, &p) in probs.iter().enumerate() {
-        cdf += p;
-        if cdf >= target && p > 0.0 {
-            return Some(idx as u32);
-        }
-    }
-    greedy_pick(&masked).ok()
+    None
 }
 
 fn decode_token_piece(tok: &Tokenizer, id: u32, utf8: &mut Utf8ChunkDecoder) -> String {
@@ -610,6 +624,7 @@ fn run_generation_sync(
     prompt_tokens: &[u32],
     max_new_tokens: u32,
     temperature: f32,
+    sampling: SamplingOverrides,
     stop_sequences: &[String],
     schema_json: Option<&str>,
     cancel: Option<&AtomicBool>,
@@ -630,59 +645,128 @@ fn run_generation_sync(
         slot,
     };
 
-    let vocab = active.trie.vocab_size();
-    let mut bitmask = TokenBitmask::new(vocab);
-    let mut forced_mask = TokenBitmask::new(vocab);
-    let mut utf8 = Utf8ChunkDecoder::default();
-    let mut rng = SplitMix64((slot as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-
     let effective_prompt: Vec<u32> = if prompt_tokens.is_empty() {
         vec![active.config.bos_token_id.unwrap_or(0)]
     } else {
         prompt_tokens.to_vec()
     };
 
-    let prefill_res = {
-        let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
-        model
-            .prefill(slot, &effective_prompt)
-            .map_err(|e| e.to_string())?
-    };
-
-    let mut generated = String::new();
-    let mut completion_tokens = 0usize;
-    let mut stop_reason = StopReason::Length;
-
     if max_new_tokens == 0 {
         return Ok(GenerationOutcome {
-            text: generated,
+            text: String::new(),
             prompt_tokens: prompt_tokens.len(),
             completion_tokens: 0,
             stop_reason: StopReason::Length,
         });
     }
 
+    let sampling_params = sampling.into_qwen4_params(temperature);
+    let mut utf8 = Utf8ChunkDecoder::default();
+    let mut generated = String::new();
+    let mut completion_tokens = 0usize;
+    let mut stop_reason = StopReason::Length;
+
+    let prefill_res = {
+        let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+        if model.is_qwen4() {
+            let bos_id = active.config.bos_token_id;
+            model
+                .try_generate_qwen4_stream(
+                    &effective_prompt,
+                    max_new_tokens as usize,
+                    true,
+                    &sampling_params,
+                    automaton.as_mut(),
+                    cancel,
+                    |tok| {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            stop_reason = StopReason::Cancelled;
+                            return false;
+                        }
+                        if active.trie.is_eos(tok) || active.config.eos_token_ids.contains(&tok) {
+                            stop_reason = StopReason::Eos;
+                            return false;
+                        }
+                        completion_tokens += 1;
+                        let piece = if bos_id == Some(tok) {
+                            String::new()
+                        } else if let Ok(bytes) = active.trie.token_bytes(tok) {
+                            utf8.push(bytes)
+                        } else {
+                            String::new()
+                        };
+                        if let Some(reason) =
+                            push_piece_with_stops(&mut generated, &piece, stop_sequences, &mut on_piece)
+                        {
+                            stop_reason = reason;
+                            return false;
+                        }
+                        if schema_json.is_some() {
+                            let t = generated.trim();
+                            if (t.ends_with('}') || t.ends_with(']'))
+                                && serde_json::from_str::<Value>(t).is_ok()
+                            {
+                                stop_reason = StopReason::Eos;
+                                return false;
+                            }
+                        }
+                        true
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) && stop_reason == StopReason::Length
+            {
+                stop_reason = StopReason::Cancelled;
+            }
+            let tail = utf8.finish();
+            if !tail.is_empty() && stop_reason != StopReason::Cancelled {
+                generated.push_str(&tail);
+                let _ = on_piece(&tail); // ignore: downstream receiver may already have closed.
+            }
+            return Ok(GenerationOutcome {
+                text: generated,
+                prompt_tokens: prompt_tokens.len(),
+                completion_tokens,
+                stop_reason,
+            });
+        }
+        model
+            .prefill(slot, &effective_prompt)
+            .map_err(|e| e.to_string())?
+    };
+
+    let vocab = active.trie.vocab_size();
+    let mut bitmask = TokenBitmask::new(vocab);
+    let mut forced_mask = TokenBitmask::new(vocab);
+    let mut rng = SplitMix64(
+        sampling
+            .seed
+            .unwrap_or_else(|| (slot as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+    );
+
     let first_tok = if let Some(auto) = automaton.as_mut() {
         match auto.compute_mask_into(&mut bitmask).map_err(|e| e.to_string())? {
             MaskResult::Terminated => None,
             MaskResult::AllAllowed => {
-                select_token_with_optional_mask(&prefill_res.logits, None, None, temperature, &mut rng)
+                sample_logits(&prefill_res.logits, None, None, &[], &sampling_params, &mut rng)
             }
             MaskResult::ForcedTokens(toks) => {
-                select_token_with_optional_mask(&prefill_res.logits, None, Some(toks), temperature, &mut rng)
+                sample_logits(&prefill_res.logits, None, Some(toks), &[], &sampling_params, &mut rng)
             }
-            MaskResult::Bitmask(_) => select_token_with_optional_mask(
+            MaskResult::Bitmask(_) => sample_logits(
                 &prefill_res.logits,
                 Some(&bitmask),
                 None,
-                temperature,
+                &[],
+                &sampling_params,
                 &mut rng,
             ),
         }
     } else if temperature <= 0.0 {
         Some(prefill_res.next_token)
     } else {
-        select_token_with_optional_mask(&prefill_res.logits, None, None, temperature, &mut rng)
+        sample_logits(&prefill_res.logits, None, None, &[], &sampling_params, &mut rng)
     };
 
     let Some(mut cur_tok) = first_tok else {
@@ -733,11 +817,12 @@ fn run_generation_sync(
                 if bitmask.is_allowed(step_res.next_token) && temperature <= 0.0 {
                     Some(step_res.next_token)
                 } else {
-                    select_token_with_optional_mask(
+                    sample_logits(
                         &step_res.logits,
                         Some(&bitmask),
                         None,
-                        temperature,
+                        &[],
+                        &sampling_params,
                         &mut rng,
                     )
                 }
@@ -745,22 +830,24 @@ fn run_generation_sync(
                 if forced_mask.is_allowed(step_res.next_token) && temperature <= 0.0 {
                     Some(step_res.next_token)
                 } else {
-                    select_token_with_optional_mask(
+                    sample_logits(
                         &step_res.logits,
                         Some(&forced_mask),
                         None,
-                        temperature,
+                        &[],
+                        &sampling_params,
                         &mut rng,
                     )
                 }
             } else if temperature <= 0.0 {
                 Some(step_res.next_token)
             } else {
-                select_token_with_optional_mask(
+                sample_logits(
                     &step_res.logits,
                     None,
                     None,
-                    temperature,
+                    &[],
+                    &sampling_params,
                     &mut rng,
                 )
             };
@@ -792,23 +879,11 @@ fn run_generation_sync(
             let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
             decode_token_piece(model.tokenizer(), cur_tok, &mut utf8)
         };
-        if !piece.is_empty() {
-            generated.push_str(&piece);
-            if stop_sequences.iter().any(|s| !s.is_empty() && generated.ends_with(s)) {
-                for s in stop_sequences {
-                    if !s.is_empty() && generated.ends_with(s) {
-                        let cut = generated.len() - s.len();
-                        generated.truncate(cut);
-                        break;
-                    }
-                }
-                stop_reason = StopReason::StopSequence;
-                break;
-            }
-            if !on_piece(&piece) {
-                stop_reason = StopReason::Cancelled;
-                break;
-            }
+        if let Some(reason) =
+            push_piece_with_stops(&mut generated, &piece, stop_sequences, &mut on_piece)
+        {
+            stop_reason = reason;
+            break;
         }
 
         if let Some(auto) = automaton.as_ref()
@@ -938,6 +1013,11 @@ async fn openai_chat_completions(
     let requested_max = req.max_completion_tokens.or(req.max_tokens).unwrap_or(128);
     let max_new = requested_max.min((max_ctx - prompt_tokens.len()) as u32);
     let temperature = req.temperature.unwrap_or(0.0);
+    let sampling = SamplingOverrides {
+        top_p: req.top_p,
+        top_k: req.top_k,
+        seed: req.seed,
+    };
     let stop_seqs = req.stop.map(StringOrVec::into_vec).unwrap_or_default();
     let model_name = req.model.unwrap_or_else(|| active.id.clone());
     let chat_id = state.next_id("chatcmpl");
@@ -974,6 +1054,7 @@ async fn openai_chat_completions(
                 &prompt_tokens,
                 max_new,
                 temperature,
+                sampling,
                 &stop_seqs,
                 schema_json.as_deref(),
                 None,
@@ -1019,6 +1100,7 @@ async fn openai_chat_completions(
             &prompt_tokens,
             max_new,
             temperature,
+            sampling,
             &stop_seqs,
             schema_json.as_deref(),
             None,
@@ -1136,6 +1218,11 @@ async fn openai_completions(
         .unwrap_or(128)
         .min((max_ctx - prompt_tokens.len()) as u32);
     let temperature = req.temperature.unwrap_or(0.0);
+    let sampling = SamplingOverrides {
+        top_p: req.top_p,
+        top_k: req.top_k,
+        seed: req.seed,
+    };
     let stop_seqs = req.stop.map(StringOrVec::into_vec).unwrap_or_default();
     let model_name = req.model.unwrap_or_else(|| active.id.clone());
     let cmpl_id = state.next_id("cmpl");
@@ -1153,6 +1240,7 @@ async fn openai_completions(
                 &prompt_tokens,
                 max_new,
                 temperature,
+                sampling,
                 &stop_seqs,
                 None,
                 None,
@@ -1196,6 +1284,7 @@ async fn openai_completions(
             &prompt_tokens,
             max_new,
             temperature,
+            sampling,
             &stop_seqs,
             None,
             None,
@@ -1294,6 +1383,11 @@ async fn anthropic_messages(
 
     let max_new = req.max_tokens.min((max_ctx - prompt_tokens.len()) as u32);
     let temperature = req.temperature.unwrap_or(0.0);
+    let sampling = SamplingOverrides {
+        top_p: req.top_p,
+        top_k: req.top_k,
+        seed: req.seed,
+    };
     let stop_seqs = req.stop_sequences.unwrap_or_default();
     let model_name = req.model.unwrap_or_else(|| active.id.clone());
     let msg_id = state.next_id("msg");
@@ -1412,6 +1506,7 @@ async fn anthropic_messages(
                 &prompt_tokens,
                 max_new,
                 temperature,
+                sampling,
                 &stop_seqs,
                 None,
                 None,
@@ -1481,6 +1576,7 @@ async fn anthropic_messages(
             &prompt_tokens,
             max_new,
             temperature,
+            sampling,
             &stop_seqs,
             None,
             None,
@@ -1588,6 +1684,12 @@ struct WsClientFrame {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
     model: Option<String>,
 }
 
@@ -1605,6 +1707,12 @@ struct WsResponseCreateSpec {
     max_output_tokens: Option<u32>,
     #[serde(default)]
     temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
 }
 
 async fn ws_responses_handler(
@@ -1838,6 +1946,11 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                         let prev_id = spec.previous_response_id.or(parsed.previous_response_id);
                         let max_out = spec.max_output_tokens.or(parsed.max_output_tokens).unwrap_or(128);
                         let temperature = spec.temperature.or(parsed.temperature).unwrap_or(0.0);
+                        let sampling = SamplingOverrides {
+                            top_p: spec.top_p.or(parsed.top_p),
+                            top_k: spec.top_k.or(parsed.top_k),
+                            seed: spec.seed.or(parsed.seed),
+                        };
                         let req_model = spec.model.or(parsed.model);
 
                         let mut full_prompt = String::new();
@@ -1938,6 +2051,7 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                                     &prompt_tokens,
                                     max_new,
                                     temperature,
+                                    sampling,
                                     &[],
                                     None,
                                     Some(&cancel_blocking),

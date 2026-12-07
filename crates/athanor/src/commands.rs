@@ -127,6 +127,7 @@ pub fn load_model_for_cli(
     Ok(loaded)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_once(
     model_spec: &str,
     prompt: &str,
@@ -138,8 +139,8 @@ pub fn run_once(
     qwen4: &Qwen4CliArgs,
 ) -> Result<()> {
     let model_path = Path::new(model_spec);
-    if !synthetic && schema_arg.is_none() && temperature <= 0.0 && is_qwen4_model_dir(model_path) {
-        return run_qwen4(model_path, prompt, max_tokens, qwen4);
+    if !synthetic && is_qwen4_model_dir(model_path) {
+        return run_qwen4(model_path, prompt, max_tokens, temperature, schema_arg, qwen4);
     }
     let hw = probe_hardware(synthetic);
     let mut model = load_model_for_cli(Some(model_spec), synthetic, &hw, backend)?;
@@ -367,6 +368,7 @@ fn pick_logit(
     greedy_pick(&masked).ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn bench_cmd(
     model_path: Option<&Path>,
     synthetic: bool,
@@ -564,6 +566,7 @@ pub fn bench_cmd(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn parity_cmd(
     model_path: Option<&Path>,
     synthetic: bool,

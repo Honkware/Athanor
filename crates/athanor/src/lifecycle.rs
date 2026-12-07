@@ -147,7 +147,11 @@ impl ActiveModel {
         let config = loaded.config().clone();
         let vram_plan = loaded.vram_plan().clone();
         let trie = build_tok_trie(loaded.tokenizer(), &config.eos_token_ids)?;
-        let max_slots = vram_plan.max_concurrent_slots.clamp(1, 32);
+        let max_slots = if loaded.is_qwen4() {
+            1
+        } else {
+            vram_plan.max_concurrent_slots.clamp(1, 32)
+        };
         let free_slots: Vec<u32> = (0..max_slots).rev().collect();
         Ok(Self {
             id,
@@ -219,7 +223,16 @@ pub trait EngineSlot: Send + Sync {
     ) -> Result<ActiveModel, LifecycleError>;
 }
 
-pub struct LiveModelLoader;
+#[derive(Clone, Debug, Default)]
+pub struct LiveModelLoader {
+    pub qwen4_opts: athanor_runtime::qwen4::Qwen4Options,
+}
+
+impl LiveModelLoader {
+    pub fn with_qwen4_options(qwen4_opts: athanor_runtime::qwen4::Qwen4Options) -> Self {
+        Self { qwen4_opts }
+    }
+}
 
 impl EngineSlot for LiveModelLoader {
     fn prepare(
@@ -254,6 +267,9 @@ impl EngineSlot for LiveModelLoader {
         hw: &HostHardwareProfile,
     ) -> Result<ActiveModel, LifecycleError> {
         let loaded = match &prepared.target {
+            ModelTarget::Path(path) if crate::qwen4_cli::is_qwen4_model_dir(path) => {
+                LoadedModel::open_qwen4(path, self.qwen4_opts.clone(), hw)
+            }
             ModelTarget::Path(path) => LoadedModel::open_path(path, hw),
             ModelTarget::Synthetic(arch) => LoadedModel::synthetic_tiny(*arch, hw),
         }

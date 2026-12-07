@@ -56,6 +56,8 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         synthetic: bool,
+        #[command(flatten)]
+        qwen4: Qwen4CliArgs,
     },
     Pull {
         repo_id: String,
@@ -151,6 +153,7 @@ async fn main() -> Result<()> {
             idle_unload_sec,
             config,
             synthetic,
+            qwen4,
         } => {
             let hw = probe_hardware(synthetic);
             let cli_layer = ServeOverrides {
@@ -161,7 +164,7 @@ async fn main() -> Result<()> {
                 synthetic: synthetic.then_some(true),
             };
             let resolved = load_and_resolve_config(config.as_deref(), &cli_layer, &hw)?;
-            let loader = Arc::new(LiveModelLoader);
+            let loader = Arc::new(LiveModelLoader::with_qwen4_options(qwen4.to_options()));
             let supervisor = if let Some(spec) = &resolved.model {
                 let target = ModelTarget::parse(spec, resolved.synthetic);
                 ModelSupervisor::start_with(loader, hw, target.display_id(), target).await?
