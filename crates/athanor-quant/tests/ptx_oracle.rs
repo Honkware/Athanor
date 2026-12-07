@@ -36,6 +36,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "linear_nvfp4_splitk_f32",
             "linear_splitk_reduce_bf16",
             "linear_splitk_reduce_gr_scatter",
+            "linear_splitk_reduce_gr_scatter_norm",
         ],
     ),
     (
@@ -100,6 +101,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "moe_down_combine_nvfp4_t1",
             "moe_down_combine_nvfp4_dedup",
             "moe_shared_and_gr_finalize",
+            "moe_shared_gr_finalize_norm",
         ],
     ),
     (
@@ -120,6 +122,8 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "lm_head_screen_nvfp4_exact_t1",
             "lm_head_verify_surviving_bf16",
             "lm_head_unpack_argmax",
+            "lm_head_logits_bf16",
+            "lm_head_logits_nvfp4",
             "verify_greedy_and_roll",
             "dflash_capture_tap",
             "dflash_rmsnorm",
@@ -134,6 +138,166 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+struct PtxEntry<'a> {
+    name: &'a str,
+    header_lines: Vec<&'a str>,
+    body_lines: Vec<&'a str>,
+}
+
+fn parse_ptx_entries(ptx: &str) -> Vec<PtxEntry<'_>> {
+    let mut entries = Vec::new();
+    let lines: Vec<&str> = ptx.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(rest) = trimmed.strip_prefix(".visible .entry ") {
+            let name = rest.split('(').next().expect("entry name").trim();
+            let mut header_lines = Vec::new();
+            while i < lines.len() && !lines[i].contains('{') {
+                header_lines.push(lines[i]);
+                i += 1;
+            }
+            assert!(i < lines.len(), "entry {name} missing opening brace");
+            let mut depth = 0isize;
+            let mut body_lines = Vec::new();
+            while i < lines.len() {
+                for ch in lines[i].chars() {
+                    if ch == '{' {
+                        depth += 1;
+                    } else if ch == '}' {
+                        depth -= 1;
+                    }
+                }
+                body_lines.push(lines[i]);
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            assert_eq!(depth, 0, "entry {name} unclosed braces");
+            entries.push(PtxEntry {
+                name,
+                header_lines,
+                body_lines,
+            });
+        } else {
+            i += 1;
+        }
+    }
+    entries
+}
+
+fn static_smem_bytes(entry: &PtxEntry<'_>) -> usize {
+    let mut total = 0usize;
+    for line in &entry.body_lines {
+        let trimmed = line.split("//").next().unwrap_or("").trim();
+        if !trimmed.starts_with(".shared ") {
+            continue;
+        }
+        let elem_bytes = if trimmed.contains(".b8 ")
+            || trimmed.contains(".u8 ")
+            || trimmed.contains(".s8 ")
+        {
+            1
+        } else if trimmed.contains(".b16 ")
+            || trimmed.contains(".u16 ")
+            || trimmed.contains(".s16 ")
+            || trimmed.contains(".f16 ")
+            || trimmed.contains(".bf16 ")
+        {
+            2
+        } else if trimmed.contains(".b32 ")
+            || trimmed.contains(".u32 ")
+            || trimmed.contains(".s32 ")
+            || trimmed.contains(".f32 ")
+        {
+            4
+        } else if trimmed.contains(".b64 ")
+            || trimmed.contains(".u64 ")
+            || trimmed.contains(".s64 ")
+            || trimmed.contains(".f64 ")
+        {
+            8
+        } else {
+            panic!("unrecognized .shared element type in {}: {trimmed}", entry.name);
+        };
+        let count = if let Some(lbr) = trimmed.rfind('[') {
+            let rbr = trimmed[lbr..].find(']').expect("closing bracket on .shared");
+            let inner = trimmed[lbr + 1..lbr + rbr].trim();
+            if inner.is_empty() {
+                0
+            } else {
+                inner
+                    .parse::<usize>()
+                    .unwrap_or_else(|e| panic!("bad .shared size in {}: {trimmed} ({e})", entry.name))
+            }
+        } else {
+            1
+        };
+        total += count * elem_bytes;
+    }
+    total
+}
+
+fn parse_maxntid_threads(entry: &PtxEntry<'_>) -> Option<u32> {
+    let line = entry
+        .header_lines
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| l.starts_with(".maxntid "))?;
+    let dims: Vec<u32> = line[".maxntid ".len()..]
+        .split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<u32>()
+                .unwrap_or_else(|e| panic!("bad .maxntid in {}: {line} ({e})", entry.name))
+        })
+        .collect();
+    assert!(!dims.is_empty(), "empty .maxntid in {}", entry.name);
+    Some(dims.into_iter().product())
+}
+
+fn verify_entry_branches(mod_name: &str, target: PtxTarget, entry: &PtxEntry<'_>) {
+    use std::collections::HashSet;
+
+    let mut defined = HashSet::new();
+    for line in &entry.body_lines {
+        let code = line.split("//").next().unwrap_or("").trim();
+        if let Some(lbl) = code.strip_suffix(':')
+            && !lbl.contains(char::is_whitespace)
+            && !lbl.contains('{')
+        {
+            assert!(
+                defined.insert(lbl),
+                "{mod_name}::{} on {target:?} defines duplicate label {lbl}",
+                entry.name
+            );
+        }
+    }
+
+    for (lineno, line) in entry.body_lines.iter().enumerate() {
+        let code = line.split("//").next().unwrap_or("").trim();
+        let instr = if code.starts_with('@') {
+            code.split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("")
+        } else {
+            code
+        };
+        let target_raw = instr
+            .strip_prefix("bra.uni ")
+            .or_else(|| instr.strip_prefix("bra "));
+        if let Some(rest) = target_raw {
+            let lbl = rest.trim_end_matches(';').trim();
+            assert!(
+                defined.contains(lbl),
+                "{mod_name}::{} ({target:?}, body line {lineno}) branches to undefined label {lbl}",
+                entry.name
+            );
+        }
+    }
+}
 
 #[test]
 fn oracle_ptx_modules_validate_across_targets() {
@@ -171,6 +335,39 @@ fn oracle_ptx_modules_validate_across_targets() {
                 !ptx.contains("SOURCE_REF"),
                 "{mod_name} leaked forbidden marker"
             );
+            match target {
+                PtxTarget::Sm80 => {
+                    assert!(
+                        !ptx.contains("griddepcontrol"),
+                        "{mod_name} on Sm80 emitted forbidden griddepcontrol"
+                    );
+                    assert!(
+                        !ptx.contains("cvt.rn.f16x2.e2m1x2"),
+                        "{mod_name} on Sm80 emitted forbidden cvt.rn.f16x2.e2m1x2"
+                    );
+                    assert!(
+                        !ptx.contains("cvt.rn.f16x2.e4m3x2"),
+                        "{mod_name} on Sm80 emitted forbidden cvt.rn.f16x2.e4m3x2"
+                    );
+                }
+                PtxTarget::Sm89 => {
+                    assert!(
+                        !ptx.contains("griddepcontrol"),
+                        "{mod_name} on Sm89 emitted forbidden griddepcontrol"
+                    );
+                    assert!(
+                        !ptx.contains("cvt.rn.f16x2.e2m1x2"),
+                        "{mod_name} on Sm89 emitted forbidden cvt.rn.f16x2.e2m1x2"
+                    );
+                }
+                PtxTarget::Sm90a => {
+                    assert!(
+                        !ptx.contains("cvt.rn.f16x2.e2m1x2"),
+                        "{mod_name} on Sm90a emitted forbidden cvt.rn.f16x2.e2m1x2"
+                    );
+                }
+                PtxTarget::Sm120a => {}
+            }
             if ptx.contains("cvt.rn.f16x2.e4m3x2") {
                 saw_hw_fp8_cvt = true;
             }
@@ -201,17 +398,39 @@ fn oracle_ptx_modules_validate_across_targets() {
             }
             assert_eq!(brace_depth, 0, "{mod_name} unbalanced braces ({brace_depth})");
 
+            let entries = parse_ptx_entries(&ptx);
             let expected_list = EXPECTED_KERNELS
                 .iter()
                 .find(|(name, _)| *name == mod_name)
                 .map(|(_, list)| *list)
                 .expect("expected module entry");
+            assert_eq!(
+                entries.len(),
+                expected_list.len(),
+                "{mod_name} on {target:?} kernel count mismatch"
+            );
             for sym in expected_list {
                 let marker = format!(".visible .entry {sym}(");
                 assert!(
                     ptx.contains(&marker),
                     "{mod_name} on {target:?} missing kernel symbol {sym}"
                 );
+            }
+            for entry in &entries {
+                let smem_b = static_smem_bytes(entry);
+                assert!(
+                    smem_b <= 102_400,
+                    "{mod_name}::{} on {target:?} exceeds 102400 B static SMEM ({smem_b} B)",
+                    entry.name
+                );
+                if let Some(max_threads) = parse_maxntid_threads(entry) {
+                    assert!(
+                        (1..=1024).contains(&max_threads),
+                        "{mod_name}::{} on {target:?} invalid .maxntid {max_threads}",
+                        entry.name
+                    );
+                }
+                verify_entry_branches(mod_name, target, entry);
             }
 
             for (lineno, line) in ptx.lines().enumerate() {
@@ -249,5 +468,141 @@ fn oracle_ptx_modules_validate_across_targets() {
             saw_moe_mma,
             "{target:?} moe module missing mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
         );
+    }
+}
+
+#[test]
+fn oracle_fused_and_logit_kernels_match_contracts() {
+    let expected_contracts: &[(&str, &str, u32, usize, &[(&str, &str)])] = &[
+        (
+            "linear",
+            "linear_splitk_reduce_gr_scatter_norm",
+            256,
+            32,
+            &[
+                (".u64", "part_out"),
+                (".u64", "r"),
+                (".u64", "inj"),
+                (".u64", "hc_norm"),
+                (".u64", "xn"),
+                (".u32", "t_count"),
+                (".u32", "h_dim"),
+                (".u32", "s_streams"),
+                (".u32", "k_splits"),
+                (".u32", "w_stride"),
+                (".f32", "add_one"),
+                (".f32", "eps"),
+            ],
+        ),
+        (
+            "moe",
+            "moe_shared_gr_finalize_norm",
+            256,
+            32,
+            &[
+                (".u64", "r"),
+                (".u64", "y_accum"),
+                (".u64", "shared_y"),
+                (".u64", "shared_scale"),
+                (".u64", "inj"),
+                (".u64", "hc_norm"),
+                (".u64", "xn"),
+                (".u32", "t_count"),
+                (".u32", "h_dim"),
+                (".u32", "s_streams"),
+                (".u32", "top_k"),
+                (".u32", "w_stride"),
+                (".f32", "add_one"),
+                (".f32", "eps"),
+            ],
+        ),
+        (
+            "lm_head_dflash",
+            "lm_head_logits_bf16",
+            128,
+            0,
+            &[
+                (".u64", "h"),
+                (".u64", "w"),
+                (".u64", "out_logits"),
+                (".u32", "t_count"),
+                (".u32", "vocab"),
+                (".u32", "h_dim"),
+            ],
+        ),
+        (
+            "lm_head_dflash",
+            "lm_head_logits_nvfp4",
+            128,
+            0,
+            &[
+                (".u64", "h"),
+                (".u64", "w_packed"),
+                (".u64", "w_scales"),
+                (".f32", "tensor_scale"),
+                (".u64", "out_logits"),
+                (".u32", "t_count"),
+                (".u32", "vocab"),
+                (".u32", "h_dim"),
+            ],
+        ),
+    ];
+
+    for target in [
+        PtxTarget::Sm120a,
+        PtxTarget::Sm90a,
+        PtxTarget::Sm89,
+        PtxTarget::Sm80,
+    ] {
+        let modules = build_all_qwen4_modules(target);
+        for &(mod_name, kernel_name, expected_threads, expected_smem, expected_params) in
+            expected_contracts
+        {
+            let ptx = modules
+                .iter()
+                .find(|(m, _)| *m == mod_name)
+                .map(|(_, p)| p.as_str())
+                .expect("module exists");
+            let entries = parse_ptx_entries(ptx);
+            let entry = entries
+                .iter()
+                .find(|e| e.name == kernel_name)
+                .expect("kernel entry exists");
+            assert_eq!(parse_maxntid_threads(entry), Some(expected_threads));
+            assert_eq!(static_smem_bytes(entry), expected_smem);
+
+            let params: Vec<(&str, &str)> = entry
+                .header_lines
+                .iter()
+                .filter_map(|line| {
+                    let t = line.trim().strip_prefix(".param ")?;
+                    let mut parts = t.trim_end_matches(',').split_whitespace();
+                    Some((parts.next()?, parts.next()?))
+                })
+                .collect();
+            assert_eq!(
+                params, expected_params,
+                "{kernel_name} on {target:?} parameter signature mismatch"
+            );
+
+            let body_joined = entry.body_lines.join("\n");
+            if target.supports_pdl() {
+                assert!(
+                    body_joined.contains("griddepcontrol.wait;")
+                        && body_joined.contains("griddepcontrol.launch_dependents;"),
+                    "{kernel_name} on {target:?} missing PDL intrinsics"
+                );
+            }
+            if kernel_name == "lm_head_logits_nvfp4" {
+                assert_eq!(
+                    body_joined.contains("cvt.rn.f16x2.e2m1x2"),
+                    target.supports_fp4_cvt()
+                );
+                assert_eq!(
+                    body_joined.contains("cvt.rn.f16x2.e4m3x2"),
+                    target.supports_fp8_cvt()
+                );
+            }
+        }
     }
 }
