@@ -11,7 +11,7 @@ use std::path::Path;
 
 pub const RTX5090_SPEC_BW_GB_S: f64 = 1792.0;
 pub const RTX5090_D2D_BW_GB_S: f64 = 1520.0;
-pub const RTX5090_L2_CAP_MB: usize = 48;
+pub const RTX5090_L2_CAP_MB: usize = 96;
 pub const RTX5090_BUDGET_GIB: f64 = 26.0;
 pub const RTX5090_TOTAL_GIB: f64 = 32.0;
 

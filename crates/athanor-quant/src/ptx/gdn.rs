@@ -35,6 +35,7 @@ fn emit_gdn_conv4_silu(k: &mut PtxKernel) {
     k.emit(format!("setp.ge.u32 {p_d}, {d}, {d_tot};"));
     let l_done = k.label("done");
     k.bra_if(p_d, &l_done);
+    k.pdl_wait();
 
     let w_off = k.reg(PtxType::U32);
     k.emit(format!("shl.b32 {w_off}, {d}, 2;"));
@@ -106,6 +107,7 @@ fn emit_gdn_conv4_silu(k: &mut PtxKernel) {
     }
 
     k.emit_label(&l_done);
+    k.pdl_launch_dependents();
     k.ret();
 }
 
@@ -132,6 +134,7 @@ fn emit_gdn_gating(k: &mut PtxKernel) {
     k.emit(format!("setp.ge.u32 {p_done}, {idx}, {n};"));
     let l_done = k.label("done");
     k.bra_if(p_done, &l_done);
+    k.pdl_wait();
 
     let h = k.reg(PtxType::U32);
     k.emit(format!("rem.u32 {h}, {idx}, {v_heads};"));
@@ -167,6 +170,7 @@ fn emit_gdn_gating(k: &mut PtxKernel) {
     k.emit(format!("st.global.f32 [{obp}], {beta_val};"));
 
     k.emit_label(&l_done);
+    k.pdl_launch_dependents();
     k.ret();
 }
 
@@ -273,6 +277,7 @@ fn emit_gdn_recurrent(k: &mut PtxKernel, state_is_fp16: bool) {
     let tq2 = k.reg(PtxType::F32);
     let tq3 = k.reg(PtxType::F32);
     let row_stride = 128 * elem_sz;
+    k.pdl_wait();
     if state_is_fp16 {
         for lg in 0..2u32 {
             let sc_off = lg * 512;
@@ -565,6 +570,7 @@ fn emit_gdn_recurrent(k: &mut PtxKernel, state_is_fp16: bool) {
     }
 
     k.emit_label(&l_done);
+    k.pdl_launch_dependents();
     k.ret();
 }
 
@@ -592,6 +598,7 @@ fn emit_gdn_commit_all_layers(k: &mut PtxKernel) {
     k.emit(format!("setp.ge.u32 {p_done}, {cid}, {total_blocks};"));
     let l_done = k.label("done");
     k.bra_if(p_done, &l_done);
+    k.pdl_wait();
 
     let accept_len = k.reg(PtxType::U32);
     k.emit(format!("ld.global.u32 {accept_len}, [{scb_accept_ptr}];"));
@@ -796,6 +803,7 @@ fn emit_gdn_commit_all_layers(k: &mut PtxKernel) {
     }
 
     k.emit_label(&l_done);
+    k.pdl_launch_dependents();
     k.ret();
 }
 
@@ -824,6 +832,7 @@ fn emit_gdn_out_norm_sigmoid(k: &mut PtxKernel) {
     k.emit(format!("setp.ge.u32 {p_done}, {cid}, {total_rows};"));
     let l_done = k.label("done");
     k.bra_if(p_done, &l_done);
+    k.pdl_wait();
 
     let idx = k.reg(PtxType::U32);
     k.emit(format!("mad.lo.u32 {idx}, {cid}, 128, {tid};"));
@@ -887,5 +896,6 @@ fn emit_gdn_out_norm_sigmoid(k: &mut PtxKernel) {
     k.emit(format!("st.global.b16 [{op}], {bf};"));
 
     k.emit_label(&l_done);
+    k.pdl_launch_dependents();
     k.ret();
 }

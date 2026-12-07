@@ -100,6 +100,10 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "hypercone_eval_surviving_nvfp4",
             "lm_head_full_argmax_bf16",
             "lm_head_full_argmax_nvfp4",
+            "lm_head_residual_l2_nvfp4",
+            "lm_head_norm_and_hot_bf16",
+            "lm_head_screen_nvfp4_exact",
+            "lm_head_verify_surviving_bf16",
             "lm_head_unpack_argmax",
             "verify_greedy_and_roll",
             "dflash_capture_tap",
@@ -118,15 +122,22 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
 
 #[test]
 fn oracle_ptx_modules_validate_across_targets() {
-    for target in [PtxTarget::Sm120a, PtxTarget::Sm90a, PtxTarget::Sm80] {
+    for target in [
+        PtxTarget::Sm120a,
+        PtxTarget::Sm90a,
+        PtxTarget::Sm89,
+        PtxTarget::Sm80,
+    ] {
         let modules = build_all_qwen4_modules(target);
         assert_eq!(modules.len(), EXPECTED_KERNELS.len());
 
         let expected_target_str = match target {
             PtxTarget::Sm120a => ".target sm_120a",
             PtxTarget::Sm90a => ".target sm_90a",
+            PtxTarget::Sm89 => ".target sm_89",
             PtxTarget::Sm80 => ".target sm_80",
         };
+        let mut saw_hw_fp8_cvt = false;
 
         for (mod_name, ptx) in modules {
             assert!(ptx.contains(".version "), "{mod_name} missing .version");
@@ -142,6 +153,9 @@ fn oracle_ptx_modules_validate_across_targets() {
                 !ptx.contains("SOURCE_REF"),
                 "{mod_name} leaked forbidden marker"
             );
+            if ptx.contains("cvt.rn.f16x2.e4m3x2") {
+                saw_hw_fp8_cvt = true;
+            }
 
             let mut brace_depth = 0isize;
             for ch in ptx.chars() {
@@ -183,6 +197,12 @@ fn oracle_ptx_modules_validate_across_targets() {
                     "{mod_name}:{lineno} mixes .u16 opcode with .b16 %bh reg: {trimmed}"
                 );
             }
+        }
+        if target.supports_fp8_cvt() {
+            assert!(
+                saw_hw_fp8_cvt,
+                "{target:?} failed to emit hardware cvt.rn.f16x2.e4m3x2"
+            );
         }
     }
 }

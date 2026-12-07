@@ -1,5 +1,5 @@
 use crate::engine::RuntimeError;
-use crate::qwen4::forward::{launch_linear, launch_swiglu};
+use crate::qwen4::forward::{launch_linear, launch_linear_kway_nvfp4, launch_swiglu};
 use crate::qwen4::weights::{QuantLinear, QuantSwiGlu, Qwen4Kernels, Qwen4Weights};
 use athanor_quant::ptx::LinearEpilogue;
 use athanor_quant::{CudaBuffer, CudaDriverContext, CudaStream};
@@ -28,6 +28,7 @@ pub struct DFlash2LayerWeights {
 pub struct DFlash2Module {
     pub target_layer_ids: Vec<usize>,
     pub block_size: usize,
+    pub n_parts: u32,
     pub mask_token_id: u32,
     pub vocab_size: usize,
     pub hidden_size: usize,
@@ -36,6 +37,7 @@ pub struct DFlash2Module {
     pub n_kv: usize,
     pub head_dim: usize,
     pub window: usize,
+    pub is_causal: bool,
     pub group_size: usize,
     pub selector_rank: usize,
     pub selector_top_k: usize,
@@ -91,6 +93,7 @@ impl DFlash2Module {
         n_kv: usize,
         head_dim: usize,
         window: usize,
+        is_causal: bool,
         group_size: usize,
         selector_rank: usize,
         selector_top_k: usize,
@@ -122,10 +125,12 @@ impl DFlash2Module {
         let max_ingest = 16usize.max(block_size);
         let conv_proj_rows = 2 * 2 * (hidden_size / group_size);
         let n_slots = block_size - 1;
+        let n_parts = ((ctx.info.sm_count.max(1) as u32) * 2).clamp(64, 512);
 
         Ok(Self {
             target_layer_ids,
             block_size,
+            n_parts,
             mask_token_id,
             vocab_size,
             hidden_size,
@@ -134,6 +139,7 @@ impl DFlash2Module {
             n_kv,
             head_dim,
             window,
+            is_causal,
             group_size,
             selector_rank,
             selector_top_k,
@@ -164,8 +170,8 @@ impl DFlash2Module {
             mlp_out: ctx.alloc(block_size * hidden_size * 2)?,
             norm_final: ctx.alloc(block_size * hidden_size * 2)?,
             proj_h: ctx.alloc(n_slots * selector_rank * 2)?,
-            part_scores: ctx.alloc(n_slots * (DFLASH_N_PARTS as usize) * 16 * 4)?,
-            part_ids: ctx.alloc(n_slots * (DFLASH_N_PARTS as usize) * 16 * 4)?,
+            part_scores: ctx.alloc(n_slots * (n_parts as usize) * 16 * 4)?,
+            part_ids: ctx.alloc(n_slots * (n_parts as usize) * 16 * 4)?,
             unary_scores: ctx.alloc(n_slots * selector_top_k * 4)?,
             cand_ids: ctx.alloc(n_slots * selector_top_k * 4)?,
             draft_tokens: ctx.alloc(block_size * 4)?,
@@ -247,6 +253,7 @@ impl DFlash2Module {
         w: u64,
         out: u64,
         t_count: usize,
+        pdl: bool,
     ) -> Result<(), RuntimeError> {
         let mut x_p = x;
         let mut w_p = w;
@@ -266,7 +273,7 @@ impl DFlash2Module {
         unsafe {
             kernels
                 .dflash_rmsnorm
-                .launch((t_u, 1, 1), (256, 1, 1), 0, stream, false, &mut params)?;
+                .launch((t_u, 1, 1), (256, 1, 1), 0, stream, pdl, &mut params)?;
         }
         Ok(())
     }
@@ -281,6 +288,8 @@ impl DFlash2Module {
         base: u64,
         out: u64,
         side: u32,
+        add_to_out: u32,
+        pdl: bool,
     ) -> Result<(), RuntimeError> {
         let mut x_p = x;
         let mut d_p = delta;
@@ -290,6 +299,7 @@ impl DFlash2Module {
         let mut h_u = self.hidden_size as u32;
         let mut grp_u = self.group_size as u32;
         let mut side_u = side;
+        let mut add_u = add_to_out;
         let gx = h_u.div_ceil(256);
         let mut params = [
             std::ptr::addr_of_mut!(x_p).cast(),
@@ -300,6 +310,7 @@ impl DFlash2Module {
             std::ptr::addr_of_mut!(h_u).cast(),
             std::ptr::addr_of_mut!(grp_u).cast(),
             std::ptr::addr_of_mut!(side_u).cast(),
+            std::ptr::addr_of_mut!(add_u).cast(),
         ];
         // SAFETY: dflash_grouped_dyn_conv bounds match blk_u x h_u and delta_k[blk_u, 2, 2, h/g].
         unsafe {
@@ -308,13 +319,14 @@ impl DFlash2Module {
                 (256, 1, 1),
                 0,
                 stream,
-                false,
+                pdl,
                 &mut params,
             )?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ingest_context_taps(
         &self,
         stream: &CudaStream,
@@ -323,6 +335,7 @@ impl DFlash2Module {
         t_count: usize,
         scb_pos_ptr: u64,
         start_pos: u32,
+        pdl: bool,
     ) -> Result<(), RuntimeError> {
         if t_count == 0 {
             return Ok(());
@@ -337,7 +350,7 @@ impl DFlash2Module {
             0,
             t_count,
             LinearEpilogue::StoreBf16,
-            false,
+            pdl,
         )?;
         self.launch_rmsnorm(
             stream,
@@ -346,6 +359,7 @@ impl DFlash2Module {
             self.hidden_norm.dev_ptr(),
             self.target_feat.dev_ptr(),
             t_count,
+            pdl,
         )?;
 
         let mut kv_cap_u = DFLASH_KV_CAP as u32;
@@ -357,30 +371,42 @@ impl DFlash2Module {
         let mut scb_p = scb_pos_ptr;
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
-            launch_linear(
+            if !launch_linear_kway_nvfp4(
                 stream,
                 kernels,
-                &layer.k_proj,
+                &[
+                    (&layer.k_proj, self.blk_k_raw.dev_ptr()),
+                    (&layer.v_proj, self.blk_v.dev_ptr()),
+                ],
                 self.target_feat.dev_ptr(),
-                self.blk_k_raw.dev_ptr(),
-                0,
-                0,
                 t_count,
-                LinearEpilogue::StoreBf16,
-                false,
-            )?;
-            launch_linear(
-                stream,
-                kernels,
-                &layer.v_proj,
-                self.target_feat.dev_ptr(),
-                self.blk_v.dev_ptr(),
-                0,
-                0,
-                t_count,
-                LinearEpilogue::StoreBf16,
-                false,
-            )?;
+                pdl,
+            )? {
+                launch_linear(
+                    stream,
+                    kernels,
+                    &layer.k_proj,
+                    self.target_feat.dev_ptr(),
+                    self.blk_k_raw.dev_ptr(),
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                launch_linear(
+                    stream,
+                    kernels,
+                    &layer.v_proj,
+                    self.target_feat.dev_ptr(),
+                    self.blk_v.dev_ptr(),
+                    0,
+                    0,
+                    t_count,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+            }
             let mut k_in_p = self.blk_k_raw.dev_ptr();
             let mut v_in_p = self.blk_v.dev_ptr();
             let mut kn_p = layer.k_norm.dev_ptr();
@@ -409,7 +435,7 @@ impl DFlash2Module {
                     (128, 1, 1),
                     0,
                     stream,
-                    false,
+                    pdl,
                     &mut params,
                 )?;
             }
@@ -417,6 +443,7 @@ impl DFlash2Module {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draft_block(
         &self,
         stream: &CudaStream,
@@ -425,6 +452,7 @@ impl DFlash2Module {
         anchor_buf: &CudaBuffer,
         scb_pos_ptr: u64,
         ctx_len_override: u32,
+        pdl: bool,
     ) -> Result<(), RuntimeError> {
         stream.dtod_copy_async(&self.mask_input_tokens, anchor_buf, 4)?;
 
@@ -464,8 +492,7 @@ impl DFlash2Module {
         let mut w_t_only = 1u32;
         let mut eps_b = self.rms_eps.to_bits();
         let mut attn_sc = 1.0f32 / (self.head_dim as f32).sqrt();
-        let mut total_bh = (self.block_size * self.hidden_size) as u32;
-        let add_gx = total_bh.div_ceil(256);
+        let mut is_causal_u = u32::from(self.is_causal);
 
         for (l_idx, layer) in self.layers.iter().enumerate() {
             self.launch_rmsnorm(
@@ -475,6 +502,7 @@ impl DFlash2Module {
                 layer.input_layernorm.dev_ptr(),
                 self.norm_h.dev_ptr(),
                 self.block_size,
+                pdl,
             )?;
             launch_linear(
                 stream,
@@ -486,7 +514,7 @@ impl DFlash2Module {
                 0,
                 self.block_size,
                 LinearEpilogue::StoreBf16,
-                false,
+                pdl,
             )?;
             self.launch_dyn_conv(
                 stream,
@@ -496,43 +524,58 @@ impl DFlash2Module {
                 layer.attn_conv_base.dev_ptr(),
                 self.prep_h.dev_ptr(),
                 0,
+                0,
+                pdl,
             )?;
-            launch_linear(
+            if !launch_linear_kway_nvfp4(
                 stream,
                 kernels,
-                &layer.q_proj,
+                &[
+                    (&layer.q_proj, self.q.dev_ptr()),
+                    (&layer.k_proj, self.blk_k_raw.dev_ptr()),
+                    (&layer.v_proj, self.blk_v.dev_ptr()),
+                ],
                 self.prep_h.dev_ptr(),
-                self.q.dev_ptr(),
-                0,
-                0,
                 self.block_size,
-                LinearEpilogue::StoreBf16,
-                false,
-            )?;
-            launch_linear(
-                stream,
-                kernels,
-                &layer.k_proj,
-                self.prep_h.dev_ptr(),
-                self.blk_k_raw.dev_ptr(),
-                0,
-                0,
-                self.block_size,
-                LinearEpilogue::StoreBf16,
-                false,
-            )?;
-            launch_linear(
-                stream,
-                kernels,
-                &layer.v_proj,
-                self.prep_h.dev_ptr(),
-                self.blk_v.dev_ptr(),
-                0,
-                0,
-                self.block_size,
-                LinearEpilogue::StoreBf16,
-                false,
-            )?;
+                pdl,
+            )? {
+                launch_linear(
+                    stream,
+                    kernels,
+                    &layer.q_proj,
+                    self.prep_h.dev_ptr(),
+                    self.q.dev_ptr(),
+                    0,
+                    0,
+                    self.block_size,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                launch_linear(
+                    stream,
+                    kernels,
+                    &layer.k_proj,
+                    self.prep_h.dev_ptr(),
+                    self.blk_k_raw.dev_ptr(),
+                    0,
+                    0,
+                    self.block_size,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+                launch_linear(
+                    stream,
+                    kernels,
+                    &layer.v_proj,
+                    self.prep_h.dev_ptr(),
+                    self.blk_v.dev_ptr(),
+                    0,
+                    0,
+                    self.block_size,
+                    LinearEpilogue::StoreBf16,
+                    pdl,
+                )?;
+            }
 
             let mut k_in_p = self.blk_k_raw.dev_ptr();
             let mut v_in_p = self.blk_v.dev_ptr();
@@ -561,7 +604,7 @@ impl DFlash2Module {
                     (128, 1, 1),
                     0,
                     stream,
-                    false,
+                    pdl,
                     &mut kv_params,
                 )?;
             }
@@ -587,17 +630,18 @@ impl DFlash2Module {
                 std::ptr::addr_of_mut!(n_q_u).cast(),
                 std::ptr::addr_of_mut!(n_kv_u).cast(),
                 std::ptr::addr_of_mut!(win_u).cast(),
+                std::ptr::addr_of_mut!(is_causal_u).cast(),
                 std::ptr::addr_of_mut!(eps_b).cast(),
                 std::ptr::addr_of_mut!(attn_sc).cast(),
             ];
-            // SAFETY: dflash_rope_swa_attn attends context window + non-causal block into attn_out.
+            // SAFETY: dflash_rope_swa_attn attends context window + current block into attn_out.
             unsafe {
                 kernels.dflash_rope_swa_attn.launch(
                     (n_q_u, blk_u, 1),
-                    (128, 1, 1),
+                    (32, 1, 1),
                     0,
                     stream,
-                    false,
+                    pdl,
                     &mut attn_params,
                 )?;
             }
@@ -612,7 +656,7 @@ impl DFlash2Module {
                 0,
                 self.block_size,
                 LinearEpilogue::StoreBf16,
-                false,
+                pdl,
             )?;
             self.launch_dyn_conv(
                 stream,
@@ -620,27 +664,11 @@ impl DFlash2Module {
                 self.o_out.dev_ptr(),
                 self.delta_k.dev_ptr(),
                 layer.attn_conv_base.dev_ptr(),
-                self.residual_tmp.dev_ptr(),
+                self.blk_h.dev_ptr(),
                 1,
+                1,
+                pdl,
             )?;
-            let mut blk_h_p = self.blk_h.dev_ptr();
-            let mut res_p = self.residual_tmp.dev_ptr();
-            let mut add_params = [
-                std::ptr::addr_of_mut!(blk_h_p).cast(),
-                std::ptr::addr_of_mut!(res_p).cast(),
-                std::ptr::addr_of_mut!(total_bh).cast(),
-            ];
-            // SAFETY: blk_h and residual_tmp both span total_bh BF16 elements.
-            unsafe {
-                kernels.dflash_add_bf16.launch(
-                    (add_gx, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    false,
-                    &mut add_params,
-                )?;
-            }
 
             self.launch_rmsnorm(
                 stream,
@@ -649,6 +677,7 @@ impl DFlash2Module {
                 layer.post_attention_layernorm.dev_ptr(),
                 self.norm_h.dev_ptr(),
                 self.block_size,
+                pdl,
             )?;
             launch_linear(
                 stream,
@@ -660,7 +689,7 @@ impl DFlash2Module {
                 0,
                 self.block_size,
                 LinearEpilogue::StoreBf16,
-                false,
+                pdl,
             )?;
             self.launch_dyn_conv(
                 stream,
@@ -670,6 +699,8 @@ impl DFlash2Module {
                 layer.mlp_conv_base.dev_ptr(),
                 self.prep_h.dev_ptr(),
                 0,
+                0,
+                pdl,
             )?;
             launch_swiglu(
                 stream,
@@ -678,7 +709,7 @@ impl DFlash2Module {
                 self.prep_h.dev_ptr(),
                 self.mlp_mid.dev_ptr(),
                 self.block_size,
-                false,
+                pdl,
             )?;
             launch_linear(
                 stream,
@@ -690,7 +721,7 @@ impl DFlash2Module {
                 0,
                 self.block_size,
                 LinearEpilogue::StoreBf16,
-                false,
+                pdl,
             )?;
             self.launch_dyn_conv(
                 stream,
@@ -698,20 +729,11 @@ impl DFlash2Module {
                 self.mlp_out.dev_ptr(),
                 self.delta_k.dev_ptr(),
                 layer.mlp_conv_base.dev_ptr(),
-                self.residual_tmp.dev_ptr(),
+                self.blk_h.dev_ptr(),
                 1,
+                1,
+                pdl,
             )?;
-            // SAFETY: blk_h and residual_tmp both span total_bh BF16 elements.
-            unsafe {
-                kernels.dflash_add_bf16.launch(
-                    (add_gx, 1, 1),
-                    (256, 1, 1),
-                    0,
-                    stream,
-                    false,
-                    &mut add_params,
-                )?;
-            }
         }
 
         self.launch_rmsnorm(
@@ -721,6 +743,7 @@ impl DFlash2Module {
             self.final_norm.dev_ptr(),
             self.norm_final.dev_ptr(),
             self.block_size,
+            pdl,
         )?;
 
         let mut slots_p = self.norm_final.slice_ptr(self.hidden_size * 2);
@@ -728,10 +751,10 @@ impl DFlash2Module {
         let mut pi_p = self.part_ids.dev_ptr();
         let mut n_slots_u = (self.block_size - 1) as u32;
         let mut vocab_u = self.vocab_size as u32;
-        let mut n_parts_u = DFLASH_N_PARTS;
+        let mut n_parts_u = self.n_parts;
         let gy_stage1 = n_slots_u.div_ceil(8);
         let stage1_smem = (4096 + 8 * self.hidden_size * 2) as u32;
-        match &weights.lm_head {
+        match weights.lm_head_nvfp4_shadow.as_ref().unwrap_or(&weights.lm_head) {
             QuantLinear::Bf16 { w, .. } => {
                 let mut lmw_p = w.dev_ptr();
                 let mut s1_params = [
@@ -784,7 +807,7 @@ impl DFlash2Module {
                         (128, 1, 1),
                         stage1_smem,
                         stream,
-                        false,
+                        pdl,
                         &mut s1_params,
                     )?;
                 }
@@ -812,10 +835,10 @@ impl DFlash2Module {
         unsafe {
             kernels.dflash_top16_reduce.launch(
                 (n_slots_u, 1, 1),
-                (32, 1, 1),
+                (256, 1, 1),
                 0,
                 stream,
-                false,
+                pdl,
                 &mut red_params,
             )?;
         }
@@ -830,7 +853,7 @@ impl DFlash2Module {
             0,
             n_slots_u as usize,
             LinearEpilogue::StoreBf16,
-            false,
+            pdl,
         )?;
 
         let mut ph_p = self.proj_h.dev_ptr();
@@ -860,7 +883,7 @@ impl DFlash2Module {
                 (256, 1, 1),
                 0,
                 stream,
-                false,
+                pdl,
                 &mut sel_params,
             )?;
         }

@@ -128,7 +128,7 @@ impl Default for Qwen4Options {
             dflash_tap_scale: 0.25,
             ple_host: true,
             ple_post_mlp: false,
-            l2_cap_mb: 48,
+            l2_cap_mb: 96,
             hot_vocab_size: QWEN4_DEFAULT_HOT_VOCAB,
             hypercone_count: QWEN4_DEFAULT_CONES,
             norm_topk_prob: true,

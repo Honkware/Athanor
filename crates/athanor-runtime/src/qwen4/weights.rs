@@ -87,6 +87,10 @@ pub struct Qwen4Kernels {
     pub hypercone_eval_surviving_nvfp4: CudaFunction,
     pub lm_head_full_argmax_bf16: CudaFunction,
     pub lm_head_full_argmax_nvfp4: CudaFunction,
+    pub lm_head_residual_l2_nvfp4: CudaFunction,
+    pub lm_head_norm_and_hot_bf16: CudaFunction,
+    pub lm_head_screen_nvfp4_exact: CudaFunction,
+    pub lm_head_verify_surviving_bf16: CudaFunction,
     pub lm_head_unpack_argmax: CudaFunction,
     pub verify_greedy_and_roll: CudaFunction,
     pub dflash_capture_tap: CudaFunction,
@@ -143,6 +147,10 @@ impl Qwen4Kernels {
         lm_head_full_argmax_bf16.set_max_dynamic_smem_bytes(49152)?;
         let lm_head_full_argmax_nvfp4 = m_df.function("lm_head_full_argmax_nvfp4")?;
         lm_head_full_argmax_nvfp4.set_max_dynamic_smem_bytes(49152)?;
+        let lm_head_norm_and_hot_bf16 = m_df.function("lm_head_norm_and_hot_bf16")?;
+        lm_head_norm_and_hot_bf16.set_max_dynamic_smem_bytes(49152)?;
+        let lm_head_screen_nvfp4_exact = m_df.function("lm_head_screen_nvfp4_exact")?;
+        lm_head_screen_nvfp4_exact.set_max_dynamic_smem_bytes(49152)?;
 
         let out = Self {
             reduce_absmax_bf16: m_lin.function("reduce_absmax_bf16")?,
@@ -216,6 +224,10 @@ impl Qwen4Kernels {
             hypercone_eval_surviving_nvfp4: m_df.function("hypercone_eval_surviving_nvfp4")?,
             lm_head_full_argmax_bf16,
             lm_head_full_argmax_nvfp4,
+            lm_head_residual_l2_nvfp4: m_df.function("lm_head_residual_l2_nvfp4")?,
+            lm_head_norm_and_hot_bf16,
+            lm_head_screen_nvfp4_exact,
+            lm_head_verify_surviving_bf16: m_df.function("lm_head_verify_surviving_bf16")?,
             lm_head_unpack_argmax: m_df.function("lm_head_unpack_argmax")?,
             verify_greedy_and_roll: m_df.function("verify_greedy_and_roll")?,
             dflash_capture_tap: m_df.function("dflash_capture_tap")?,
@@ -418,6 +430,8 @@ pub struct HyperConeGpu {
 pub struct Qwen4Weights {
     pub embed_tokens: CudaBuffer,
     pub lm_head: QuantLinear,
+    pub lm_head_nvfp4_shadow: Option<QuantLinear>,
+    pub lm_head_residual_l2: Option<CudaBuffer>,
     pub final_mixer: GrMixerWeights,
     pub layers: Vec<Qwen4LayerWeights>,
     pub qsa_rope_inv_freq: CudaBuffer,
@@ -1031,6 +1045,62 @@ pub fn load_qwen4_and_dflash(
         dims.hidden_size,
         lm_mode,
     )?;
+    let lm_head_nvfp4_shadow = if matches!(lm_head, QuantLinear::Bf16 { .. }) {
+        Some(quantize_bf16_matrix_gpu(
+            ctx,
+            stream,
+            kernels,
+            &mut scratch,
+            &lm_bf16,
+            dims.vocab_size,
+            dims.hidden_size,
+            DenseQuantMode::Nvfp4NoHad,
+        )?)
+    } else {
+        None
+    };
+    let lm_head_residual_l2 = match (&lm_head, &lm_head_nvfp4_shadow) {
+        (
+            QuantLinear::Bf16 { w, .. },
+            Some(QuantLinear::Nvfp4 {
+                packed,
+                scales,
+                scale2,
+                ..
+            }),
+        ) => {
+            let r_buf = ctx.alloc(dims.vocab_size * 4)?;
+            let mut lmw_p = w.dev_ptr();
+            let mut lmp_p = packed.dev_ptr();
+            let mut lms_p = scales.dev_ptr();
+            let mut lm2_p = scale2.dev_ptr();
+            let mut out_r_p = r_buf.dev_ptr();
+            let mut v_u = dims.vocab_size as u32;
+            let mut h_u = dims.hidden_size as u32;
+            let mut params = [
+                std::ptr::addr_of_mut!(lmw_p).cast(),
+                std::ptr::addr_of_mut!(lmp_p).cast(),
+                std::ptr::addr_of_mut!(lms_p).cast(),
+                std::ptr::addr_of_mut!(lm2_p).cast(),
+                std::ptr::addr_of_mut!(out_r_p).cast(),
+                std::ptr::addr_of_mut!(v_u).cast(),
+                std::ptr::addr_of_mut!(h_u).cast(),
+            ];
+            // SAFETY: r_buf holds vocab_size f32 residual norms and lm_head matrices match dims.
+            unsafe {
+                kernels.lm_head_residual_l2_nvfp4.launch(
+                    (v_u.div_ceil(4), 1, 1),
+                    (128, 1, 1),
+                    0,
+                    stream,
+                    false,
+                    &mut params,
+                )?;
+            }
+            Some(r_buf)
+        }
+        _ => None,
+    };
 
     // Build HyperCone pruning bounds matched lazily row-by-row to quantized or BF16 LM head weights.
     let mandatory_ids: Vec<u32> = (248044..=248077).collect();
@@ -1459,6 +1529,8 @@ pub fn load_qwen4_and_dflash(
         Qwen4Weights {
             embed_tokens,
             lm_head,
+            lm_head_nvfp4_shadow,
+            lm_head_residual_l2,
             final_mixer,
             layers,
             qsa_rope_inv_freq,
@@ -1495,6 +1567,10 @@ fn load_dflash_if_present(
     let n_kv = cfg_v["num_key_value_heads"].as_u64().unwrap_or(2) as usize;
     let head_dim = cfg_v["head_dim"].as_u64().unwrap_or(128) as usize;
     let window = cfg_v["sliding_window"].as_u64().unwrap_or(2048) as usize;
+    let is_causal = cfg_v["is_causal"]
+        .as_bool()
+        .or_else(|| df_cfg["is_causal"].as_bool())
+        .unwrap_or(true);
     let rms_eps = cfg_v["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
     let rope_theta = cfg_v["rope_theta"].as_f64().unwrap_or(1e7) as f32;
     let block_size = opts
@@ -1697,6 +1773,7 @@ fn load_dflash_if_present(
         n_kv,
         head_dim,
         window,
+        is_causal,
         group_size,
         selector_rank,
         selector_top_k,

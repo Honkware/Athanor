@@ -229,7 +229,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
             kernels
                 .linear_nvfp4_f32
                 .launch(
-                    (n_u.div_ceil(4), t_u.div_ceil(8), 1),
+                    (n_u.div_ceil(8), t_u.div_ceil(8), 1),
                     (128, 1, 1),
                     0,
                     &stream,
@@ -366,7 +366,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
             s2_arr[i] = scale2.dev_ptr();
             n_arr[i] = *rn;
             a1 += (*rn).div_ceil(8);
-            a8 += (*rn).div_ceil(4);
+            a8 += (*rn).div_ceil(8);
             e_t1[i] = a1;
             e_tm[i] = a8;
             o_sep_t1[i] = y_sep_t1.slice_ptr(s_offs[i] * 2);
@@ -422,7 +422,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
                 kernels
                     .linear_nvfp4_bf16
                     .launch(
-                        (sn.div_ceil(4), t_u.div_ceil(8), 1),
+                        (sn.div_ceil(8), t_u.div_ceil(8), 1),
                         (128, 1, 1),
                         0,
                         &stream,
@@ -612,7 +612,7 @@ fn cell_linear_nvfp4() -> Result<(), String> {
         kernels
             .linear_nvfp4_f32
             .launch(
-                (cn_u.div_ceil(4), 1, 1),
+                (cn_u.div_ceil(8), 1, 1),
                 (128, 1, 1),
                 0,
                 &stream,
@@ -755,12 +755,12 @@ fn cell_gr_ple() -> Result<(), String> {
         addr_of_mut!(lr_u).cast(),
         addr_of_mut!(s_u).cast(),
     ];
-    // SAFETY: gr_down_silu_inject_batch launches 8 warps/row across [0..lowrank + s_streams).
+    // SAFETY: gr_down_silu_inject_batch launches 8 warps/row across (row, t) for [0..lowrank + s_streams).
     unsafe {
         kernels
             .gr_down_silu_inject_batch
             .launch(
-                (lr_u + s_u, t_u.div_ceil(8), 1),
+                (lr_u + s_u, t_u, 1),
                 (256, 1, 1),
                 0,
                 &stream,
@@ -787,7 +787,7 @@ fn cell_gr_ple() -> Result<(), String> {
         kernels
             .gr_up_mix_reduce_batch
             .launch(
-                (h_u.div_ceil(4), t_u.div_ceil(8), 1),
+                (h_u.div_ceil(8), t_u.div_ceil(8), 1),
                 (128, 1, 1),
                 t_u.min(8) * lr_u * 4,
                 &stream,
@@ -2218,14 +2218,14 @@ fn cell_moe_dedup() -> Result<(), String> {
         addr_of_mut!(h_u).cast(),
         addr_of_mut!(inter_u).cast(),
     ];
-    // SAFETY: SMEM 8192 B (or h_u*2 MonoSlot) stages K_SLICE=512 f16x2 across active tokens.
+    // SAFETY: SMEM 16384 B (or h_u*2 MonoSlot) stages K_SLICE=1024 f16x2 across active tokens.
     unsafe {
         kernels
             .moe_up_swiglu_nvfp4_dedup
             .launch(
                 (inter_u.div_ceil(4), max_u, 1),
                 (128, 1, 1),
-                8192.max(h_u * 2),
+                16384.max(h_u * 2),
                 &stream,
                 false,
                 &mut up_p,
@@ -2253,14 +2253,14 @@ fn cell_moe_dedup() -> Result<(), String> {
         addr_of_mut!(inter_u).cast(),
         addr_of_mut!(tk_u).cast(),
     ];
-    // SAFETY: SMEM 8192 B stages the T_CHUNK=8 intermediate SwiGLU slice cleanly.
+    // SAFETY: SMEM 8192 B (or inter_u*2 MonoSlot) stages the intermediate SwiGLU slice across 8 rows/CTA.
     unsafe {
         kernels
             .moe_down_combine_nvfp4_dedup
             .launch(
                 (h_u.div_ceil(8), max_u, 1),
                 (128, 1, 1),
-                8192,
+                8192.max(inter_u * 2),
                 &stream,
                 false,
                 &mut dn_p,
@@ -2558,6 +2558,203 @@ fn cell_hypercone_exact() -> Result<(), String> {
     if avg_surv_frac >= 0.5 {
         return Err(format!("HyperCone pruning insufficient: {avg_surv_frac:.3}"));
     }
+
+    // Verify batched T=8 Tensor Core Cauchy-Schwarz BF16 screener: residual L2, peaked, near-tie, and forced overflow.
+    let mut g_scratch = GpuQuantScratch::new(&ctx, vocab_size * h_dim).map_err(|e| e.to_string())?;
+    let shadow = quantize_bf16_matrix_gpu(
+        &ctx,
+        &stream,
+        &kernels,
+        &mut g_scratch,
+        &lm_bf16,
+        vocab_size,
+        h_dim,
+        DenseQuantMode::Nvfp4NoHad,
+    )
+    .map_err(|e| e.to_string())?;
+    let QuantLinear::Nvfp4 {
+        packed: sh_p,
+        scales: sh_s,
+        scale2: sh_s2,
+        ..
+    } = shadow
+    else {
+        return Err("expected Nvfp4NoHad shadow".into());
+    };
+    let res_dev = alloc_dev_bytes(&ctx, &stream, vocab_size * 4)?;
+    let mut shp = sh_p.dev_ptr();
+    let mut shs = sh_s.dev_ptr();
+    let mut sh2 = sh_s2.dev_ptr();
+    let mut rp = res_dev.dev_ptr();
+    let mut res_p = [
+        addr_of_mut!(lmp).cast(),
+        addr_of_mut!(shp).cast(),
+        addr_of_mut!(shs).cast(),
+        addr_of_mut!(sh2).cast(),
+        addr_of_mut!(rp).cast(),
+        addr_of_mut!(v_u).cast(),
+        addr_of_mut!(h_u).cast(),
+    ];
+    let surv_ids_dev = alloc_dev_bytes(&ctx, &stream, 8 * 8192 * 4)?;
+    let best_cs_dev = alloc_dev_bytes(&ctx, &stream, 8 * 8)?;
+    let out_cs_dev = alloc_dev_bytes(&ctx, &stream, 8 * 4)?;
+    let mut t8_u = 8u32;
+    let mut bp_cs = best_cs_dev.dev_ptr();
+    let mut ocp = out_cs_dev.dev_ptr();
+    let mut sid_cs = surv_ids_dev.dev_ptr();
+    // SAFETY: Buffers sized for vocab_size residual_l2 and T=8 screened verification.
+    unsafe {
+        kernels
+            .lm_head_residual_l2_nvfp4
+            .launch((v_u.div_ceil(4), 1, 1), (128, 1, 1), 0, &stream, false, &mut res_p)
+            .map_err(|e| e.to_string())?;
+    }
+
+    for &(case_name, max_surv_val) in &[("peaked_t8", 8192u32), ("overflow_t8", 4u32)] {
+        let mut init_cs = [
+            addr_of_mut!(bp_cs).cast(),
+            addr_of_mut!(scnt_p).cast(),
+            addr_of_mut!(t8_u).cast(),
+        ];
+        let mut nh_p = [
+            addr_of_mut!(hp).cast(),
+            addr_of_mut!(lmp).cast(),
+            addr_of_mut!(hotp).cast(),
+            addr_of_mut!(hnp).cast(),
+            addr_of_mut!(bp_cs).cast(),
+            addr_of_mut!(t8_u).cast(),
+            addr_of_mut!(n_hot_u).cast(),
+            addr_of_mut!(h_u).cast(),
+        ];
+        let mut max_s_u = max_surv_val;
+        let mut scr_cs = [
+            addr_of_mut!(hp).cast(),
+            addr_of_mut!(hnp).cast(),
+            addr_of_mut!(shp).cast(),
+            addr_of_mut!(shs).cast(),
+            addr_of_mut!(sh2).cast(),
+            addr_of_mut!(rp).cast(),
+            addr_of_mut!(bp_cs).cast(),
+            addr_of_mut!(sid_cs).cast(),
+            addr_of_mut!(scnt_p).cast(),
+            addr_of_mut!(t8_u).cast(),
+            addr_of_mut!(v_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(max_s_u).cast(),
+        ];
+        let mut ver_cs = [
+            addr_of_mut!(hp).cast(),
+            addr_of_mut!(lmp).cast(),
+            addr_of_mut!(sid_cs).cast(),
+            addr_of_mut!(scnt_p).cast(),
+            addr_of_mut!(bp_cs).cast(),
+            addr_of_mut!(t8_u).cast(),
+            addr_of_mut!(v_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(max_s_u).cast(),
+        ];
+        let mut up_cs = [
+            addr_of_mut!(bp_cs).cast(),
+            addr_of_mut!(ocp).cast(),
+            addr_of_mut!(t8_u).cast(),
+        ];
+        // SAFETY: Screened MMA T=8 kernel sequence matches buffer capacities and SMEM budgets.
+        unsafe {
+            kernels
+                .hypercone_init_best
+                .launch((1, 1, 1), (64, 1, 1), 0, &stream, false, &mut init_cs)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .lm_head_norm_and_hot_bf16
+                .launch((64, 1, 1), (128, 1, 1), 8 * h_u * 2, &stream, false, &mut nh_p)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .lm_head_screen_nvfp4_exact
+                .launch((64, 1, 1), (128, 1, 1), 8 * h_u * 2, &stream, false, &mut scr_cs)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .lm_head_verify_surviving_bf16
+                .launch((64, t8_u, 1), (128, 1, 1), 0, &stream, false, &mut ver_cs)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .lm_head_unpack_argmax
+                .launch((1, 1, 1), (64, 1, 1), 0, &stream, false, &mut up_cs)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut tok_cs = vec![0u32; 8];
+        out_cs_dev.dtoh_async(&mut tok_cs, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+        if tok_cs[..] != tok_full[..8] {
+            return Err(format!("Cauchy-Schwarz ({case_name}) != full: {tok_cs:?} vs {:?}", &tok_full[..8]));
+        }
+    }
+
+    // Near-tie verification: clone winning row 200 to row 201 and nudge one dim slightly above row 200.
+    let mut lm_tie = lm_bf16.clone();
+    for d in 0..h_dim {
+        lm_tie[201 * h_dim + d] = lm_tie[200 * h_dim + d];
+    }
+    let mut h_tie = vec![0u16; h_dim];
+    for d in 0..h_dim {
+        h_tie[d] = lm_tie[200 * h_dim + d];
+    }
+    let nudge = bf16_bits_to_f32(lm_tie[201 * h_dim]) + 0.02f32.copysign(bf16_bits_to_f32(h_tie[0]));
+    lm_tie[201 * h_dim] = f32_to_bf16_bits(nudge);
+    let cpu_best_tie = (0..vocab_size)
+        .map(|r| {
+            let dot: f64 = (0..h_dim)
+                .map(|d| (bf16_bits_to_f32(lm_tie[r * h_dim + d]) as f64) * (bf16_bits_to_f32(h_tie[d]) as f64))
+                .sum();
+            (r as u32, dot)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .expect("non-empty")
+        .0;
+
+    let lmt_dev = upload_slice(&ctx, &stream, &lm_tie).map_err(|e| e.to_string())?;
+    let ht_dev = upload_slice(&ctx, &stream, &h_tie).map_err(|e| e.to_string())?;
+    let sht = quantize_bf16_matrix_gpu(
+        &ctx,
+        &stream,
+        &kernels,
+        &mut g_scratch,
+        &lm_tie,
+        vocab_size,
+        h_dim,
+        DenseQuantMode::Nvfp4NoHad,
+    )
+    .map_err(|e| e.to_string())?;
+    let QuantLinear::Nvfp4 { packed: stp, scales: sts, scale2: st2, .. } = sht else {
+        return Err("expected tie shadow".into());
+    };
+    let mut t1_u = 1u32;
+    let mut lmtp = lmt_dev.dev_ptr();
+    let mut htp = ht_dev.dev_ptr();
+    let mut stpp = stp.dev_ptr();
+    let mut stsp = sts.dev_ptr();
+    let mut st2p = st2.dev_ptr();
+    let mut max_s_tie = 8192u32;
+    let mut res_t = [addr_of_mut!(lmtp).cast(), addr_of_mut!(stpp).cast(), addr_of_mut!(stsp).cast(), addr_of_mut!(st2p).cast(), addr_of_mut!(rp).cast(), addr_of_mut!(v_u).cast(), addr_of_mut!(h_u).cast()];
+    let mut init_t = [addr_of_mut!(bp_cs).cast(), addr_of_mut!(scnt_p).cast(), addr_of_mut!(t1_u).cast()];
+    let mut nh_t = [addr_of_mut!(htp).cast(), addr_of_mut!(lmtp).cast(), addr_of_mut!(hotp).cast(), addr_of_mut!(hnp).cast(), addr_of_mut!(bp_cs).cast(), addr_of_mut!(t1_u).cast(), addr_of_mut!(n_hot_u).cast(), addr_of_mut!(h_u).cast()];
+    let mut scr_t = [addr_of_mut!(htp).cast(), addr_of_mut!(hnp).cast(), addr_of_mut!(stpp).cast(), addr_of_mut!(stsp).cast(), addr_of_mut!(st2p).cast(), addr_of_mut!(rp).cast(), addr_of_mut!(bp_cs).cast(), addr_of_mut!(sid_cs).cast(), addr_of_mut!(scnt_p).cast(), addr_of_mut!(t1_u).cast(), addr_of_mut!(v_u).cast(), addr_of_mut!(h_u).cast(), addr_of_mut!(max_s_tie).cast()];
+    let mut ver_t = [addr_of_mut!(htp).cast(), addr_of_mut!(lmtp).cast(), addr_of_mut!(sid_cs).cast(), addr_of_mut!(scnt_p).cast(), addr_of_mut!(bp_cs).cast(), addr_of_mut!(t1_u).cast(), addr_of_mut!(v_u).cast(), addr_of_mut!(h_u).cast(), addr_of_mut!(max_s_tie).cast()];
+    let mut up_t = [addr_of_mut!(bp_cs).cast(), addr_of_mut!(ocp).cast(), addr_of_mut!(t1_u).cast()];
+    // SAFETY: Near-tie buffers sized identically to vocab_size x h_dim above.
+    unsafe {
+        kernels.lm_head_residual_l2_nvfp4.launch((v_u.div_ceil(4), 1, 1), (128, 1, 1), 0, &stream, false, &mut res_t).map_err(|e| e.to_string())?;
+        kernels.hypercone_init_best.launch((1, 1, 1), (64, 1, 1), 0, &stream, false, &mut init_t).map_err(|e| e.to_string())?;
+        kernels.lm_head_norm_and_hot_bf16.launch((64, 1, 1), (128, 1, 1), h_u * 2, &stream, false, &mut nh_t).map_err(|e| e.to_string())?;
+        kernels.lm_head_screen_nvfp4_exact.launch((64, 1, 1), (128, 1, 1), 8 * h_u * 2, &stream, false, &mut scr_t).map_err(|e| e.to_string())?;
+        kernels.lm_head_verify_surviving_bf16.launch((64, 1, 1), (128, 1, 1), 0, &stream, false, &mut ver_t).map_err(|e| e.to_string())?;
+        kernels.lm_head_unpack_argmax.launch((1, 1, 1), (64, 1, 1), 0, &stream, false, &mut up_t).map_err(|e| e.to_string())?;
+    }
+    let mut tok_tie = vec![0u32; 1];
+    out_cs_dev.dtoh_async(&mut tok_tie, &stream).map_err(|e| e.to_string())?;
+    stream.sync().map_err(|e| e.to_string())?;
+    if tok_tie[0] != cpu_best_tie {
+        return Err(format!("Cauchy-Schwarz near-tie mismatch: got {} != cpu {cpu_best_tie}", tok_tie[0]));
+    }
     Ok(())
 }
 
@@ -2620,6 +2817,7 @@ fn cell_dflash2_block() -> Result<(), String> {
     let mut cop = conv_out_dev.dev_ptr();
     let mut gs_u = group_size as u32;
     let mut side_zero = 0u32;
+    let mut add_zero = 0u32;
     let mut cv_p = [
         addr_of_mut!(np).cast(),
         addr_of_mut!(dkp).cast(),
@@ -2629,6 +2827,7 @@ fn cell_dflash2_block() -> Result<(), String> {
         addr_of_mut!(h_u).cast(),
         addr_of_mut!(gs_u).cast(),
         addr_of_mut!(side_zero).cast(),
+        addr_of_mut!(add_zero).cast(),
     ];
     // SAFETY: Buffer dimensions match [block_size, h_dim] cleanly.
     unsafe {
@@ -2700,7 +2899,7 @@ fn cell_dflash2_block() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         kernels
             .dflash_top16_reduce
-            .launch((nsl_u, 1, 1), (32, 1, 1), 0, &stream, false, &mut red_p)
+            .launch((nsl_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut red_p)
             .map_err(|e| e.to_string())?;
         kernels
             .dflash_candidate_selector
@@ -2821,5 +3020,237 @@ fn cell_dflash2_block() -> Result<(), String> {
             ));
         }
     }
+
+    // Verify add_to_out=1 in-place residual accumulate (side=1) matches CPU reference.
+    let init_acc = make_bf16_vec(block_size * h_dim, 909, 0.3);
+    let acc_dev = upload_slice(&ctx, &stream, &init_acc).map_err(|e| e.to_string())?;
+    let mut accp = acc_dev.dev_ptr();
+    let mut side_one = 1u32;
+    let mut add_one = 1u32;
+    let mut cv_add_p = [
+        addr_of_mut!(np).cast(),
+        addr_of_mut!(dkp).cast(),
+        addr_of_mut!(bkp).cast(),
+        addr_of_mut!(accp).cast(),
+        addr_of_mut!(blk_u).cast(),
+        addr_of_mut!(h_u).cast(),
+        addr_of_mut!(gs_u).cast(),
+        addr_of_mut!(side_one).cast(),
+        addr_of_mut!(add_one).cast(),
+    ];
+    // SAFETY: Buffers span [block_size, h_dim] BF16 with valid side=1 / add_to_out=1 parameters.
+    unsafe {
+        kernels
+            .dflash_grouped_dyn_conv
+            .launch((h_u.div_ceil(256), blk_u, 1), (256, 1, 1), 0, &stream, false, &mut cv_add_p)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut acc_h = vec![0u16; block_size * h_dim];
+    acc_dev.dtoh_async(&mut acc_h, &stream).map_err(|e| e.to_string())?;
+    stream.sync().map_err(|e| e.to_string())?;
+    for t in 0..block_size {
+        for d in 0..h_dim {
+            let g = d / group_size;
+            let c0 = (bf16_bits_to_f32(base_k[2 * h_dim + d]) as f64)
+                + (bf16_bits_to_f32(delta_k[t * 4 * num_groups + 2 * num_groups + g]) as f64);
+            let c1 = (bf16_bits_to_f32(base_k[3 * h_dim + d]) as f64)
+                + (bf16_bits_to_f32(delta_k[t * 4 * num_groups + 3 * num_groups + g]) as f64);
+            let x0 = norm_cpu[t * h_dim + d];
+            let x1 = if t > 0 { norm_cpu[(t - 1) * h_dim + d] } else { 0.0 };
+            let r = (bf16_bits_to_f32(init_acc[t * h_dim + d]) as f64) + (c0 * x0 + c1 * x1);
+            let got = bf16_bits_to_f32(acc_h[t * h_dim + d]) as f64;
+            if (got - r).abs() > 2e-2 {
+                return Err(format!("dflash_dyn_conv add_to_out=1 err ({t},{d}): {got} vs {r}"));
+            }
+        }
+    }
+
+    // Verify causal vs non-causal DFlash2 SWA masking on block_size=4, ctx_len=2.
+    let swa_blk = 4usize;
+    let swa_ctx = 2usize;
+    let swa_cap = 16usize;
+    let swa_nq = 2usize;
+    let swa_nkv = 1usize;
+    let swa_win = 16usize;
+    let hd = 128usize;
+    let swa_q = make_bf16_vec(swa_blk * swa_nq * hd, 910, 0.4);
+    let swa_kvk = make_bf16_vec(swa_cap * swa_nkv * hd, 911, 0.35);
+    let swa_kvv = make_bf16_vec(swa_cap * swa_nkv * hd, 912, 0.35);
+    let swa_blkk = make_bf16_vec(swa_blk * swa_nkv * hd, 913, 0.35);
+    let mut swa_blkv = make_bf16_vec(swa_blk * swa_nkv * hd, 914, 0.25);
+    // Inject strong distinct future values at block slot t=3 so non-causal leakage shifts t=0 output.
+    for d in 0..hd {
+        swa_blkv[3 * hd + d] = f32_to_bf16_bits(4.0);
+    }
+    let swa_qn = make_f32_vec(hd, 915, 0.5);
+    let swa_rope: Vec<f32> = (0..(hd / 2))
+        .map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / (hd as f32)))
+        .collect();
+
+    let sq_dev = upload_slice(&ctx, &stream, &swa_q).map_err(|e| e.to_string())?;
+    let skk_dev = upload_slice(&ctx, &stream, &swa_kvk).map_err(|e| e.to_string())?;
+    let skv_dev = upload_slice(&ctx, &stream, &swa_kvv).map_err(|e| e.to_string())?;
+    let sbk_dev = upload_slice(&ctx, &stream, &swa_blkk).map_err(|e| e.to_string())?;
+    let sbv_dev = upload_slice(&ctx, &stream, &swa_blkv).map_err(|e| e.to_string())?;
+    let sqn_dev = upload_slice(&ctx, &stream, &swa_qn).map_err(|e| e.to_string())?;
+    let srp_dev = upload_slice(&ctx, &stream, &swa_rope).map_err(|e| e.to_string())?;
+    let out_c_dev = alloc_dev_bytes(&ctx, &stream, swa_blk * swa_nq * hd * 2)?;
+    let out_nc_dev = alloc_dev_bytes(&ctx, &stream, swa_blk * swa_nq * hd * 2)?;
+
+    let mut sqp = sq_dev.dev_ptr();
+    let mut skkp = skk_dev.dev_ptr();
+    let mut skvp = skv_dev.dev_ptr();
+    let mut sbkp = sbk_dev.dev_ptr();
+    let mut sbvp = sbv_dev.dev_ptr();
+    let mut sqnp = sqn_dev.dev_ptr();
+    let mut srpp = srp_dev.dev_ptr();
+    let mut ocp = out_c_dev.dev_ptr();
+    let mut oncp = out_nc_dev.dev_ptr();
+    let mut scb_zero = 0u64;
+    let mut sblk_u = swa_blk as u32;
+    let mut sctx_u = swa_ctx as u32;
+    let mut scap_u = swa_cap as u32;
+    let mut snq_u = swa_nq as u32;
+    let mut snkv_u = swa_nkv as u32;
+    let mut swin_u = swa_win as u32;
+    let mut caus_one = 1u32;
+    let mut caus_zero = 0u32;
+    let mut sc_f = 1.0f32 / (hd as f32).sqrt();
+
+    let mut swa_c_p = [
+        addr_of_mut!(sqp).cast(),
+        addr_of_mut!(skkp).cast(),
+        addr_of_mut!(skvp).cast(),
+        addr_of_mut!(sbkp).cast(),
+        addr_of_mut!(sbvp).cast(),
+        addr_of_mut!(sqnp).cast(),
+        addr_of_mut!(srpp).cast(),
+        addr_of_mut!(ocp).cast(),
+        addr_of_mut!(scb_zero).cast(),
+        addr_of_mut!(sblk_u).cast(),
+        addr_of_mut!(sctx_u).cast(),
+        addr_of_mut!(scap_u).cast(),
+        addr_of_mut!(snq_u).cast(),
+        addr_of_mut!(snkv_u).cast(),
+        addr_of_mut!(swin_u).cast(),
+        addr_of_mut!(caus_one).cast(),
+        addr_of_mut!(eps_b).cast(),
+        addr_of_mut!(sc_f).cast(),
+    ];
+    let mut swa_nc_p = [
+        addr_of_mut!(sqp).cast(),
+        addr_of_mut!(skkp).cast(),
+        addr_of_mut!(skvp).cast(),
+        addr_of_mut!(sbkp).cast(),
+        addr_of_mut!(sbvp).cast(),
+        addr_of_mut!(sqnp).cast(),
+        addr_of_mut!(srpp).cast(),
+        addr_of_mut!(oncp).cast(),
+        addr_of_mut!(scb_zero).cast(),
+        addr_of_mut!(sblk_u).cast(),
+        addr_of_mut!(sctx_u).cast(),
+        addr_of_mut!(scap_u).cast(),
+        addr_of_mut!(snq_u).cast(),
+        addr_of_mut!(snkv_u).cast(),
+        addr_of_mut!(swin_u).cast(),
+        addr_of_mut!(caus_zero).cast(),
+        addr_of_mut!(eps_b).cast(),
+        addr_of_mut!(sc_f).cast(),
+    ];
+    // SAFETY: SWA buffers match [swa_blk, swa_nq/swa_nkv, 128] cleanly.
+    unsafe {
+        kernels
+            .dflash_rope_swa_attn
+            .launch((snq_u, sblk_u, 1), (32, 1, 1), 0, &stream, false, &mut swa_c_p)
+            .map_err(|e| e.to_string())?;
+        kernels
+            .dflash_rope_swa_attn
+            .launch((snq_u, sblk_u, 1), (32, 1, 1), 0, &stream, false, &mut swa_nc_p)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut out_c_h = vec![0u16; swa_blk * swa_nq * hd];
+    let mut out_nc_h = vec![0u16; swa_blk * swa_nq * hd];
+    out_c_dev.dtoh_async(&mut out_c_h, &stream).map_err(|e| e.to_string())?;
+    out_nc_dev.dtoh_async(&mut out_nc_h, &stream).map_err(|e| e.to_string())?;
+    stream.sync().map_err(|e| e.to_string())?;
+
+    for t in 0..swa_blk {
+        let pos_q = (swa_ctx + t) as f64;
+        for qh in 0..swa_nq {
+            let base = (t * swa_nq + qh) * hd;
+            let mut sq_sum = 0.0f64;
+            for d in 0..hd {
+                let v = bf16_bits_to_f32(swa_q[base + d]) as f64;
+                sq_sum += v * v;
+            }
+            let inv = 1.0 / ((sq_sum / hd as f64) + eps as f64).sqrt();
+            let mut q_rot = vec![0.0f64; hd];
+            for d in 0..64 {
+                let a = (bf16_bits_to_f32(swa_q[base + d]) as f64) * inv * (swa_qn[d] as f64);
+                let b = (bf16_bits_to_f32(swa_q[base + 64 + d]) as f64)
+                    * inv
+                    * (swa_qn[64 + d] as f64);
+                let ang = pos_q * (swa_rope[d] as f64);
+                let (sn, cs) = ang.sin_cos();
+                q_rot[d] = a * cs - b * sn;
+                q_rot[64 + d] = b * cs + a * sn;
+            }
+            let mut logits = Vec::with_capacity(swa_ctx + t + 1);
+            let mut max_l = f64::NEG_INFINITY;
+            for ck in 0..swa_ctx {
+                let mut dot = 0.0f64;
+                for d in 0..hd {
+                    dot += q_rot[d] * (bf16_bits_to_f32(swa_kvk[ck * hd + d]) as f64);
+                }
+                let l = dot * (sc_f as f64);
+                max_l = max_l.max(l);
+                logits.push((l, false, ck));
+            }
+            for bk in 0..=t {
+                let mut dot = 0.0f64;
+                for d in 0..hd {
+                    dot += q_rot[d] * (bf16_bits_to_f32(swa_blkk[bk * hd + d]) as f64);
+                }
+                let l = dot * (sc_f as f64);
+                max_l = max_l.max(l);
+                logits.push((l, true, bk));
+            }
+            let mut exp_sum = 0.0f64;
+            let mut acc = vec![0.0f64; hd];
+            for &(l, is_blk, kidx) in &logits {
+                let w = (l - max_l).exp();
+                exp_sum += w;
+                let src = if is_blk { &swa_blkv } else { &swa_kvv };
+                for d in 0..hd {
+                    acc[d] += w * (bf16_bits_to_f32(src[kidx * hd + d]) as f64);
+                }
+            }
+            for d in 0..hd {
+                let cpu_v = acc[d] / exp_sum;
+                let gpu_v = bf16_bits_to_f32(out_c_h[base + d]) as f64;
+                if (gpu_v - cpu_v).abs() > 2e-2 {
+                    return Err(format!("dflash_rope_swa_attn causal err ({t},{qh},{d}): {gpu_v} vs {cpu_v}"));
+                }
+            }
+        }
+    }
+    let mut t0_diff = 0.0f32;
+    let mut last_diff = 0.0f32;
+    for qh in 0..swa_nq {
+        for d in 0..hd {
+            let c0 = bf16_bits_to_f32(out_c_h[qh * hd + d]);
+            let nc0 = bf16_bits_to_f32(out_nc_h[qh * hd + d]);
+            t0_diff = t0_diff.max((c0 - nc0).abs());
+            let cl = bf16_bits_to_f32(out_c_h[((swa_blk - 1) * swa_nq + qh) * hd + d]);
+            let ncl = bf16_bits_to_f32(out_nc_h[((swa_blk - 1) * swa_nq + qh) * hd + d]);
+            last_diff = last_diff.max((cl - ncl).abs());
+        }
+    }
+    if t0_diff <= 1e-2 || last_diff > 1e-5 {
+        return Err(format!(
+            "dflash_rope_swa_attn causal gate check failed: t0_diff={t0_diff} last_diff={last_diff}"
+        ));
+    }
+
     Ok(())
 }

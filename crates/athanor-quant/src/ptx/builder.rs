@@ -4,6 +4,7 @@ use std::fmt::{self, Write};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PtxTarget {
     Sm80,
+    Sm89,
     Sm90a,
     Sm120a,
 }
@@ -14,6 +15,8 @@ impl PtxTarget {
             Self::Sm120a
         } else if info.cc_major == 9 {
             Self::Sm90a
+        } else if info.cc_major == 8 && info.cc_minor >= 9 {
+            Self::Sm89
         } else {
             Self::Sm80
         }
@@ -22,6 +25,7 @@ impl PtxTarget {
     pub const fn version_str(self) -> &'static str {
         match self {
             Self::Sm80 => "8.0",
+            Self::Sm89 => "8.1",
             Self::Sm90a => "8.5",
             Self::Sm120a => "8.7",
         }
@@ -30,13 +34,14 @@ impl PtxTarget {
     pub const fn target_str(self) -> &'static str {
         match self {
             Self::Sm80 => "sm_80",
+            Self::Sm89 => "sm_89",
             Self::Sm90a => "sm_90a",
             Self::Sm120a => "sm_120a",
         }
     }
 
     pub const fn supports_fp8_cvt(self) -> bool {
-        matches!(self, Self::Sm90a | Self::Sm120a)
+        matches!(self, Self::Sm89 | Self::Sm90a | Self::Sm120a)
     }
 
     pub const fn supports_fp4_cvt(self) -> bool {
@@ -581,6 +586,21 @@ impl PtxKernel {
         f_out
     }
 
+    pub fn e4m3x2_u16_to_f32_pair(&mut self, sc_u16: PtxReg) -> (PtxReg, PtxReg) {
+        if self.target.supports_fp8_cvt() {
+            let b16 = self.reg(PtxType::B16);
+            let h2 = self.reg(PtxType::B32);
+            self.emit(format!("mov.b16 {b16}, {sc_u16};"));
+            self.emit(format!("cvt.rn.f16x2.e4m3x2 {h2}, {b16};"));
+            return self.f16x2_to_f32_pair(h2);
+        }
+        let u32_all = self.reg(PtxType::U32);
+        let u32_hi = self.reg(PtxType::U32);
+        self.emit(format!("cvt.u32.u16 {u32_all}, {sc_u16};"));
+        self.emit(format!("shr.u32 {u32_hi}, {u32_all}, 8;"));
+        (self.e4m3_to_f32_exact(u32_all), self.e4m3_to_f32_exact(u32_hi))
+    }
+
     /// Converts 4 packed E4M3 weights in a `.b32` word into two `.f16x2` (`b32`) registers:
     /// `dst[0]` = `(col0, col1)` and `dst[1]` = `(col2, col3)`.
     pub fn e4m3x4_to_f16x2_pair(&mut self, word_b32: PtxReg) -> [PtxReg; 2] {
@@ -734,6 +754,46 @@ impl PtxKernel {
             out[i] = d_out;
         }
         out
+    }
+
+    pub fn e2m1x2_lo_byte_u32_to_f16x2(&mut self, byte_u32: PtxReg) -> PtxReg {
+        if self.target.supports_fp4_cvt() {
+            let wb = self.reg(PtxType::B32);
+            let b0 = self.reg(PtxType::B8);
+            let b1 = self.reg(PtxType::B8);
+            let b2 = self.reg(PtxType::B8);
+            let b3 = self.reg(PtxType::B8);
+            let dst = self.reg(PtxType::B32);
+            self.emit(format!("mov.b32 {wb}, {byte_u32};"));
+            self.emit(format!("mov.b32 {{{b0}, {b1}, {b2}, {b3}}}, {wb};"));
+            self.emit(format!("cvt.rn.f16x2.e2m1x2 {dst}, {b0};"));
+            return dst;
+        }
+        let lut_lo = self.reg(PtxType::B32);
+        let lut_hi = self.reg(PtxType::B32);
+        let mag_b = self.reg(PtxType::U32);
+        let sel_raw = self.reg(PtxType::U32);
+        let sel_u = self.reg(PtxType::U32);
+        let sel_b = self.reg(PtxType::B32);
+        let abs_h2 = self.reg(PtxType::B32);
+        let sgn_b = self.reg(PtxType::U32);
+        let sm_raw = self.reg(PtxType::U32);
+        let sm_u = self.reg(PtxType::U32);
+        let sm_b = self.reg(PtxType::B32);
+        let dst = self.reg(PtxType::B32);
+        self.emit(format!("mov.b32 {lut_lo}, 0x3e3c3800;"));
+        self.emit(format!("mov.b32 {lut_hi}, 0x46444240;"));
+        self.emit(format!("and.b32 {mag_b}, {byte_u32}, 0x77;"));
+        self.emit(format!("mul.lo.u32 {sel_raw}, {mag_b}, 0x110;"));
+        self.emit(format!("and.b32 {sel_u}, {sel_raw}, 0x7070;"));
+        self.emit(format!("mov.b32 {sel_b}, {sel_u};"));
+        self.emit(format!("prmt.b32 {abs_h2}, {lut_lo}, {lut_hi}, {sel_b};"));
+        self.emit(format!("and.b32 {sgn_b}, {byte_u32}, 0x88;"));
+        self.emit(format!("mul.lo.u32 {sm_raw}, {sgn_b}, 0x01001000;"));
+        self.emit(format!("and.b32 {sm_u}, {sm_raw}, 0x80008000;"));
+        self.emit(format!("mov.b32 {sm_b}, {sm_u};"));
+        self.emit(format!("or.b32 {dst}, {abs_h2}, {sm_b};"));
+        dst
     }
 
     /// Quantizes two `f32` scalars `(even_lo, odd_hi)` to 1 E2M1x2 `.b8` register (`even` in low nibble).
@@ -1030,6 +1090,22 @@ impl PtxKernel {
         ));
     }
 
+    pub fn mma_m16n8k16_f16_f32(
+        &mut self,
+        a: [PtxReg; 4],
+        b: [PtxReg; 2],
+        c: [PtxReg; 4],
+        d: [PtxReg; 4],
+    ) {
+        self.emit(format!(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}};",
+            d[0], d[1], d[2], d[3],
+            a[0], a[1], a[2], a[3],
+            b[0], b[1],
+            c[0], c[1], c[2], c[3],
+        ));
+    }
+
     pub fn warp_reduce_max_f32(&mut self, mut acc: PtxReg) -> PtxReg {
         let tmp_a = self.reg(PtxType::B32);
         let tmp_b = self.reg(PtxType::B32);
@@ -1040,6 +1116,41 @@ impl PtxKernel {
             self.emit(format!("mov.b32 {other}, {tmp_b};"));
             let next = self.reg(PtxType::F32);
             self.emit(format!("max.f32 {next}, {acc}, {other};"));
+            acc = next;
+        }
+        acc
+    }
+
+    pub fn warp_reduce_max_u64(&mut self, mut acc: PtxReg) -> PtxReg {
+        let hi32_64 = self.reg(PtxType::U64);
+        let lo = self.reg(PtxType::U32);
+        let hi = self.reg(PtxType::U32);
+        let lo_b = self.reg(PtxType::B32);
+        let hi_b = self.reg(PtxType::B32);
+        let other_lo_b = self.reg(PtxType::B32);
+        let other_hi_b = self.reg(PtxType::B32);
+        let other_lo = self.reg(PtxType::U32);
+        let other_hi = self.reg(PtxType::U32);
+        let lo64 = self.reg(PtxType::U64);
+        let hi64 = self.reg(PtxType::U64);
+        let hi64s = self.reg(PtxType::U64);
+        let other = self.reg(PtxType::U64);
+        for off in [16u32, 8, 4, 2, 1] {
+            self.emit(format!("shr.u64 {hi32_64}, {acc}, 32;"));
+            self.emit(format!("cvt.u32.u64 {lo}, {acc};"));
+            self.emit(format!("cvt.u32.u64 {hi}, {hi32_64};"));
+            self.emit(format!("mov.b32 {lo_b}, {lo};"));
+            self.emit(format!("mov.b32 {hi_b}, {hi};"));
+            self.emit(format!("shfl.sync.bfly.b32 {other_lo_b}, {lo_b}, {off}, 31, -1;"));
+            self.emit(format!("shfl.sync.bfly.b32 {other_hi_b}, {hi_b}, {off}, 31, -1;"));
+            self.emit(format!("mov.b32 {other_lo}, {other_lo_b};"));
+            self.emit(format!("mov.b32 {other_hi}, {other_hi_b};"));
+            self.emit(format!("cvt.u64.u32 {hi64}, {other_hi};"));
+            self.emit(format!("shl.b64 {hi64s}, {hi64}, 32;"));
+            self.emit(format!("cvt.u64.u32 {lo64}, {other_lo};"));
+            self.emit(format!("or.b64 {other}, {hi64s}, {lo64};"));
+            let next = self.reg(PtxType::U64);
+            self.emit(format!("max.u64 {next}, {acc}, {other};"));
             acc = next;
         }
         acc
@@ -1071,6 +1182,32 @@ impl PtxKernel {
         self.emit(format!("cvt.u64.u32 {id64}, {inv_id};"));
         self.emit(format!("or.b64 {packed}, {hi64}, {id64};"));
         packed
+    }
+
+    /// Exact inverse of `pack_score_id_u64`, recovering `(val_f32, id_u32)`.
+    pub fn unpack_score_id_u64(&mut self, packed: PtxReg) -> (PtxReg, PtxReg) {
+        let hi64 = self.reg(PtxType::U64);
+        let inv_id = self.reg(PtxType::U32);
+        let id_u32 = self.reg(PtxType::U32);
+        let key32 = self.reg(PtxType::U32);
+        let msb = self.reg(PtxType::U32);
+        let p_pos = self.reg(PtxType::Pred);
+        let pos_bits = self.reg(PtxType::U32);
+        let neg_bits = self.reg(PtxType::U32);
+        let vb = self.reg(PtxType::U32);
+        let val_f32 = self.reg(PtxType::F32);
+
+        self.emit(format!("shr.u64 {hi64}, {packed}, 32;"));
+        self.emit(format!("cvt.u32.u64 {inv_id}, {packed};"));
+        self.emit(format!("cvt.u32.u64 {key32}, {hi64};"));
+        self.emit(format!("not.b32 {id_u32}, {inv_id};"));
+        self.emit(format!("and.b32 {msb}, {key32}, 0x80000000;"));
+        self.emit(format!("setp.ne.u32 {p_pos}, {msb}, 0;"));
+        self.emit(format!("and.b32 {pos_bits}, {key32}, 0x7fffffff;"));
+        self.emit(format!("not.b32 {neg_bits}, {key32};"));
+        self.emit(format!("selp.u32 {vb}, {pos_bits}, {neg_bits}, {p_pos};"));
+        self.emit(format!("mov.b32 {val_f32}, {vb};"));
+        (val_f32, id_u32)
     }
 
     pub fn finish(self) -> String {
