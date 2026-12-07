@@ -573,6 +573,7 @@ fn oracle_tiny_gguf_and_safetensors_end_to_end_parity() {
         qwen4_hc: None,
         qsa: None,
         ple: None,
+        ..ModelConfig::default()
     };
     let h = 256usize;
     let q_gguf = dir.path.join("quant_256.gguf");
@@ -759,4 +760,183 @@ fn oracle_perfetto_trace_export() {
 
     let standalone = TraceRecorder::new();
     assert_eq!(standalone.event_count(), 0);
+}
+
+fn permute_neox_to_interleaved_head_rows(
+    src_f32: &[f32],
+    rows: usize,
+    cols: usize,
+    head_dim: usize,
+) -> Vec<u8> {
+    let pairs = head_dim / 2;
+    let num_heads = rows / head_dim;
+    let mut dst_f32 = vec![0.0f32; rows * cols];
+    for h in 0..num_heads {
+        let h_off = h * head_dim;
+        for i in 0..pairs {
+            let src0 = (h_off + i) * cols;
+            let src1 = (h_off + pairs + i) * cols;
+            let dst0 = (h_off + 2 * i) * cols;
+            let dst1 = (h_off + 2 * i + 1) * cols;
+            dst_f32[dst0..dst0 + cols].copy_from_slice(&src_f32[src0..src0 + cols]);
+            dst_f32[dst1..dst1 + cols].copy_from_slice(&src_f32[src1..src1 + cols]);
+        }
+    }
+    let mut bytes = Vec::with_capacity(dst_f32.len() * 4);
+    for v in dst_f32 {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn oracle_all_architecture_families_safetensors_and_gguf_parity() {
+    use athanor_quant::checkpoint::TensorSource;
+
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+    let dir = TempDir::new("all_arch_parity");
+
+    let families = [
+        ("qwen3", ModelConfig::tiny_qwen3()),
+        ("mistral", ModelConfig::tiny_mistral()),
+        ("gemma2", ModelConfig::tiny_gemma2()),
+        ("gemma3", ModelConfig::tiny_gemma3()),
+        ("gemma4", ModelConfig::tiny_gemma4()),
+        ("moe", ModelConfig::tiny_moe()),
+    ];
+
+    for (tag, cfg) in &families {
+        let gguf_path = dir.path.join(format!("{tag}.gguf"));
+        let st_dir = dir.path.join(format!("{tag}_st"));
+        write_synthetic_gguf(&gguf_path, cfg, 0xCAFE_5A1E).unwrap();
+        write_synthetic_safetensors_dir(&st_dir, cfg, 0xCAFE_5A1E).unwrap();
+
+        let mut m_gguf = LoadedModel::open_path(&gguf_path, &hw).unwrap();
+        let mut m_st = LoadedModel::open_path(&st_dir, &hw).unwrap();
+
+        let prompt = [1u32, 7, 19, 42, 99];
+        let p_g = m_gguf.prefill(0, &prompt).unwrap();
+        let p_s = m_st.prefill(0, &prompt).unwrap();
+        assert!(p_g.logits.iter().all(|v| v.is_finite()), "{tag} gguf prefill non-finite");
+        assert!(p_s.logits.iter().all(|v| v.is_finite()), "{tag} st prefill non-finite");
+        assert_eq!(p_g.next_token, p_s.next_token, "{tag} prefill token mismatch");
+
+        let mut pre_diff = 0.0f32;
+        for (&a, &b) in p_g.logits.iter().zip(&p_s.logits) {
+            pre_diff = pre_diff.max((a - b).abs());
+        }
+        assert!(pre_diff < 1e-4, "{tag} prefill max_diff={pre_diff}");
+
+        let mut tok_g = p_g.next_token;
+        let mut tok_s = p_s.next_token;
+        for step in 0..4 {
+            let sg = m_gguf.decode_step(0, tok_g).unwrap();
+            let ss = m_st.decode_step(0, tok_s).unwrap();
+            assert!(sg.logits.iter().all(|v| v.is_finite()));
+            assert!(ss.logits.iter().all(|v| v.is_finite()));
+            assert_eq!(sg.next_token, ss.next_token, "{tag} decode step {step} token mismatch");
+
+            let mut step_diff = 0.0f32;
+            for (&a, &b) in sg.logits.iter().zip(&ss.logits) {
+                step_diff = step_diff.max((a - b).abs());
+            }
+            assert!(step_diff < 1e-4, "{tag} decode step {step} max_diff={step_diff}");
+            tok_g = sg.next_token;
+            tok_s = ss.next_token;
+        }
+    }
+
+    // Verify interleaved RoPE GGUF (rope_neox = false + per-head row permutation of Q/K weights)
+    // matches un-permuted HF NeoX Safetensors checkpoint on tiny_mistral.
+    let mistral_cfg = ModelConfig::tiny_mistral();
+    let neox_gguf = dir.path.join("mistral.gguf");
+    let st_mistral = dir.path.join("mistral_st");
+    let inter_gguf = dir.path.join("mistral_interleaved.gguf");
+
+    let archive = GgufArchive::open(&neox_gguf).unwrap();
+    let mut kv_owned: Vec<(String, GgufMetaValue)> = archive
+        .kv_metadata()
+        .iter()
+        .filter(|(k, _)| k.as_str() != "mistral.rope.neox")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    kv_owned.push(("mistral.rope.neox".into(), GgufMetaValue::Bool(false)));
+    let kv_refs: Vec<(&str, GgufMetaValue)> = kv_owned
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+
+    let names = archive.tensor_names();
+    let mut tensor_blobs: Vec<(String, GgmlType, Vec<u64>, Vec<u8>)> = Vec::with_capacity(names.len());
+    for name in names {
+        let meta = archive.tensor_meta(name).unwrap().clone();
+        let raw = archive.tensor_bytes(name).unwrap().to_vec();
+        let is_qk = (name.ends_with(".attn_q.weight") || name.ends_with(".attn_k.weight"))
+            && meta.shape.len() == 2;
+        let final_bytes = if is_qk {
+            let cols = meta.shape[0] as usize;
+            let rows = meta.shape[1] as usize;
+            let f32_vals: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect();
+            permute_neox_to_interleaved_head_rows(
+                &f32_vals,
+                rows,
+                cols,
+                mistral_cfg.head_dim as usize,
+            )
+        } else {
+            raw
+        };
+        tensor_blobs.push((
+            name.to_string(),
+            meta.ggml_type.unwrap_or(GgmlType::F32),
+            meta.shape,
+            final_bytes,
+        ));
+    }
+    let entries: Vec<(&str, GgmlType, &[u64], &[u8])> = tensor_blobs
+        .iter()
+        .map(|(n, ty, sh, b)| (n.as_str(), *ty, sh.as_slice(), b.as_slice()))
+        .collect();
+    write_gguf_file_with_arrays(&inter_gguf, &kv_refs, &[], &entries).unwrap();
+
+    let mut m_inter = LoadedModel::open_path(&inter_gguf, &hw).unwrap();
+    let mut m_neox_st = LoadedModel::open_path(&st_mistral, &hw).unwrap();
+    assert!(!m_inter.config().rope_neox);
+    assert!(m_neox_st.config().rope_neox);
+
+    let prompt = [1u32, 7, 19, 42, 99];
+    let p_i = m_inter.prefill(0, &prompt).unwrap();
+    let p_n = m_neox_st.prefill(0, &prompt).unwrap();
+    assert_eq!(p_i.next_token, p_n.next_token, "interleaved RoPE prefill token mismatch");
+    let pre_diff = p_i
+        .logits
+        .iter()
+        .zip(&p_n.logits)
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(pre_diff < 1e-4, "interleaved RoPE prefill max_diff={pre_diff}");
+
+    let mut ti = p_i.next_token;
+    let mut tn = p_n.next_token;
+    for step in 0..4 {
+        let si = m_inter.decode_step(0, ti).unwrap();
+        let sn = m_neox_st.decode_step(0, tn).unwrap();
+        assert_eq!(si.next_token, sn.next_token, "interleaved RoPE decode step {step} mismatch");
+        let sdiff = si
+            .logits
+            .iter()
+            .zip(&sn.logits)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(sdiff < 1e-4, "interleaved RoPE decode step {step} max_diff={sdiff}");
+        ti = si.next_token;
+        tn = sn.next_token;
+    }
 }

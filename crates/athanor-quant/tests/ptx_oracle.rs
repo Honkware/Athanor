@@ -1,4 +1,4 @@
-use athanor_quant::ptx::{PtxTarget, build_all_qwen4_modules};
+use athanor_quant::ptx::{PtxTarget, build_all_qwen4_modules, build_all_unified_modules};
 
 const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
     (
@@ -8,27 +8,38 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "quantize_bf16_to_fp8",
             "quantize_bf16_to_nvfp4",
             "gemv_bf16_t1_bf16",
+            "gemv_bf16_t1_f32",
+            "gemv_bf16_t1_swiglu",
+            "gemv_bf16_t1_geglu",
+            "linear_bf16_bf16",
+            "linear_bf16_f32",
+            "linear_bf16_swiglu",
+            "linear_bf16_geglu",
             "gemv_fp8_t1_bf16",
             "gemv_fp8_t1_f32",
             "gemv_fp8_t1_gr_scatter",
             "gemv_fp8_t1_shared_add",
             "gemv_fp8_t1_swiglu",
+            "gemv_fp8_t1_geglu",
             "linear_fp8_bf16",
             "linear_fp8_f32",
             "linear_fp8_gr_scatter",
             "linear_fp8_shared_add",
             "linear_fp8_swiglu",
+            "linear_fp8_geglu",
             "linear_fp8_2way_bf16",
             "gemv_nvfp4_t1_bf16",
             "gemv_nvfp4_t1_f32",
             "gemv_nvfp4_t1_gr_scatter",
             "gemv_nvfp4_t1_shared_add",
             "gemv_nvfp4_t1_swiglu",
+            "gemv_nvfp4_t1_geglu",
             "linear_nvfp4_bf16",
             "linear_nvfp4_f32",
             "linear_nvfp4_gr_scatter",
             "linear_nvfp4_shared_add",
             "linear_nvfp4_swiglu",
+            "linear_nvfp4_geglu",
             "linear_nvfp4_4way_t1",
             "linear_nvfp4_4way_t8",
             "linear_nvfp4_4way_32r_t8",
@@ -98,10 +109,21 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "moe_reduce_route_compact_t8",
             "moe_up_swiglu_nvfp4_t1",
             "moe_up_swiglu_nvfp4_dedup",
+            "moe_up_act_nvfp4_t1",
+            "moe_up_act_nvfp4_dedup",
+            "moe_up_act_bf16_t1",
+            "moe_up_act_bf16_dedup",
+            "moe_up_act_fp8_t1",
+            "moe_up_act_fp8_dedup",
             "moe_down_combine_nvfp4_t1",
             "moe_down_combine_nvfp4_dedup",
+            "moe_down_combine_bf16_t1",
+            "moe_down_combine_bf16_dedup",
+            "moe_down_combine_fp8_t1",
+            "moe_down_combine_fp8_dedup",
             "moe_shared_and_gr_finalize",
             "moe_shared_gr_finalize_norm",
+            "moe_reduce_bf16",
         ],
     ),
     (
@@ -115,6 +137,7 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "hypercone_eval_surviving_bf16",
             "hypercone_eval_surviving_nvfp4",
             "lm_head_full_argmax_bf16",
+            "lm_head_full_argmax_fp8",
             "lm_head_full_argmax_nvfp4",
             "lm_head_residual_l2_nvfp4",
             "lm_head_norm_and_hot_bf16",
@@ -123,7 +146,12 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "lm_head_verify_surviving_bf16",
             "lm_head_unpack_argmax",
             "lm_head_logits_bf16",
+            "lm_head_logits_fp8",
             "lm_head_logits_nvfp4",
+            "lm_head_topk_bf16",
+            "lm_head_topk_fp8",
+            "lm_head_topk_nvfp4",
+            "lm_head_topk_reduce",
             "verify_greedy_and_roll",
             "dflash_capture_tap",
             "dflash_rmsnorm",
@@ -137,6 +165,19 @@ const EXPECTED_KERNELS: &[(&str, &[&str])] = &[
             "dflash_candidate_selector",
         ],
     ),
+];
+
+const EXPECTED_TRANSFORMER_KERNELS: &[&str] = &[
+    "embed_gather_scaled_bf16",
+    "rmsnorm_bf16",
+    "residual_add_rmsnorm_bf16",
+    "post_norm_residual_pre_norm_bf16",
+    "qk_norm_rope_paged_kv_append",
+    "paged_gqa_flash_decode_direct",
+    "paged_gqa_flash_decode_splitk",
+    "paged_gqa_flash_decode_merge",
+    "paged_gqa_prefill_causal",
+    "logit_softcap_f32",
 ];
 
 struct PtxEntry<'a> {
@@ -606,3 +647,319 @@ fn oracle_fused_and_logit_kernels_match_contracts() {
         }
     }
 }
+
+#[test]
+fn oracle_unified_ptx_modules_validate_across_targets() {
+    let expected_unified_contracts: &[(&str, &str, u32, usize, &[(&str, &str)])] = &[
+        (
+            "linear",
+            "linear_bf16_bf16",
+            256,
+            16_512,
+            &[
+                (".u64", "x"),
+                (".u64", "w"),
+                (".u64", "out"),
+                (".u64", "aux"),
+                (".u64", "x_streams"),
+                (".u32", "t_total"),
+                (".u32", "n"),
+                (".u32", "cols"),
+            ],
+        ),
+        (
+            "moe",
+            "moe_reduce_bf16",
+            256,
+            0,
+            &[
+                (".u64", "y_accum"),
+                (".u64", "shared_y"),
+                (".u64", "shared_scale"),
+                (".u64", "out_bf16"),
+                (".u32", "t_count"),
+                (".u32", "h_dim"),
+                (".u32", "top_k"),
+            ],
+        ),
+        (
+            "lm_head_dflash",
+            "lm_head_topk_bf16",
+            128,
+            512,
+            &[
+                (".u64", "h"),
+                (".u64", "w"),
+                (".u64", "part_scores"),
+                (".u64", "part_ids"),
+                (".u32", "t_count"),
+                (".u32", "vocab"),
+                (".u32", "h_dim"),
+                (".u32", "n_parts"),
+            ],
+        ),
+        (
+            "lm_head_dflash",
+            "lm_head_topk_reduce",
+            256,
+            32_896,
+            &[
+                (".u64", "part_scores"),
+                (".u64", "part_ids"),
+                (".u64", "out_scores"),
+                (".u64", "out_ids"),
+                (".u32", "t_count"),
+                (".u32", "n_parts"),
+                (".u32", "k_top"),
+                (".f32", "softcap"),
+            ],
+        ),
+        (
+            "transformer",
+            "qk_norm_rope_paged_kv_append",
+            128,
+            4_096,
+            &[
+                (".u64", "q_buf"),
+                (".u64", "k_in"),
+                (".u64", "v_in"),
+                (".u64", "q_bias"),
+                (".u64", "k_bias"),
+                (".u64", "v_bias"),
+                (".u64", "q_norm_w"),
+                (".u64", "k_norm_w"),
+                (".u64", "inv_freq"),
+                (".u64", "k_pool"),
+                (".u64", "v_pool"),
+                (".u64", "page_table"),
+                (".u64", "pos_ptr"),
+                (".u32", "pos_imm"),
+                (".u32", "t_count"),
+                (".u32", "num_heads"),
+                (".u32", "num_kv_heads"),
+                (".u32", "head_dim"),
+                (".u32", "rotary_dim"),
+                (".f32", "eps"),
+                (".f32", "add_one"),
+                (".u32", "flags"),
+            ],
+        ),
+        (
+            "transformer",
+            "paged_gqa_flash_decode_direct",
+            128,
+            10_304,
+            &[
+                (".u64", "q"),
+                (".u64", "k_pool"),
+                (".u64", "v_pool"),
+                (".u64", "page_table"),
+                (".u64", "out"),
+                (".u64", "seq_len_ptr"),
+                (".u32", "seq_len_imm"),
+                (".u32", "num_heads"),
+                (".u32", "num_kv_heads"),
+                (".u32", "head_dim"),
+                (".u32", "window_size"),
+                (".f32", "scale"),
+                (".f32", "softcap"),
+            ],
+        ),
+        (
+            "transformer",
+            "paged_gqa_flash_decode_splitk",
+            128,
+            10_304,
+            &[
+                (".u64", "q"),
+                (".u64", "k_pool"),
+                (".u64", "v_pool"),
+                (".u64", "page_table"),
+                (".u64", "partial_o"),
+                (".u64", "partial_m"),
+                (".u64", "partial_l"),
+                (".u64", "seq_len_ptr"),
+                (".u32", "seq_len_imm"),
+                (".u32", "num_heads"),
+                (".u32", "num_kv_heads"),
+                (".u32", "head_dim"),
+                (".u32", "window_size"),
+                (".u32", "num_splits"),
+                (".f32", "scale"),
+                (".f32", "softcap"),
+            ],
+        ),
+        (
+            "transformer",
+            "paged_gqa_flash_decode_merge",
+            128,
+            0,
+            &[
+                (".u64", "partial_o"),
+                (".u64", "partial_m"),
+                (".u64", "partial_l"),
+                (".u64", "out"),
+                (".u32", "num_heads"),
+                (".u32", "head_dim"),
+                (".u32", "num_splits"),
+            ],
+        ),
+    ];
+
+    for target in [
+        PtxTarget::Sm120a,
+        PtxTarget::Sm90a,
+        PtxTarget::Sm89,
+        PtxTarget::Sm80,
+    ] {
+        let modules = build_all_unified_modules(target);
+        assert_eq!(modules.len(), EXPECTED_KERNELS.len() + 1);
+        let expected_target_str = match target {
+            PtxTarget::Sm120a => ".target sm_120a",
+            PtxTarget::Sm90a => ".target sm_90a",
+            PtxTarget::Sm89 => ".target sm_89",
+            PtxTarget::Sm80 => ".target sm_80",
+        };
+
+        for (mod_name, ptx) in &modules {
+            assert!(ptx.contains(".version "), "{mod_name} missing .version");
+            assert!(
+                ptx.contains(expected_target_str),
+                "{mod_name} missing {expected_target_str}"
+            );
+            assert!(
+                ptx.contains(".address_size 64"),
+                "{mod_name} missing .address_size 64"
+            );
+            match target {
+                PtxTarget::Sm80 => {
+                    assert!(!ptx.contains("griddepcontrol"));
+                    assert!(!ptx.contains("cvt.rn.f16x2.e2m1x2"));
+                    assert!(!ptx.contains("cvt.rn.f16x2.e4m3x2"));
+                }
+                PtxTarget::Sm89 => {
+                    assert!(!ptx.contains("griddepcontrol"));
+                    assert!(!ptx.contains("cvt.rn.f16x2.e2m1x2"));
+                }
+                PtxTarget::Sm90a => {
+                    assert!(!ptx.contains("cvt.rn.f16x2.e2m1x2"));
+                }
+                PtxTarget::Sm120a => {}
+            }
+            let mut brace_depth = 0isize;
+            for ch in ptx.chars() {
+                if ch == '{' {
+                    brace_depth += 1;
+                } else if ch == '}' {
+                    brace_depth -= 1;
+                    assert!(brace_depth >= 0, "{mod_name} had negative brace depth");
+                }
+            }
+            assert_eq!(brace_depth, 0, "{mod_name} unbalanced braces ({brace_depth})");
+
+            let entries = parse_ptx_entries(ptx);
+            let expected_list = if *mod_name == "transformer" {
+                EXPECTED_TRANSFORMER_KERNELS
+            } else {
+                EXPECTED_KERNELS
+                    .iter()
+                    .find(|(name, _)| name == mod_name)
+                    .map(|(_, list)| *list)
+                    .expect("expected unified module entry")
+            };
+            assert_eq!(
+                entries.len(),
+                expected_list.len(),
+                "{mod_name} on {target:?} kernel count mismatch"
+            );
+            for sym in expected_list {
+                let marker = format!(".visible .entry {sym}(");
+                assert!(
+                    ptx.contains(&marker),
+                    "{mod_name} on {target:?} missing kernel symbol {sym}"
+                );
+            }
+            for entry in &entries {
+                let smem_b = static_smem_bytes(entry);
+                assert!(
+                    smem_b <= 102_400,
+                    "{mod_name}::{} on {target:?} exceeds 102400 B static SMEM ({smem_b} B)",
+                    entry.name
+                );
+                if let Some(max_threads) = parse_maxntid_threads(entry) {
+                    assert!(
+                        (1..=1024).contains(&max_threads),
+                        "{mod_name}::{} on {target:?} invalid .maxntid {max_threads}",
+                        entry.name
+                    );
+                }
+                verify_entry_branches(mod_name, target, entry);
+            }
+            for (lineno, line) in ptx.lines().enumerate() {
+                let trimmed = line.trim();
+                assert!(
+                    !(trimmed.contains("atom.") && trimmed.contains(" _,")),
+                    "{mod_name}:{lineno} uses forbidden '_' sink in atomic: {trimmed}"
+                );
+                assert!(
+                    !trimmed.contains(".L2::evict_first.v4")
+                        && !trimmed.contains(".L2::evict_last.v4"),
+                    "{mod_name}:{lineno} has malformed L2 vector qualifier order: {trimmed}"
+                );
+                assert!(
+                    !(trimmed.contains(".u16 ") && trimmed.contains("%bh")),
+                    "{mod_name}:{lineno} mixes .u16 opcode with .b16 %bh reg: {trimmed}"
+                );
+            }
+        }
+
+        for &(mod_name, kernel_name, expected_threads, expected_smem, expected_params) in
+            expected_unified_contracts
+        {
+            let ptx = modules
+                .iter()
+                .find(|(m, _)| *m == mod_name)
+                .map(|(_, p)| p.as_str())
+                .expect("module exists");
+            let entries = parse_ptx_entries(ptx);
+            let entry = entries
+                .iter()
+                .find(|e| e.name == kernel_name)
+                .expect("contract kernel entry exists");
+            assert_eq!(parse_maxntid_threads(entry), Some(expected_threads));
+            assert_eq!(
+                static_smem_bytes(entry),
+                expected_smem,
+                "{kernel_name} static SMEM mismatch"
+            );
+            let params: Vec<(&str, &str)> = entry
+                .header_lines
+                .iter()
+                .filter_map(|line| {
+                    let t = line.trim().strip_prefix(".param ")?;
+                    let mut parts = t.trim_end_matches(',').split_whitespace();
+                    Some((parts.next()?, parts.next()?))
+                })
+                .collect();
+            assert_eq!(
+                params, expected_params,
+                "{kernel_name} on {target:?} parameter signature mismatch"
+            );
+            let body_joined = entry.body_lines.join("\n");
+            if target.supports_pdl() {
+                assert!(
+                    body_joined.contains("griddepcontrol.wait;")
+                        && body_joined.contains("griddepcontrol.launch_dependents;"),
+                    "{kernel_name} on {target:?} missing PDL intrinsics"
+                );
+            }
+            if kernel_name == "linear_bf16_bf16" {
+                assert!(
+                    body_joined.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"),
+                    "{kernel_name} missing BF16 MMA instruction"
+                );
+            }
+        }
+    }
+}
+

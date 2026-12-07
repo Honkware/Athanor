@@ -1,5 +1,5 @@
-use athanor_quant::blocks::decode_ue4m3;
-use athanor_quant::ptx::build_all_qwen4_modules;
+use athanor_quant::blocks::{UE4M3_LUT, decode_ue4m3};
+use athanor_quant::ptx::build_all_unified_modules;
 use athanor_quant::{
     CudaBuffer, CudaDriverContext, CudaStream, HyperConeIndex, PtxTarget, build_hot_vocab_ids,
     pack_bf16_mma_16x32,
@@ -8,6 +8,7 @@ use athanor_runtime::qwen4::{
     DenseQuantMode, GpuQuantScratch, QuantLinear, Qwen4Kernels, build_rademacher_signs,
     dequant_nvfp4_row_f32, quantize_bf16_matrix_gpu, upload_slice,
 };
+use athanor_runtime::unified::UnifiedKernels;
 use athanor_verify::kernel_check::CellTracker;
 use std::ptr::addr_of_mut;
 use std::sync::Arc;
@@ -88,9 +89,9 @@ pub fn run_ptx_checks(
     if matches_filter("ptx.module_jit_all") {
         tracker.run_cell("ptx.module_jit_all", || {
             let (ctx, _stream, target, _kernels) = init_ptx_context()?;
-            let modules = build_all_qwen4_modules(target);
-            if modules.len() != 6 {
-                return Err(format!("expected 6 PTX modules, got {}", modules.len()));
+            let modules = build_all_unified_modules(target);
+            if modules.len() != 7 {
+                return Err(format!("expected 7 unified PTX modules, got {}", modules.len()));
             }
             for (name, ptx) in &modules {
                 if ptx.is_empty() {
@@ -98,6 +99,7 @@ pub fn run_ptx_checks(
                 }
                 ctx.load_ptx(ptx).map_err(|e| format!("JIT {name}: {e}"))?;
             }
+            UnifiedKernels::compile_and_load(&ctx, target).map_err(|e| e.to_string())?;
             Ok(())
         })?;
     }
@@ -128,6 +130,10 @@ pub fn run_ptx_checks(
 
     if matches_filter("ptx.dflash2_block_parity") {
         tracker.run_cell("ptx.dflash2_block_parity", cell_dflash2_block)?;
+    }
+
+    if matches_filter("ptx.transformer_parity") {
+        tracker.run_cell("ptx.transformer_parity", cell_transformer_parity)?;
     }
 
     Ok(())
@@ -5581,6 +5587,1190 @@ fn cell_dflash2_block() -> Result<(), String> {
         return Err(format!(
             "dflash_rope_swa_attn causal gate check failed: t0_diff={t0_diff} last_diff={last_diff}"
         ));
+    }
+
+    Ok(())
+}
+
+#[inline]
+fn signed_e4m3_to_f32(b: u8) -> f32 {
+    let mag = UE4M3_LUT[(b & 0x7F) as usize];
+    if (b & 0x80) != 0 { -mag } else { mag }
+}
+
+#[inline]
+fn gelu_tanh_f64(x: f64) -> f64 {
+    let k = (2.0f64 / std::f64::consts::PI).sqrt();
+    0.5 * x * (1.0 + (k * (x + 0.044715 * x * x * x)).tanh())
+}
+
+fn cell_transformer_parity() -> Result<(), String> {
+    let (ctx, stream, target, q_kernels) = init_ptx_context()?;
+    let kernels = UnifiedKernels::compile_and_load(&ctx, target).map_err(|e| e.to_string())?;
+    let mut scratch = GpuQuantScratch::new(&ctx, 512 * 512).map_err(|e| e.to_string())?;
+
+    // 1. embed_gather_scaled_bf16 with embed_scale != 1.0.
+    {
+        let vocab = 16usize;
+        let h = 288usize;
+        let t_cnt = 3usize;
+        let scale_f = 2.75f32;
+        let tokens = [2u32, 11, 5];
+        let emb_bf16 = make_bf16_vec(vocab * h, 7101, 0.4);
+        let tok_dev = upload_slice(&ctx, &stream, &tokens).map_err(|e| e.to_string())?;
+        let emb_dev = upload_slice(&ctx, &stream, &emb_bf16).map_err(|e| e.to_string())?;
+        let out_dev = alloc_dev_bytes(&ctx, &stream, t_cnt * h * 2)?;
+
+        let mut tp = tok_dev.dev_ptr();
+        let mut ep = emb_dev.dev_ptr();
+        let mut op = out_dev.dev_ptr();
+        let mut t_u = t_cnt as u32;
+        let mut h_u = h as u32;
+        let mut sc = scale_f;
+        let mut params = [
+            addr_of_mut!(tp).cast(),
+            addr_of_mut!(ep).cast(),
+            addr_of_mut!(op).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(sc).cast(),
+        ];
+        // SAFETY: embed_gather_scaled_bf16 reads valid vocab embeddings and writes [t_cnt, h] BF16.
+        unsafe {
+            kernels
+                .embed_gather_scaled_bf16
+                .launch((h_u.div_ceil(256), t_u, 1), (256, 1, 1), 0, &stream, false, &mut params)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut out_h = vec![0u16; t_cnt * h];
+        out_dev.dtoh_async(&mut out_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+        for (ti, &tok) in tokens.iter().enumerate() {
+            for d in 0..h {
+                let cpu = (bf16_bits_to_f32(emb_bf16[(tok as usize) * h + d]) as f64) * (scale_f as f64);
+                let gpu = bf16_bits_to_f32(out_h[ti * h + d]) as f64;
+                if (gpu - cpu).abs() > 2e-2 {
+                    return Err(format!("embed_gather_scaled_bf16 err ({ti},{d}): {gpu} vs {cpu}"));
+                }
+            }
+        }
+    }
+
+    // 2. rmsnorm_bf16 (add_one = 0.0 and 1.0).
+    for add_one in [0.0f32, 1.0f32] {
+        let t_cnt = 3usize;
+        let h = 300usize;
+        let eps = 1e-5f32;
+        let x_bf16 = make_bf16_vec(t_cnt * h, 7201 + (add_one as u64), 0.6);
+        let w_f32 = make_f32_vec(h, 7205, 0.35);
+        let x_dev = upload_slice(&ctx, &stream, &x_bf16).map_err(|e| e.to_string())?;
+        let w_dev = upload_slice(&ctx, &stream, &w_f32).map_err(|e| e.to_string())?;
+        let out_dev = alloc_dev_bytes(&ctx, &stream, t_cnt * h * 2)?;
+
+        let mut xp = x_dev.dev_ptr();
+        let mut wp = w_dev.dev_ptr();
+        let mut op = out_dev.dev_ptr();
+        let mut t_u = t_cnt as u32;
+        let mut h_u = h as u32;
+        let mut eps_u = eps;
+        let mut a1_u = add_one;
+        let mut params = [
+            addr_of_mut!(xp).cast(),
+            addr_of_mut!(wp).cast(),
+            addr_of_mut!(op).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(eps_u).cast(),
+            addr_of_mut!(a1_u).cast(),
+        ];
+        // SAFETY: rmsnorm_bf16 reads [t_cnt, h] BF16 and [h] f32 weight into [t_cnt, h] BF16 out.
+        unsafe {
+            kernels
+                .rmsnorm_bf16
+                .launch((t_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut params)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut out_h = vec![0u16; t_cnt * h];
+        out_dev.dtoh_async(&mut out_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let mut gpu_all = Vec::with_capacity(t_cnt * h);
+        let mut ref_all = Vec::with_capacity(t_cnt * h);
+        for ti in 0..t_cnt {
+            let mut sq = 0.0f64;
+            for d in 0..h {
+                let xv = bf16_bits_to_f32(x_bf16[ti * h + d]) as f64;
+                sq += xv * xv;
+            }
+            let inv = 1.0 / (sq / (h as f64) + eps as f64).sqrt();
+            for d in 0..h {
+                let xv = bf16_bits_to_f32(x_bf16[ti * h + d]) as f64;
+                let cpu = xv * inv * ((w_f32[d] as f64) + (add_one as f64));
+                let gpu = bf16_bits_to_f32(out_h[ti * h + d]) as f64;
+                if (gpu - cpu).abs() > 2e-2 {
+                    return Err(format!("rmsnorm_bf16 add_one={add_one} err ({ti},{d}): {gpu} vs {cpu}"));
+                }
+                gpu_all.push(gpu);
+                ref_all.push(cpu);
+            }
+        }
+        if cosine_f64(&gpu_all, &ref_all) < 0.9998 {
+            return Err(format!("rmsnorm_bf16 add_one={add_one} cosine below 0.9998"));
+        }
+    }
+
+    // 3. residual_add_rmsnorm_bf16 and post_norm_residual_pre_norm_bf16.
+    {
+        let t_cnt = 2usize;
+        let h = 280usize;
+        let eps = 1e-5f32;
+        let res_orig = make_bf16_vec(t_cnt * h, 7301, 0.5);
+        let delta = make_bf16_vec(t_cnt * h, 7302, 0.4);
+        let w1 = make_f32_vec(h, 7303, 0.4);
+        let w2 = make_f32_vec(h, 7304, 0.4);
+        let lsc = 0.85f32;
+
+        let res_dev = upload_slice(&ctx, &stream, &res_orig).map_err(|e| e.to_string())?;
+        let del_dev = upload_slice(&ctx, &stream, &delta).map_err(|e| e.to_string())?;
+        let w1_dev = upload_slice(&ctx, &stream, &w1).map_err(|e| e.to_string())?;
+        let w2_dev = upload_slice(&ctx, &stream, &w2).map_err(|e| e.to_string())?;
+        let n_dev = alloc_dev_bytes(&ctx, &stream, t_cnt * h * 2)?;
+
+        let mut rp = res_dev.dev_ptr();
+        let mut dp = del_dev.dev_ptr();
+        let mut w1p = w1_dev.dev_ptr();
+        let mut np = n_dev.dev_ptr();
+        let mut t_u = t_cnt as u32;
+        let mut h_u = h as u32;
+        let mut eps_u = eps;
+        let mut a0 = 0.0f32;
+        let mut lsc_u = lsc;
+        let mut rar_p = [
+            addr_of_mut!(rp).cast(),
+            addr_of_mut!(dp).cast(),
+            addr_of_mut!(w1p).cast(),
+            addr_of_mut!(np).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(eps_u).cast(),
+            addr_of_mut!(a0).cast(),
+            addr_of_mut!(lsc_u).cast(),
+        ];
+        // SAFETY: residual_add_rmsnorm_bf16 mutates residual and fills norm_out.
+        unsafe {
+            kernels
+                .residual_add_rmsnorm_bf16
+                .launch((t_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut rar_p)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut r_h = vec![0u16; t_cnt * h];
+        let mut n_h = vec![0u16; t_cnt * h];
+        res_dev.dtoh_async(&mut r_h, &stream).map_err(|e| e.to_string())?;
+        n_dev.dtoh_async(&mut n_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for ti in 0..t_cnt {
+            let mut ref_r = vec![0.0f64; h];
+            let mut sq = 0.0f64;
+            for d in 0..h {
+                let rv = ((bf16_bits_to_f32(res_orig[ti * h + d]) as f64)
+                    + (bf16_bits_to_f32(delta[ti * h + d]) as f64))
+                    * (lsc as f64);
+                ref_r[d] = rv;
+                sq += rv * rv;
+                let gr = bf16_bits_to_f32(r_h[ti * h + d]) as f64;
+                if (gr - rv).abs() > 2e-2 {
+                    return Err(format!("residual_add_rmsnorm res err ({ti},{d}): {gr} vs {rv}"));
+                }
+            }
+            let inv = 1.0 / (sq / (h as f64) + eps as f64).sqrt();
+            for d in 0..h {
+                let cpu_n = ref_r[d] * inv * (w1[d] as f64);
+                let gn = bf16_bits_to_f32(n_h[ti * h + d]) as f64;
+                if (gn - cpu_n).abs() > 2e-2 {
+                    return Err(format!("residual_add_rmsnorm norm err ({ti},{d}): {gn} vs {cpu_n}"));
+                }
+            }
+        }
+
+        // Now test post_norm_residual_pre_norm_bf16 with add_one = 1.0 and layer_scalar = 0.9.
+        res_dev.htod_async(&res_orig, &stream).map_err(|e| e.to_string())?;
+        let mut w2p = w2_dev.dev_ptr();
+        let mut a1 = 1.0f32;
+        let mut lsc2 = 0.9f32;
+        let mut pn_p = [
+            addr_of_mut!(rp).cast(),
+            addr_of_mut!(dp).cast(),
+            addr_of_mut!(w1p).cast(),
+            addr_of_mut!(w2p).cast(),
+            addr_of_mut!(np).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(h_u).cast(),
+            addr_of_mut!(eps_u).cast(),
+            addr_of_mut!(a1).cast(),
+            addr_of_mut!(lsc2).cast(),
+        ];
+        // SAFETY: post_norm_residual_pre_norm_bf16 uses same validated buffer geometry.
+        unsafe {
+            kernels
+                .post_norm_residual_pre_norm_bf16
+                .launch((t_u, 1, 1), (256, 1, 1), 0, &stream, false, &mut pn_p)
+                .map_err(|e| e.to_string())?;
+        }
+        res_dev.dtoh_async(&mut r_h, &stream).map_err(|e| e.to_string())?;
+        n_dev.dtoh_async(&mut n_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for ti in 0..t_cnt {
+            let mut sq_d = 0.0f64;
+            for d in 0..h {
+                let dv = bf16_bits_to_f32(delta[ti * h + d]) as f64;
+                sq_d += dv * dv;
+            }
+            let post_inv = 1.0 / (sq_d / (h as f64) + eps as f64).sqrt();
+            let mut ref_r = vec![0.0f64; h];
+            let mut sq_r = 0.0f64;
+            for d in 0..h {
+                let d_norm = (bf16_bits_to_f32(delta[ti * h + d]) as f64) * post_inv * (w1[d] as f64 + 1.0);
+                let rv = ((bf16_bits_to_f32(res_orig[ti * h + d]) as f64) + d_norm) * (lsc2 as f64);
+                ref_r[d] = rv;
+                sq_r += rv * rv;
+                let gr = bf16_bits_to_f32(r_h[ti * h + d]) as f64;
+                if (gr - rv).abs() > 3e-2 {
+                    return Err(format!("post_norm_residual res err ({ti},{d}): {gr} vs {rv}"));
+                }
+            }
+            let next_inv = 1.0 / (sq_r / (h as f64) + eps as f64).sqrt();
+            for d in 0..h {
+                let cpu_n = ref_r[d] * next_inv * (w2[d] as f64 + 1.0);
+                let gn = bf16_bits_to_f32(n_h[ti * h + d]) as f64;
+                if (gn - cpu_n).abs() > 3e-2 {
+                    return Err(format!("post_norm_residual next_norm err ({ti},{d}): {gn} vs {cpu_n}"));
+                }
+            }
+        }
+    }
+
+    // 4. qk_norm_rope_paged_kv_append (NeoX cross-page + biases vs interleaved + v_norm + k_eq_v + proportional).
+    for case_idx in 0..2usize {
+        let t_cnt = 4usize;
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 64usize;
+        let (rdim, pos_start, neox, v_norm, k_eq_v, prop, add_one) = if case_idx == 0 {
+            (64usize, 62usize, true, false, false, false, 0.0f32)
+        } else {
+            (32usize, 6usize, false, true, true, true, 1.0f32)
+        };
+        let pairs = rdim / 2;
+        let eps = 1e-5f32;
+        let page_table = [2u32, 0u32];
+        let total_pages = 4usize;
+        let pool_elems = total_pages * nkv * 64 * hd;
+
+        let q_orig = make_bf16_vec(t_cnt * nh * hd, 7401 + case_idx as u64, 0.45);
+        let k_orig = make_bf16_vec(t_cnt * nkv * hd, 7402 + case_idx as u64, 0.45);
+        let v_orig = make_bf16_vec(t_cnt * nkv * hd, 7403 + case_idx as u64, 0.45);
+        let qb = make_f32_vec(nh * hd, 7404, 0.15);
+        let kb = make_f32_vec(nkv * hd, 7405, 0.15);
+        let vb = make_f32_vec(nkv * hd, 7406, 0.15);
+        let qn = make_f32_vec(hd, 7407, 0.25);
+        let kn = make_f32_vec(hd, 7408, 0.25);
+        let inv_f: Vec<f32> = (0..pairs)
+            .map(|i| 10_000.0f32.powf(-((2 * i) as f32) / (hd as f32)))
+            .collect();
+
+        let q_dev = upload_slice(&ctx, &stream, &q_orig).map_err(|e| e.to_string())?;
+        let k_dev = upload_slice(&ctx, &stream, &k_orig).map_err(|e| e.to_string())?;
+        let v_dev = upload_slice(&ctx, &stream, &v_orig).map_err(|e| e.to_string())?;
+        let qb_dev = upload_slice(&ctx, &stream, &qb).map_err(|e| e.to_string())?;
+        let kb_dev = upload_slice(&ctx, &stream, &kb).map_err(|e| e.to_string())?;
+        let vb_dev = upload_slice(&ctx, &stream, &vb).map_err(|e| e.to_string())?;
+        let qn_dev = upload_slice(&ctx, &stream, &qn).map_err(|e| e.to_string())?;
+        let kn_dev = upload_slice(&ctx, &stream, &kn).map_err(|e| e.to_string())?;
+        let inv_dev = upload_slice(&ctx, &stream, &inv_f).map_err(|e| e.to_string())?;
+        let pt_dev = upload_slice(&ctx, &stream, &page_table).map_err(|e| e.to_string())?;
+        let k_pool_dev = alloc_dev_bytes(&ctx, &stream, pool_elems * 2)?;
+        let v_pool_dev = alloc_dev_bytes(&ctx, &stream, pool_elems * 2)?;
+
+        let mut q_p = q_dev.dev_ptr();
+        let mut k_p = k_dev.dev_ptr();
+        let mut v_p = v_dev.dev_ptr();
+        let mut qbp = if case_idx == 0 { qb_dev.dev_ptr() } else { 0 };
+        let mut kbp = if case_idx == 0 { kb_dev.dev_ptr() } else { 0 };
+        let mut vbp = if case_idx == 0 { vb_dev.dev_ptr() } else { 0 };
+        let mut qnp = qn_dev.dev_ptr();
+        let mut knp = kn_dev.dev_ptr();
+        let mut ip = inv_dev.dev_ptr();
+        let mut kpp = k_pool_dev.dev_ptr();
+        let mut vpp = v_pool_dev.dev_ptr();
+        let mut ptp = pt_dev.dev_ptr();
+        let mut pos_ptr = 0u64;
+        let mut pos_imm = pos_start as u32;
+        let mut t_u = t_cnt as u32;
+        let mut nh_u = nh as u32;
+        let mut nkv_u = nkv as u32;
+        let mut hd_u = hd as u32;
+        let mut rd_u = rdim as u32;
+        let mut eps_u = eps;
+        let mut a1_u = add_one;
+        let mut flags_u = u32::from(neox)
+            | (u32::from(v_norm) << 1)
+            | (u32::from(k_eq_v) << 2)
+            | (u32::from(prop) << 3);
+
+        let mut params = [
+            addr_of_mut!(q_p).cast(),
+            addr_of_mut!(k_p).cast(),
+            addr_of_mut!(v_p).cast(),
+            addr_of_mut!(qbp).cast(),
+            addr_of_mut!(kbp).cast(),
+            addr_of_mut!(vbp).cast(),
+            addr_of_mut!(qnp).cast(),
+            addr_of_mut!(knp).cast(),
+            addr_of_mut!(ip).cast(),
+            addr_of_mut!(kpp).cast(),
+            addr_of_mut!(vpp).cast(),
+            addr_of_mut!(ptp).cast(),
+            addr_of_mut!(pos_ptr).cast(),
+            addr_of_mut!(pos_imm).cast(),
+            addr_of_mut!(t_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(rd_u).cast(),
+            addr_of_mut!(eps_u).cast(),
+            addr_of_mut!(a1_u).cast(),
+            addr_of_mut!(flags_u).cast(),
+        ];
+        // SAFETY: qk_norm_rope_paged_kv_append reads Q/K/V and writes Q + paged K/V within allocated pages.
+        unsafe {
+            kernels
+                .qk_norm_rope_paged_kv_append
+                .launch(((nh + 2 * nkv) as u32, t_u, 1), (128, 1, 1), 0, &stream, false, &mut params)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut q_h = vec![0u16; t_cnt * nh * hd];
+        let mut kp_h = vec![0u16; pool_elems];
+        let mut vp_h = vec![0u16; pool_elems];
+        q_dev.dtoh_async(&mut q_h, &stream).map_err(|e| e.to_string())?;
+        k_pool_dev.dtoh_async(&mut kp_h, &stream).map_err(|e| e.to_string())?;
+        v_pool_dev.dtoh_async(&mut vp_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        for ti in 0..t_cnt {
+            let pos = pos_start + ti;
+            let phys_page = page_table[pos >> 6] as usize;
+            let slot_in_page = pos & 63;
+
+            // Check Q.
+            for h_idx in 0..nh {
+                let mut vec_f = vec![0.0f64; hd];
+                let mut sq = 0.0f64;
+                for d in 0..hd {
+                    let b = if case_idx == 0 { qb[h_idx * hd + d] as f64 } else { 0.0 };
+                    let val = (bf16_bits_to_f32(q_orig[(ti * nh + h_idx) * hd + d]) as f64) + b;
+                    vec_f[d] = val;
+                    sq += val * val;
+                }
+                let inv = 1.0 / (sq / (hd as f64) + eps as f64).sqrt();
+                for d in 0..hd {
+                    vec_f[d] *= inv * ((qn[d] as f64) + (add_one as f64));
+                }
+                let stride_neox = if prop { pairs } else { hd / 2 };
+                for (i, &freq) in inv_f.iter().enumerate() {
+                    let (idx0, idx1) = if neox {
+                        (i, i + stride_neox)
+                    } else {
+                        (2 * i, 2 * i + 1)
+                    };
+                    let (sn, cs) = ((pos as f64) * (freq as f64)).sin_cos();
+                    let x0 = vec_f[idx0];
+                    let x1 = vec_f[idx1];
+                    vec_f[idx0] = x0 * cs - x1 * sn;
+                    vec_f[idx1] = x0 * sn + x1 * cs;
+                }
+                for d in 0..hd {
+                    let gpu = bf16_bits_to_f32(q_h[(ti * nh + h_idx) * hd + d]) as f64;
+                    if (gpu - vec_f[d]).abs() > 2.5e-2 {
+                        return Err(format!("qk_norm_rope Q case={case_idx} err ({ti},{h_idx},{d}): {gpu} vs {}", vec_f[d]));
+                    }
+                }
+            }
+
+            // Check K & V in paged KV pool.
+            for kh in 0..nkv {
+                let pool_base = ((phys_page * nkv + kh) * 64 + slot_in_page) * hd;
+                let mut kf = vec![0.0f64; hd];
+                let mut sqk = 0.0f64;
+                for d in 0..hd {
+                    let b = if case_idx == 0 { kb[kh * hd + d] as f64 } else { 0.0 };
+                    let val = (bf16_bits_to_f32(k_orig[(ti * nkv + kh) * hd + d]) as f64) + b;
+                    kf[d] = val;
+                    sqk += val * val;
+                }
+                let invk = 1.0 / (sqk / (hd as f64) + eps as f64).sqrt();
+                for d in 0..hd {
+                    kf[d] *= invk * ((kn[d] as f64) + (add_one as f64));
+                }
+                let stride_neox = if prop { pairs } else { hd / 2 };
+                for (i, &freq) in inv_f.iter().enumerate() {
+                    let (idx0, idx1) = if neox {
+                        (i, i + stride_neox)
+                    } else {
+                        (2 * i, 2 * i + 1)
+                    };
+                    let (sn, cs) = ((pos as f64) * (freq as f64)).sin_cos();
+                    let x0 = kf[idx0];
+                    let x1 = kf[idx1];
+                    kf[idx0] = x0 * cs - x1 * sn;
+                    kf[idx1] = x0 * sn + x1 * cs;
+                }
+                for d in 0..hd {
+                    let gpu = bf16_bits_to_f32(kp_h[pool_base + d]) as f64;
+                    if (gpu - kf[d]).abs() > 2.5e-2 {
+                        return Err(format!("qk_norm_rope K case={case_idx} err ({ti},{kh},{d}): {gpu} vs {}", kf[d]));
+                    }
+                }
+
+                let mut vf = vec![0.0f64; hd];
+                let mut sqv = 0.0f64;
+                for d in 0..hd {
+                    let raw = if k_eq_v {
+                        bf16_bits_to_f32(k_orig[(ti * nkv + kh) * hd + d]) as f64
+                    } else {
+                        let b = if case_idx == 0 { vb[kh * hd + d] as f64 } else { 0.0 };
+                        (bf16_bits_to_f32(v_orig[(ti * nkv + kh) * hd + d]) as f64) + b
+                    };
+                    vf[d] = raw;
+                    sqv += raw * raw;
+                }
+                if v_norm {
+                    let invv = 1.0 / (sqv / (hd as f64) + eps as f64).sqrt();
+                    for val in &mut vf {
+                        *val *= invv;
+                    }
+                }
+                for d in 0..hd {
+                    let gpu = bf16_bits_to_f32(vp_h[pool_base + d]) as f64;
+                    if (gpu - vf[d]).abs() > 2.5e-2 {
+                        return Err(format!("qk_norm_rope V case={case_idx} err ({ti},{kh},{d}): {gpu} vs {}", vf[d]));
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. paged_gqa_flash_decode_direct, splitk+merge, and paged_gqa_prefill_causal (SWA + softcap).
+    {
+        let nh = 4usize;
+        let nkv = 2usize;
+        let hd = 64usize;
+        let seq_len = 200usize;
+        let win = 40u32;
+        let scale = 1.0f32 / (hd as f32).sqrt();
+        let softcap = 25.0f32;
+        let num_splits = 4usize;
+        let pf_start = 196usize;
+        let pf_t = 4usize;
+        let page_table = [3u32, 1u32, 0u32, 2u32];
+        let pool_elems = 4 * nkv * 64 * hd;
+
+        let mut k_pool_h = vec![0u16; pool_elems];
+        let mut v_pool_h = vec![0u16; pool_elems];
+        let k_raw = make_bf16_vec(seq_len * nkv * hd, 7501, 0.55);
+        let v_raw = make_bf16_vec(seq_len * nkv * hd, 7502, 0.55);
+        for tok in 0..seq_len {
+            let pp = page_table[tok >> 6] as usize;
+            let sp = tok & 63;
+            for kh in 0..nkv {
+                let dst = ((pp * nkv + kh) * 64 + sp) * hd;
+                let src = (tok * nkv + kh) * hd;
+                k_pool_h[dst..dst + hd].copy_from_slice(&k_raw[src..src + hd]);
+                v_pool_h[dst..dst + hd].copy_from_slice(&v_raw[src..src + hd]);
+            }
+        }
+        let q_pf = make_bf16_vec(pf_t * nh * hd, 7503, 0.55);
+        let q_dec = &q_pf[(pf_t - 1) * nh * hd..];
+
+        let qpf_dev = upload_slice(&ctx, &stream, &q_pf).map_err(|e| e.to_string())?;
+        let qdec_dev = upload_slice(&ctx, &stream, q_dec).map_err(|e| e.to_string())?;
+        let kp_dev = upload_slice(&ctx, &stream, &k_pool_h).map_err(|e| e.to_string())?;
+        let vp_dev = upload_slice(&ctx, &stream, &v_pool_h).map_err(|e| e.to_string())?;
+        let pt_dev = upload_slice(&ctx, &stream, &page_table).map_err(|e| e.to_string())?;
+        let out_dir_dev = alloc_dev_bytes(&ctx, &stream, nh * hd * 2)?;
+        let out_sk_dev = alloc_dev_bytes(&ctx, &stream, nh * hd * 2)?;
+        let out_pf_dev = alloc_dev_bytes(&ctx, &stream, pf_t * nh * hd * 2)?;
+        let po_dev = alloc_dev_bytes(&ctx, &stream, num_splits * nh * hd * 4)?;
+        let pm_dev = alloc_dev_bytes(&ctx, &stream, num_splits * nh * 4)?;
+        let pl_dev = alloc_dev_bytes(&ctx, &stream, num_splits * nh * 4)?;
+
+        let mut qd_p = qdec_dev.dev_ptr();
+        let mut qp_p = qpf_dev.dev_ptr();
+        let mut kp_p = kp_dev.dev_ptr();
+        let mut vp_p = vp_dev.dev_ptr();
+        let mut pt_p = pt_dev.dev_ptr();
+        let mut od_p = out_dir_dev.dev_ptr();
+        let mut osk_p = out_sk_dev.dev_ptr();
+        let mut opf_p = out_pf_dev.dev_ptr();
+        let mut po_p = po_dev.dev_ptr();
+        let mut pm_p = pm_dev.dev_ptr();
+        let mut pl_p = pl_dev.dev_ptr();
+        let mut slp = 0u64;
+        let mut sl_u = seq_len as u32;
+        let mut pf_s_u = pf_start as u32;
+        let mut pf_t_u = pf_t as u32;
+        let mut nh_u = nh as u32;
+        let mut nkv_u = nkv as u32;
+        let mut hd_u = hd as u32;
+        let mut win_u = win;
+        let mut ns_u = num_splits as u32;
+        let mut sc_u = scale;
+        let mut cap_u = softcap;
+
+        let mut p_dir = [
+            addr_of_mut!(qd_p).cast(),
+            addr_of_mut!(kp_p).cast(),
+            addr_of_mut!(vp_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(od_p).cast(),
+            addr_of_mut!(slp).cast(),
+            addr_of_mut!(sl_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(win_u).cast(),
+            addr_of_mut!(sc_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        let mut p_sk = [
+            addr_of_mut!(qd_p).cast(),
+            addr_of_mut!(kp_p).cast(),
+            addr_of_mut!(vp_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(po_p).cast(),
+            addr_of_mut!(pm_p).cast(),
+            addr_of_mut!(pl_p).cast(),
+            addr_of_mut!(slp).cast(),
+            addr_of_mut!(sl_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(win_u).cast(),
+            addr_of_mut!(ns_u).cast(),
+            addr_of_mut!(sc_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        let mut p_mg = [
+            addr_of_mut!(po_p).cast(),
+            addr_of_mut!(pm_p).cast(),
+            addr_of_mut!(pl_p).cast(),
+            addr_of_mut!(osk_p).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(ns_u).cast(),
+        ];
+        let mut p_pf = [
+            addr_of_mut!(qp_p).cast(),
+            addr_of_mut!(kp_p).cast(),
+            addr_of_mut!(vp_p).cast(),
+            addr_of_mut!(pt_p).cast(),
+            addr_of_mut!(opf_p).cast(),
+            addr_of_mut!(pf_s_u).cast(),
+            addr_of_mut!(pf_t_u).cast(),
+            addr_of_mut!(nh_u).cast(),
+            addr_of_mut!(nkv_u).cast(),
+            addr_of_mut!(hd_u).cast(),
+            addr_of_mut!(win_u).cast(),
+            addr_of_mut!(sc_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        // SAFETY: Paged GQA attention launches match exact kernel param contracts and buffer sizes.
+        unsafe {
+            kernels
+                .paged_gqa_flash_decode_direct
+                .launch((nh_u, 1, 1), (128, 1, 1), 0, &stream, false, &mut p_dir)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .paged_gqa_flash_decode_splitk
+                .launch((nh_u, ns_u, 1), (128, 1, 1), 0, &stream, false, &mut p_sk)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .paged_gqa_flash_decode_merge
+                .launch((nh_u, 1, 1), (128, 1, 1), 0, &stream, false, &mut p_mg)
+                .map_err(|e| e.to_string())?;
+            kernels
+                .paged_gqa_prefill_causal
+                .launch((nh_u, pf_t_u, 1), (128, 1, 1), 0, &stream, false, &mut p_pf)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut od_h = vec![0u16; nh * hd];
+        let mut osk_h = vec![0u16; nh * hd];
+        let mut opf_h = vec![0u16; pf_t * nh * hd];
+        out_dir_dev.dtoh_async(&mut od_h, &stream).map_err(|e| e.to_string())?;
+        out_sk_dev.dtoh_async(&mut osk_h, &stream).map_err(|e| e.to_string())?;
+        out_pf_dev.dtoh_async(&mut opf_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+
+        let group = nh / nkv;
+        for ti in 0..pf_t {
+            let kv_end = pf_start + ti + 1;
+            let t0 = kv_end.saturating_sub(win as usize);
+            for qh in 0..nh {
+                let kh = qh / group;
+                let q_off = (ti * nh + qh) * hd;
+                let mut scores = Vec::with_capacity(kv_end - t0);
+                let mut max_s = f64::NEG_INFINITY;
+                for kt in t0..kv_end {
+                    let mut dot = 0.0f64;
+                    let koff = (kt * nkv + kh) * hd;
+                    for d in 0..hd {
+                        dot += (bf16_bits_to_f32(q_pf[q_off + d]) as f64)
+                            * (bf16_bits_to_f32(k_raw[koff + d]) as f64);
+                    }
+                    let raw_s = dot * (scale as f64);
+                    let s = (softcap as f64) * (raw_s / (softcap as f64)).tanh();
+                    max_s = max_s.max(s);
+                    scores.push((kt, s));
+                }
+                let mut exp_sum = 0.0f64;
+                let mut acc = vec![0.0f64; hd];
+                for &(kt, s) in &scores {
+                    let w = (s - max_s).exp();
+                    exp_sum += w;
+                    let voff = (kt * nkv + kh) * hd;
+                    for d in 0..hd {
+                        acc[d] += w * (bf16_bits_to_f32(v_raw[voff + d]) as f64);
+                    }
+                }
+                for d in 0..hd {
+                    let cpu = acc[d] / exp_sum;
+                    let gpf = bf16_bits_to_f32(opf_h[q_off + d]) as f64;
+                    if (gpf - cpu).abs() > 2e-2 {
+                        return Err(format!("paged_gqa_prefill_causal err ({ti},{qh},{d}): {gpf} vs {cpu}"));
+                    }
+                    if ti == pf_t - 1 {
+                        let gd = bf16_bits_to_f32(od_h[qh * hd + d]) as f64;
+                        let gsk = bf16_bits_to_f32(osk_h[qh * hd + d]) as f64;
+                        if (gd - cpu).abs() > 2e-2 || (gsk - cpu).abs() > 2e-2 || (gd - gsk).abs() > 1e-2 {
+                            return Err(format!(
+                                "paged_gqa_decode mismatch ({qh},{d}): dir={gd} sk={gsk} cpu={cpu}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. logit_softcap_f32.
+    {
+        let n = 515usize;
+        let cap = 30.0f32;
+        let logits_in = make_f32_vec(n, 7601, 45.0);
+        let l_dev = upload_slice(&ctx, &stream, &logits_in).map_err(|e| e.to_string())?;
+        let mut lp = l_dev.dev_ptr();
+        let mut n_u = n as u32;
+        let mut cap_u = cap;
+        let mut params = [
+            addr_of_mut!(lp).cast(),
+            addr_of_mut!(n_u).cast(),
+            addr_of_mut!(cap_u).cast(),
+        ];
+        // SAFETY: logit_softcap_f32 updates n floats in-place cleanly.
+        unsafe {
+            kernels
+                .logit_softcap_f32
+                .launch((n_u.div_ceil(256), 1, 1), (256, 1, 1), 0, &stream, false, &mut params)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut out_h = vec![0.0f32; n];
+        l_dev.dtoh_async(&mut out_h, &stream).map_err(|e| e.to_string())?;
+        stream.sync().map_err(|e| e.to_string())?;
+        for i in 0..n {
+            let cpu = (cap as f64) * ((logits_in[i] as f64) / (cap as f64)).tanh();
+            let gpu = out_h[i] as f64;
+            if (gpu - cpu).abs() > 1e-4 {
+                return Err(format!("logit_softcap_f32 err {i}: {gpu} vs {cpu}"));
+            }
+        }
+    }
+
+    // 7. gemv_{bf16,fp8,nvfp4}_t1_geglu and linear_{bf16,fp8,nvfp4}_geglu.
+    {
+        let inter = 32usize;
+        let cols = 256usize;
+        let t_cnt = 4usize;
+        let x_bf16 = make_bf16_vec(t_cnt * cols, 7701, 0.35);
+        let g_bf16 = make_bf16_vec(inter * cols, 7702, 0.3);
+        let u_bf16 = make_bf16_vec(inter * cols, 7703, 0.3);
+        let mut comb_bf16 = Vec::with_capacity(2 * inter * cols);
+        comb_bf16.extend_from_slice(&g_bf16);
+        comb_bf16.extend_from_slice(&u_bf16);
+
+        let x_dev = upload_slice(&ctx, &stream, &x_bf16).map_err(|e| e.to_string())?;
+        let y1_dev = alloc_dev_bytes(&ctx, &stream, inter * 2)?;
+        let ym_dev = alloc_dev_bytes(&ctx, &stream, t_cnt * inter * 2)?;
+
+        let mut cpu_geglu = vec![0.0f64; t_cnt * inter];
+        for ti in 0..t_cnt {
+            for r in 0..inter {
+                let mut sg = 0.0f64;
+                let mut su = 0.0f64;
+                for c in 0..cols {
+                    let xv = bf16_bits_to_f32(x_bf16[ti * cols + c]) as f64;
+                    sg += (bf16_bits_to_f32(g_bf16[r * cols + c]) as f64) * xv;
+                    su += (bf16_bits_to_f32(u_bf16[r * cols + c]) as f64) * xv;
+                }
+                cpu_geglu[ti * inter + r] = gelu_tanh_f64(sg) * su;
+            }
+        }
+
+        for mode in [DenseQuantMode::Bf16, DenseQuantMode::Fp8, DenseQuantMode::Nvfp4] {
+            y1_dev.memset_zero_async(inter * 2, &stream).map_err(|e| e.to_string())?;
+            ym_dev.memset_zero_async(t_cnt * inter * 2, &stream).map_err(|e| e.to_string())?;
+            let mut xp = x_dev.dev_ptr();
+            let mut y1p = y1_dev.dev_ptr();
+            let mut ymp = ym_dev.dev_ptr();
+            let mut ap = 0u64;
+            let mut xs = 0u64;
+            let mut n_u = inter as u32;
+            let mut c_u = cols as u32;
+            let mut t_u = t_cnt as u32;
+
+            match mode {
+                DenseQuantMode::Bf16 => {
+                    let w_dev = upload_slice(&ctx, &stream, &comb_bf16).map_err(|e| e.to_string())?;
+                    let mut wp = w_dev.dev_ptr();
+                    let mut p1 = [
+                        addr_of_mut!(xp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(y1p).cast(),
+                        addr_of_mut!(ap).cast(),
+                        addr_of_mut!(xs).cast(),
+                        addr_of_mut!(n_u).cast(),
+                        addr_of_mut!(c_u).cast(),
+                    ];
+                    let mut pm = [
+                        addr_of_mut!(xp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(ymp).cast(),
+                        addr_of_mut!(ap).cast(),
+                        addr_of_mut!(xs).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(n_u).cast(),
+                        addr_of_mut!(c_u).cast(),
+                    ];
+                    // SAFETY: BF16 GeGLU GEMV + batched linear kernels operate inside allocated bounds.
+                    unsafe {
+                        kernels.gemv_bf16_t1_geglu.launch(
+                            (n_u.div_ceil(4), 1, 1), (128, 1, 1), c_u * 4, &stream, false, &mut p1
+                        ).map_err(|e| e.to_string())?;
+                        kernels.linear_bf16_geglu.launch(
+                            (n_u.div_ceil(16), t_u.div_ceil(8), 1), (256, 1, 1), 0, &stream, false, &mut pm
+                        ).map_err(|e| e.to_string())?;
+                    }
+                }
+                DenseQuantMode::Fp8 => {
+                    let ql = quantize_bf16_matrix_gpu(
+                        &ctx, &stream, &q_kernels, &mut scratch, &comb_bf16, inter * 2, cols, DenseQuantMode::Fp8
+                    ).map_err(|e| e.to_string())?;
+                    let QuantLinear::Fp8 { w, scales, .. } = ql else {
+                        return Err("expected Fp8 linear".into());
+                    };
+                    let mut wp = w.dev_ptr();
+                    let mut sp = scales.dev_ptr();
+                    let mut p1 = [
+                        addr_of_mut!(xp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(sp).cast(),
+                        addr_of_mut!(y1p).cast(),
+                        addr_of_mut!(ap).cast(),
+                        addr_of_mut!(xs).cast(),
+                        addr_of_mut!(n_u).cast(),
+                        addr_of_mut!(c_u).cast(),
+                    ];
+                    let mut pm = [
+                        addr_of_mut!(xp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(sp).cast(),
+                        addr_of_mut!(ymp).cast(),
+                        addr_of_mut!(ap).cast(),
+                        addr_of_mut!(xs).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(n_u).cast(),
+                        addr_of_mut!(c_u).cast(),
+                    ];
+                    // SAFETY: FP8 GeGLU kernels match 2*inter weight+scale contract.
+                    unsafe {
+                        kernels.gemv_fp8_t1_geglu.launch(
+                            (n_u.div_ceil(4), 1, 1), (128, 1, 1), c_u * 4, &stream, false, &mut p1
+                        ).map_err(|e| e.to_string())?;
+                        kernels.linear_fp8_geglu.launch(
+                            (n_u.div_ceil(16), t_u.div_ceil(8), 1), (256, 1, 1), 0, &stream, false, &mut pm
+                        ).map_err(|e| e.to_string())?;
+                    }
+                }
+                DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad => {
+                    let gq = quantize_bf16_matrix_gpu(
+                        &ctx, &stream, &q_kernels, &mut scratch, &g_bf16, inter, cols, mode
+                    ).map_err(|e| e.to_string())?;
+                    let uq = quantize_bf16_matrix_gpu(
+                        &ctx, &stream, &q_kernels, &mut scratch, &u_bf16, inter, cols, mode
+                    ).map_err(|e| e.to_string())?;
+                    let (
+                        QuantLinear::Nvfp4 { packed: gp, scales: gs, scale2: gs2, use_hadamard, .. },
+                        QuantLinear::Nvfp4 { packed: up, scales: us, scale2: us2, .. },
+                    ) = (gq, uq) else {
+                        return Err("expected Nvfp4 pair".into());
+                    };
+                    let mut g_s2 = [0.0f32; 1];
+                    let mut u_s2 = [0.0f32; 1];
+                    gs2.dtoh_async(&mut g_s2, &stream).map_err(|e| e.to_string())?;
+                    us2.dtoh_async(&mut u_s2, &stream).map_err(|e| e.to_string())?;
+                    stream.sync().map_err(|e| e.to_string())?;
+                    let half_w = inter * cols / 2;
+                    let half_s = inter * cols / 16;
+                    let mut hp = vec![0u8; half_w * 2];
+                    let mut hs = vec![0u8; half_s * 2];
+                    gp.dtoh_async(&mut hp[..half_w], &stream).map_err(|e| e.to_string())?;
+                    up.dtoh_async(&mut hp[half_w..], &stream).map_err(|e| e.to_string())?;
+                    gs.dtoh_async(&mut hs[..half_s], &stream).map_err(|e| e.to_string())?;
+                    us.dtoh_async(&mut hs[half_s..], &stream).map_err(|e| e.to_string())?;
+                    stream.sync().map_err(|e| e.to_string())?;
+                    let p_dev = upload_slice(&ctx, &stream, &hp).map_err(|e| e.to_string())?;
+                    let s_dev = upload_slice(&ctx, &stream, &hs).map_err(|e| e.to_string())?;
+                    let s2_dev = upload_slice(&ctx, &stream, &[g_s2[0], u_s2[0]]).map_err(|e| e.to_string())?;
+                    let mut wp = p_dev.dev_ptr();
+                    let mut sp = s_dev.dev_ptr();
+                    let mut s2p = s2_dev.dev_ptr();
+                    let mut had_u = use_hadamard;
+                    let gemv_smem = 16 + c_u * 2 + c_u.saturating_sub(2048) * 4;
+                    let mut p1 = [
+                        addr_of_mut!(xp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(sp).cast(),
+                        addr_of_mut!(s2p).cast(),
+                        addr_of_mut!(y1p).cast(),
+                        addr_of_mut!(ap).cast(),
+                        addr_of_mut!(xs).cast(),
+                        addr_of_mut!(n_u).cast(),
+                        addr_of_mut!(c_u).cast(),
+                        addr_of_mut!(had_u).cast(),
+                    ];
+                    let mut pm = [
+                        addr_of_mut!(xp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(sp).cast(),
+                        addr_of_mut!(s2p).cast(),
+                        addr_of_mut!(ymp).cast(),
+                        addr_of_mut!(ap).cast(),
+                        addr_of_mut!(xs).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(n_u).cast(),
+                        addr_of_mut!(c_u).cast(),
+                        addr_of_mut!(had_u).cast(),
+                    ];
+                    // SAFETY: NVFP4 GeGLU kernels consume concatenated [gate; up] and 2-f32 scale2.
+                    unsafe {
+                        kernels.gemv_nvfp4_t1_geglu.launch(
+                            (n_u.div_ceil(4), 1, 1), (128, 1, 1), gemv_smem, &stream, false, &mut p1
+                        ).map_err(|e| e.to_string())?;
+                        kernels.linear_nvfp4_geglu.launch(
+                            (n_u.div_ceil(16), t_u.div_ceil(8), 1), (256, 1, 1), 0, &stream, false, &mut pm
+                        ).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            let mut y1_h = vec![0u16; inter];
+            let mut ym_h = vec![0u16; t_cnt * inter];
+            y1_dev.dtoh_async(&mut y1_h, &stream).map_err(|e| e.to_string())?;
+            ym_dev.dtoh_async(&mut ym_h, &stream).map_err(|e| e.to_string())?;
+            stream.sync().map_err(|e| e.to_string())?;
+
+            for r in 0..inter {
+                let g1 = bf16_bits_to_f32(y1_h[r]);
+                let gm = bf16_bits_to_f32(ym_h[r]);
+                if (g1 - gm).abs() > 4e-2 {
+                    return Err(format!("geglu {mode:?} t1 vs tm row {r}: {g1} vs {gm}"));
+                }
+            }
+            let ym_f64: Vec<f64> = ym_h.iter().map(|&b| bf16_bits_to_f32(b) as f64).collect();
+            let cos = cosine_f64(&ym_f64, &cpu_geglu);
+            let min_cos = if mode == DenseQuantMode::Nvfp4 { 0.985 } else { 0.998 };
+            if cos < min_cos {
+                return Err(format!("geglu {mode:?} cosine {cos:.5} < {min_cos}"));
+            }
+        }
+    }
+
+    // 8. lm_head_logits_{bf16,fp8,nvfp4} + lm_head_topk_{bf16,fp8,nvfp4} + lm_head_topk_reduce.
+    {
+        let vocab = 256usize;
+        let h = 256usize;
+        let k_top = 8usize;
+        let cap = 30.0f32;
+        let n_parts = vocab.div_ceil(64);
+        let h_bf16 = make_bf16_vec(h, 7801, 0.35);
+        let w_bf16 = make_bf16_vec(vocab * h, 7802, 0.45);
+        let h_dev = upload_slice(&ctx, &stream, &h_bf16).map_err(|e| e.to_string())?;
+        let out_logits_dev = alloc_dev_bytes(&ctx, &stream, vocab * 4)?;
+        let ps_dev = alloc_dev_bytes(&ctx, &stream, n_parts * 16 * 4)?;
+        let pi_dev = alloc_dev_bytes(&ctx, &stream, n_parts * 16 * 4)?;
+        let os_dev = alloc_dev_bytes(&ctx, &stream, k_top * 4)?;
+        let oi_dev = alloc_dev_bytes(&ctx, &stream, k_top * 4)?;
+
+        for mode in [
+            DenseQuantMode::Bf16,
+            DenseQuantMode::Fp8,
+            DenseQuantMode::Nvfp4NoHad,
+        ] {
+            let mut hp = h_dev.dev_ptr();
+            let mut out_lp = out_logits_dev.dev_ptr();
+            let mut psp = ps_dev.dev_ptr();
+            let mut pip = pi_dev.dev_ptr();
+            let mut osp = os_dev.dev_ptr();
+            let mut oip = oi_dev.dev_ptr();
+            let mut t_u = 1u32;
+            let mut v_u = vocab as u32;
+            let mut h_u = h as u32;
+            let mut np_u = n_parts as u32;
+            let mut k_u = k_top as u32;
+            let mut cap_u = cap;
+
+            let cpu_ref: Vec<f64> = match mode {
+                DenseQuantMode::Bf16 => {
+                    let ql = quantize_bf16_matrix_gpu(
+                        &ctx, &stream, &q_kernels, &mut scratch, &w_bf16, vocab, h, mode
+                    ).map_err(|e| e.to_string())?;
+                    let QuantLinear::Bf16 { w, .. } = ql else {
+                        return Err("expected Bf16 lm_head".into());
+                    };
+                    let mut wp = w.dev_ptr();
+                    let mut lp = [
+                        addr_of_mut!(hp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(out_lp).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(v_u).cast(),
+                        addr_of_mut!(h_u).cast(),
+                    ];
+                    let mut tp = [
+                        addr_of_mut!(hp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(psp).cast(),
+                        addr_of_mut!(pip).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(v_u).cast(),
+                        addr_of_mut!(h_u).cast(),
+                        addr_of_mut!(np_u).cast(),
+                    ];
+                    // SAFETY: lm_head BF16 logits and topk kernels match buffer bounds cleanly.
+                    unsafe {
+                        kernels.lm_head_logits_bf16.launch(
+                            (v_u.div_ceil(4), 1, 1), (128, 1, 1), 0, &stream, false, &mut lp
+                        ).map_err(|e| e.to_string())?;
+                        kernels.lm_head_topk_bf16.launch(
+                            (np_u, 1, 1), (128, 1, 1), 0, &stream, false, &mut tp
+                        ).map_err(|e| e.to_string())?;
+                    }
+                    (0..vocab)
+                        .map(|r| {
+                            let mut dot = 0.0f64;
+                            for d in 0..h {
+                                dot += (bf16_bits_to_f32(w_bf16[r * h + d]) as f64)
+                                    * (bf16_bits_to_f32(h_bf16[d]) as f64);
+                            }
+                            (cap as f64) * (dot / (cap as f64)).tanh()
+                        })
+                        .collect()
+                }
+                DenseQuantMode::Fp8 => {
+                    let ql = quantize_bf16_matrix_gpu(
+                        &ctx, &stream, &q_kernels, &mut scratch, &w_bf16, vocab, h, mode
+                    ).map_err(|e| e.to_string())?;
+                    let QuantLinear::Fp8 { w, scales, .. } = ql else {
+                        return Err("expected Fp8 lm_head".into());
+                    };
+                    let mut h_w = vec![0u8; w.bytes];
+                    let mut h_s = vec![0.0f32; vocab];
+                    w.dtoh_async(&mut h_w, &stream).map_err(|e| e.to_string())?;
+                    scales.dtoh_async(&mut h_s, &stream).map_err(|e| e.to_string())?;
+                    stream.sync().map_err(|e| e.to_string())?;
+
+                    let mut wp = w.dev_ptr();
+                    let mut sp = scales.dev_ptr();
+                    let mut lp = [
+                        addr_of_mut!(hp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(sp).cast(),
+                        addr_of_mut!(out_lp).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(v_u).cast(),
+                        addr_of_mut!(h_u).cast(),
+                    ];
+                    let mut tp = [
+                        addr_of_mut!(hp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(sp).cast(),
+                        addr_of_mut!(psp).cast(),
+                        addr_of_mut!(pip).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(v_u).cast(),
+                        addr_of_mut!(h_u).cast(),
+                        addr_of_mut!(np_u).cast(),
+                    ];
+                    // SAFETY: lm_head FP8 logits and topk kernels match buffer bounds cleanly.
+                    unsafe {
+                        kernels.lm_head_logits_fp8.launch(
+                            (v_u.div_ceil(4), 1, 1), (128, 1, 1), 0, &stream, false, &mut lp
+                        ).map_err(|e| e.to_string())?;
+                        kernels.lm_head_topk_fp8.launch(
+                            (np_u, 1, 1), (128, 1, 1), 0, &stream, false, &mut tp
+                        ).map_err(|e| e.to_string())?;
+                    }
+                    (0..vocab)
+                        .map(|r| {
+                            let s = h_s[r] as f64;
+                            let mut dot = 0.0f64;
+                            for d in 0..h {
+                                dot += (signed_e4m3_to_f32(h_w[r * h + d]) as f64)
+                                    * s
+                                    * (bf16_bits_to_f32(h_bf16[d]) as f64);
+                            }
+                            (cap as f64) * (dot / (cap as f64)).tanh()
+                        })
+                        .collect()
+                }
+                DenseQuantMode::Nvfp4NoHad | DenseQuantMode::Nvfp4 => {
+                    let ql = quantize_bf16_matrix_gpu(
+                        &ctx, &stream, &q_kernels, &mut scratch, &w_bf16, vocab, h, DenseQuantMode::Nvfp4NoHad
+                    ).map_err(|e| e.to_string())?;
+                    let QuantLinear::Nvfp4 { packed, scales, scale2, .. } = ql else {
+                        return Err("expected Nvfp4 lm_head".into());
+                    };
+                    let mut hp_u8 = vec![0u8; packed.bytes];
+                    let mut hs_u8 = vec![0u8; scales.bytes];
+                    let mut hs2 = [0.0f32; 1];
+                    packed.dtoh_async(&mut hp_u8, &stream).map_err(|e| e.to_string())?;
+                    scales.dtoh_async(&mut hs_u8, &stream).map_err(|e| e.to_string())?;
+                    scale2.dtoh_async(&mut hs2, &stream).map_err(|e| e.to_string())?;
+                    stream.sync().map_err(|e| e.to_string())?;
+
+                    let mut wp = packed.dev_ptr();
+                    let mut sp = scales.dev_ptr();
+                    let mut sc2 = hs2[0];
+                    let mut lp = [
+                        addr_of_mut!(hp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(sp).cast(),
+                        addr_of_mut!(sc2).cast(),
+                        addr_of_mut!(out_lp).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(v_u).cast(),
+                        addr_of_mut!(h_u).cast(),
+                    ];
+                    let mut tp = [
+                        addr_of_mut!(hp).cast(),
+                        addr_of_mut!(wp).cast(),
+                        addr_of_mut!(sp).cast(),
+                        addr_of_mut!(sc2).cast(),
+                        addr_of_mut!(psp).cast(),
+                        addr_of_mut!(pip).cast(),
+                        addr_of_mut!(t_u).cast(),
+                        addr_of_mut!(v_u).cast(),
+                        addr_of_mut!(h_u).cast(),
+                        addr_of_mut!(np_u).cast(),
+                    ];
+                    // SAFETY: lm_head NVFP4 logits and topk kernels match buffer bounds cleanly.
+                    unsafe {
+                        kernels.lm_head_logits_nvfp4.launch(
+                            (v_u.div_ceil(4), 1, 1), (128, 1, 1), 0, &stream, false, &mut lp
+                        ).map_err(|e| e.to_string())?;
+                        kernels.lm_head_topk_nvfp4.launch(
+                            (np_u, 1, 1), (128, 1, 1), 0, &stream, false, &mut tp
+                        ).map_err(|e| e.to_string())?;
+                    }
+                    let mut row_f32 = vec![0.0f32; h];
+                    (0..vocab)
+                        .map(|r| {
+                            dequant_nvfp4_row_f32(
+                                &hp_u8[r * (h / 2)..(r + 1) * (h / 2)],
+                                &hs_u8[r * (h / 16)..(r + 1) * (h / 16)],
+                                hs2[0],
+                                h,
+                                &mut row_f32,
+                            );
+                            let mut dot = 0.0f64;
+                            for d in 0..h {
+                                dot += (row_f32[d] as f64) * (bf16_bits_to_f32(h_bf16[d]) as f64);
+                            }
+                            (cap as f64) * (dot / (cap as f64)).tanh()
+                        })
+                        .collect()
+                }
+            };
+
+            let mut sc_p = [
+                addr_of_mut!(out_lp).cast(),
+                addr_of_mut!(v_u).cast(),
+                addr_of_mut!(cap_u).cast(),
+            ];
+            let mut red_p = [
+                addr_of_mut!(psp).cast(),
+                addr_of_mut!(pip).cast(),
+                addr_of_mut!(osp).cast(),
+                addr_of_mut!(oip).cast(),
+                addr_of_mut!(t_u).cast(),
+                addr_of_mut!(np_u).cast(),
+                addr_of_mut!(k_u).cast(),
+                addr_of_mut!(cap_u).cast(),
+            ];
+            // SAFETY: softcap and lm_head_topk_reduce consume populated logit and stage-1 buffers.
+            unsafe {
+                kernels.logit_softcap_f32.launch(
+                    (v_u.div_ceil(256), 1, 1), (256, 1, 1), 0, &stream, false, &mut sc_p
+                ).map_err(|e| e.to_string())?;
+                kernels.lm_head_topk_reduce.launch(
+                    (1, 1, 1), (256, 1, 1), 0, &stream, false, &mut red_p
+                ).map_err(|e| e.to_string())?;
+            }
+
+            let mut gpu_logits = vec![0.0f32; vocab];
+            let mut top_scores = vec![0.0f32; k_top];
+            let mut top_ids = vec![0u32; k_top];
+            out_logits_dev.dtoh_async(&mut gpu_logits, &stream).map_err(|e| e.to_string())?;
+            os_dev.dtoh_async(&mut top_scores, &stream).map_err(|e| e.to_string())?;
+            oi_dev.dtoh_async(&mut top_ids, &stream).map_err(|e| e.to_string())?;
+            stream.sync().map_err(|e| e.to_string())?;
+
+            let mut gpu_f64 = Vec::with_capacity(vocab);
+            for r in 0..vocab {
+                let gv = gpu_logits[r] as f64;
+                gpu_f64.push(gv);
+                if (gv - cpu_ref[r]).abs() > 2e-2 {
+                    return Err(format!("lm_head_logits {mode:?} err row {r}: {gv} vs {}", cpu_ref[r]));
+                }
+            }
+            if cosine_f64(&gpu_f64, &cpu_ref) < 0.9999 {
+                return Err(format!("lm_head_logits {mode:?} cosine below 0.9999"));
+            }
+
+            let mut ranked: Vec<(u32, f32)> = gpu_logits
+                .iter()
+                .enumerate()
+                .map(|(id, &val)| (id as u32, val))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for ki in 0..k_top {
+                if top_ids[ki] != ranked[ki].0 || (top_scores[ki] - ranked[ki].1).abs() > 1e-3 {
+                    return Err(format!(
+                        "lm_head_topk {mode:?} rank {ki} mismatch: got ({}, {}) vs expected ({}, {})",
+                        top_ids[ki], top_scores[ki], ranked[ki].0, ranked[ki].1
+                    ));
+                }
+            }
+        }
     }
 
     Ok(())

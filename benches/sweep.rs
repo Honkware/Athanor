@@ -9,7 +9,7 @@ use athanor_quant::blocks::{
     repack_q4k_to_r4,
 };
 use athanor_quant::matmul::{MatmulScratch, default_matmul};
-use athanor_quant::pack_abi::{CudaGraphBenchResult, run_cuda_graph_bench};
+use athanor_quant::{PtxTarget, probe_cuda_device};
 use athanor_runtime::{LoadedModel, TraceRecorder};
 use athanor_sched::radix::{KV_PAGE_TOKENS, PhysicalPagePool, RadixState, RetainedPayload};
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, TokenBitmask};
@@ -102,7 +102,7 @@ struct SweepReport {
     radix_warm_turn_tps: f64,
     mask_latency_us: f64,
     quant_kernels: Vec<QuantKernelBench>,
-    cuda_blackwell_bench: Option<CudaGraphBenchResult>,
+    gpu_device: Option<serde_json::Value>,
     bench_receipt: athanor_verify::bench_guard::BenchReceipt,
     trace_path: String,
 }
@@ -490,30 +490,17 @@ fn main() -> Result<()> {
         json!({ "calls": mask_calls, "mean_us": mask_latency_us }),
     );
 
-    let cuda_blackwell_bench = match run_cuda_graph_bench(4096, 4096, 200) {
-        Some(Ok(res)) => {
-            let dur_us = ((res.graph_us_per_step * 200.0).max(1.0)) as u64;
-            recorder.record_gpu_stream_span(
-                "GPU Stream 0",
-                "cuda_graph_decode_loopback",
-                clock_us,
-                dur_us,
-                json!({
-                    "eager_us": res.eager_us_per_step,
-                    "graph_us": res.graph_us_per_step,
-                    "nvfp4_gb_s": res.nvfp4_gemv_gb_s,
-                    "q4k_gb_s": res.q4k_gemv_gb_s,
-                    "fused_attn_us": res.fused_attn_us,
-                    "parity_ok": res.parity_ok,
-                }),
-            );
-            Some(res)
-        }
-        Some(Err(err)) => {
-            return Err(anyhow::anyhow!("cuda graph bench failed: {err}"));
-        }
-        None => None,
-    };
+    let gpu_device = probe_cuda_device(0).map(|dev| {
+        json!({
+            "ordinal": dev.ordinal,
+            "name": dev.name,
+            "cc": format!("{}.{}", dev.cc_major, dev.cc_minor),
+            "ptx_target": PtxTarget::from_device(&dev).target_str(),
+            "sm_count": dev.sm_count,
+            "total_vram_bytes": dev.total_vram_bytes,
+            "theoretical_bw_gb_s": dev.theoretical_bw_gb_s(),
+        })
+    });
 
     let trace_path = match &args.trace_dir {
         Some(dir) => {
@@ -535,7 +522,7 @@ fn main() -> Result<()> {
         radix_warm_turn_tps,
         mask_latency_us,
         quant_kernels,
-        cuda_blackwell_bench,
+        gpu_device,
         bench_receipt: receipt.clone(),
         trace_path: trace_path.display().to_string(),
     };

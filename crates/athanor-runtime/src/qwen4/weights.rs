@@ -677,10 +677,13 @@ pub fn upload_slice<T>(
     Ok(buf)
 }
 
-pub fn quantize_bf16_matrix_gpu(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_bf16_matrix_fns(
     ctx: &CudaDriverContext,
     stream: &CudaStream,
-    kernels: &Qwen4Kernels,
+    reduce_absmax_fn: &athanor_quant::CudaFunction,
+    quantize_fp8_fn: &athanor_quant::CudaFunction,
+    quantize_nvfp4_fn: &athanor_quant::CudaFunction,
     scratch: &mut GpuQuantScratch,
     src_bf16: &[u16],
     rows: usize,
@@ -728,9 +731,7 @@ pub fn quantize_bf16_matrix_gpu(
             ];
             // SAFETY: PTX signature and staged device buffers match verbatim.
             unsafe {
-                kernels
-                    .quantize_bf16_to_fp8
-                    .launch((gx, 1, 1), (128, 1, 1), 0, stream, false, &mut params)?;
+                quantize_fp8_fn.launch((gx, 1, 1), (128, 1, 1), 0, stream, false, &mut params)?;
             }
             stream.sync()?;
             Ok(QuantLinear::Fp8 {
@@ -757,7 +758,7 @@ pub fn quantize_bf16_matrix_gpu(
             ];
             // SAFETY: reduce_absmax_bf16 reads src_bf16[n] and atomically updates amax_dev.
             unsafe {
-                kernels.reduce_absmax_bf16.launch(
+                reduce_absmax_fn.launch(
                     (red_gx, 1, 1),
                     (256, 1, 1),
                     0,
@@ -797,14 +798,7 @@ pub fn quantize_bf16_matrix_gpu(
             ];
             // SAFETY: quantize_bf16_to_nvfp4 matches buffer sizes rows*cols/2 and rows*cols/16.
             unsafe {
-                kernels.quantize_bf16_to_nvfp4.launch(
-                    (q_gx, 1, 1),
-                    (128, 1, 1),
-                    0,
-                    stream,
-                    false,
-                    &mut q_params,
-                )?;
+                quantize_nvfp4_fn.launch((q_gx, 1, 1), (128, 1, 1), 0, stream, false, &mut q_params)?;
             }
             stream.sync()?;
             Ok(QuantLinear::Nvfp4 {
@@ -817,6 +811,31 @@ pub fn quantize_bf16_matrix_gpu(
             })
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn quantize_bf16_matrix_gpu(
+    ctx: &CudaDriverContext,
+    stream: &CudaStream,
+    kernels: &Qwen4Kernels,
+    scratch: &mut GpuQuantScratch,
+    src_bf16: &[u16],
+    rows: usize,
+    cols: usize,
+    mode: DenseQuantMode,
+) -> Result<QuantLinear, RuntimeError> {
+    quantize_bf16_matrix_fns(
+        ctx,
+        stream,
+        &kernels.reduce_absmax_bf16,
+        &kernels.quantize_bf16_to_fp8,
+        &kernels.quantize_bf16_to_nvfp4,
+        scratch,
+        src_bf16,
+        rows,
+        cols,
+        mode,
+    )
 }
 
 pub(crate) fn quantize_swiglu_pair_gpu(
@@ -1619,6 +1638,30 @@ pub fn load_qwen4_and_dflash(
     ))
 }
 
+pub(crate) fn resolve_dflash_dir_paths(
+    model_dir: &Path,
+    explicit_dir: Option<&Path>,
+) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, RuntimeError> {
+    if let Some(dir) = explicit_dir {
+        let cfg_path = dir.join("config.json");
+        let weights_path = dir.join("model.safetensors");
+        if !dir.is_dir() || !cfg_path.is_file() || !weights_path.is_file() {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "explicit dflash_dir {} must contain config.json and model.safetensors",
+                dir.display()
+            )));
+        }
+        return Ok(Some((cfg_path, weights_path)));
+    }
+    let df_dir = model_dir.join("dflash2");
+    let df_cfg_path = df_dir.join("config.json");
+    let df_weights_path = df_dir.join("model.safetensors");
+    if !df_cfg_path.is_file() || !df_weights_path.is_file() {
+        return Ok(None);
+    }
+    Ok(Some((df_cfg_path, df_weights_path)))
+}
+
 fn load_dflash_if_present(
     model_dir: &Path,
     ctx: &Arc<CudaDriverContext>,
@@ -1628,12 +1671,11 @@ fn load_dflash_if_present(
     dims: &Qwen4Dims,
     opts: &Qwen4Options,
 ) -> Result<Option<DFlash2Module>, RuntimeError> {
-    let df_dir = model_dir.join("dflash2");
-    let df_cfg_path = df_dir.join("config.json");
-    let df_weights_path = df_dir.join("model.safetensors");
-    if !df_cfg_path.is_file() || !df_weights_path.is_file() {
+    let Some((df_cfg_path, df_weights_path)) =
+        resolve_dflash_dir_paths(model_dir, opts.dflash_dir.as_deref())?
+    else {
         return Ok(None);
-    }
+    };
 
     let cfg_v: Value = serde_json::from_str(&std::fs::read_to_string(&df_cfg_path)?)?;
     let df_cfg = cfg_v.get("dflash_config").unwrap_or(&cfg_v);
@@ -1864,4 +1906,61 @@ fn load_dflash_if_present(
         succ_codebook,
         df_layers,
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_dflash_dir_paths;
+    use crate::engine::RuntimeError;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn make_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_qwen4_weights_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolve_dflash_dir_prefers_explicit_and_errors_when_incomplete() {
+        let root = make_temp_dir("dflash_paths");
+        let model_dir = root.join("target");
+        let fallback_dir = model_dir.join("dflash2");
+        let ext_dir = root.join("ext_dflash");
+        fs::create_dir_all(&fallback_dir).unwrap();
+        fs::create_dir_all(&ext_dir).unwrap();
+
+        // Missing fallback returns None cleanly.
+        assert!(resolve_dflash_dir_paths(&model_dir, None).unwrap().is_none());
+
+        // Populated fallback is picked when dflash_dir is None.
+        fs::write(fallback_dir.join("config.json"), "{}").unwrap();
+        fs::write(fallback_dir.join("model.safetensors"), "stub").unwrap();
+        let (fb_cfg, fb_st) = resolve_dflash_dir_paths(&model_dir, None).unwrap().unwrap();
+        assert_eq!(fb_cfg, fallback_dir.join("config.json"));
+        assert_eq!(fb_st, fallback_dir.join("model.safetensors"));
+
+        // Explicit dir missing model.safetensors must error even when fallback exists.
+        fs::write(ext_dir.join("config.json"), "{}").unwrap();
+        let err = resolve_dflash_dir_paths(&model_dir, Some(&ext_dir)).unwrap_err();
+        assert!(matches!(err, RuntimeError::InvalidArgument(_)));
+
+        // Populated explicit dir takes precedence over model_dir/dflash2.
+        fs::write(ext_dir.join("model.safetensors"), "ext").unwrap();
+        let (ex_cfg, ex_st) = resolve_dflash_dir_paths(&model_dir, Some(&ext_dir))
+            .unwrap()
+            .unwrap();
+        assert_eq!(ex_cfg, ext_dir.join("config.json"));
+        assert_eq!(ex_st, ext_dir.join("model.safetensors"));
+
+        let _ = fs::remove_dir_all(&root); // ignore: best-effort cleanup of temp test directory.
+    }
 }

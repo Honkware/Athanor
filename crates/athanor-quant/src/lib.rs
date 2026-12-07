@@ -3,7 +3,6 @@ pub mod checkpoint;
 pub mod cuda_driver;
 pub mod kv_codec;
 pub mod matmul;
-pub mod pack_abi;
 pub mod ple;
 pub mod ptx;
 pub mod tokenizer;
@@ -22,7 +21,7 @@ pub use checkpoint::{
 };
 pub use cuda_driver::{
     CudaBuffer, CudaDriverContext, CudaDriverDeviceInfo, CudaEvent, CudaFunction, CudaGraphExec,
-    CudaModule, CudaPinnedBuf, CudaStream,
+    CudaModule, CudaPinnedBuf, CudaStream, cuda_device_count, probe_cuda_device,
 };
 pub use kv_codec::{
     Bf16KvCodec, HqE8KvCodec, IsoQuantKvCodec, KvCodec, KvRingWords, Nvfp4Row144KvCodec,
@@ -31,14 +30,6 @@ pub use kv_codec::{
 pub use matmul::{
     Avx2Matmul, MatmulScratch, QuantizedMatmul, ScalarMatmul, default_matmul,
     dot_q4k_f32_with_scratch,
-};
-pub use pack_abi::{
-    CudaDeviceInfo, CudaGraphBenchResult, GpuLayerUpload, GpuModelConfig, GpuModelHandle,
-    GpuTensorDesc, KernelTableV1, PACK_ABI_VERSION, PACK_MAGIC, PackInfo, builtin_pack_info,
-    cuda_argmax_f32_host, cuda_bf16_gemv_host, cuda_f16_gemv_host, cuda_fused_decode_attn_host,
-    cuda_nvfp4_dequant_host, cuda_nvfp4_gemv_host, cuda_q4k_gemv_host, cuda_q6k_gemv_host,
-    cuda_q8_0_gemv_host, cuda_rmsnorm_f32_host, cuda_splitkv_decode_attn_host, kernel_table_v1,
-    probe_cuda_device, run_cuda_graph_bench,
 };
 pub use ple::{HostPleStore, NgramHistory, PLE_NGRAM_HEADS, PLE_SHARDS, PLE_TOKEN_BYTES, PleParams};
 pub use ptx::{PtxTarget, pack_bf16_mma_16x32};

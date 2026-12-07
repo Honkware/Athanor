@@ -15,7 +15,6 @@ harness = false
 
 [features]
 default = []
-cuda-static = ["athanor-runtime/cuda-static"]
 
 [dependencies]
 athanor-ir = { path = "../athanor-ir" }
@@ -28,7 +27,8 @@ axum.workspace = true
 bytemuck.workspace = true
 clap.workspace = true
 futures-util.workspace = true
-mimalloc.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,6 +1,10 @@
+pub mod chat_cli;
+pub mod chat_template;
 pub mod commands;
 pub mod config;
+pub mod draft_compat;
 pub mod lifecycle;
+pub mod metrics;
 pub mod ptx_checks;
 pub mod pull;
 pub mod qwen4_cli;

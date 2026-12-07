@@ -93,6 +93,7 @@ type FnCuDevicePrimaryCtxRelease = unsafe extern "C" fn(CuDevice) -> CuResult;
 type FnCuCtxSetCurrent = unsafe extern "C" fn(CuContext) -> CuResult;
 type FnCuCtxSetLimit = unsafe extern "C" fn(c_int, usize) -> CuResult;
 type FnCuMemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult;
+type FnCuDeviceTotalMem = unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult;
 type FnCuMemAlloc = unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult;
 type FnCuMemFree = unsafe extern "C" fn(CuDevicePtr) -> CuResult;
 type FnCuMemAllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> CuResult;
@@ -155,6 +156,7 @@ struct RawCudaApi {
     cu_ctx_set_current: FnCuCtxSetCurrent,
     cu_ctx_set_limit: Option<FnCuCtxSetLimit>,
     cu_mem_get_info: FnCuMemGetInfo,
+    cu_device_total_mem: Option<FnCuDeviceTotalMem>,
     cu_mem_alloc: FnCuMemAlloc,
     cu_mem_free: FnCuMemFree,
     cu_mem_alloc_host: FnCuMemAllocHost,
@@ -253,6 +255,8 @@ fn init_raw_api() -> Result<RawCudaApi, String> {
             cu_ctx_set_limit: load_opt_sym(handle, b"cuCtxSetLimit\0"),
             cu_mem_get_info: load_sym(handle, b"cuMemGetInfo_v2\0")
                 .or_else(|_| load_sym(handle, b"cuMemGetInfo\0"))?,
+            cu_device_total_mem: load_opt_sym(handle, b"cuDeviceTotalMem_v2\0")
+                .or_else(|| load_opt_sym(handle, b"cuDeviceTotalMem\0")),
             cu_mem_alloc: load_sym(handle, b"cuMemAlloc_v2\0")
                 .or_else(|_| load_sym(handle, b"cuMemAlloc\0"))?,
             cu_mem_free: load_sym(handle, b"cuMemFree_v2\0")
@@ -346,6 +350,84 @@ impl CudaDriverDeviceInfo {
     pub fn is_blackwell(&self) -> bool {
         self.cc_major >= 12 || (self.cc_major == 10 && self.cc_minor >= 0)
     }
+}
+
+pub fn cuda_device_count() -> i32 {
+    let Ok(a) = api() else {
+        return 0;
+    };
+    let mut count = 0i32;
+    // SAFETY: `count` is a valid stack out pointer.
+    let rc = unsafe { (a.cu_device_get_count)(&mut count) };
+    if rc == CUDA_SUCCESS {
+        count.max(0)
+    } else {
+        0
+    }
+}
+
+pub fn probe_cuda_device(device_ordinal: i32) -> Option<CudaDriverDeviceInfo> {
+    let a = api().ok()?;
+    let mut driver_version = 0i32;
+    if let Some(f) = a.cu_driver_get_version {
+        // SAFETY: `driver_version` is a valid stack pointer.
+        let _ = unsafe { f(&mut driver_version) }; // ignore: older drivers default 0
+    }
+    let mut count = 0i32;
+    // SAFETY: `count` is a valid stack pointer.
+    if unsafe { (a.cu_device_get_count)(&mut count) } != CUDA_SUCCESS
+        || device_ordinal < 0
+        || device_ordinal >= count
+    {
+        return None;
+    }
+    let mut dev = 0;
+    // SAFETY: `dev` is a valid stack pointer.
+    if unsafe { (a.cu_device_get)(&mut dev, device_ordinal) } != CUDA_SUCCESS {
+        return None;
+    }
+    let mut name_buf = [0u8; 128];
+    // SAFETY: `name_buf` points to 128 writable bytes.
+    if unsafe { (a.cu_device_get_name)(name_buf.as_mut_ptr().cast(), 128, dev) } != CUDA_SUCCESS {
+        return None;
+    }
+    let nul = name_buf.iter().position(|&b| b == 0).unwrap_or(128);
+    let name = String::from_utf8_lossy(&name_buf[..nul]).into_owned();
+
+    let attr = |id: c_int| -> i32 {
+        let mut v = 0i32;
+        // SAFETY: `v` is a valid stack out pointer.
+        let _ = unsafe { (a.cu_device_get_attr)(&mut v, id, dev) }; // ignore: unsupported attrs default 0
+        v
+    };
+    let cc_major = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
+    let cc_minor = attr(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
+    let sm_count = attr(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT);
+    let l2_bytes = attr(CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE).max(0) as usize;
+    let persisting_l2_max_bytes = attr(CU_DEVICE_ATTRIBUTE_PERSISTING_L2_CACHE_MAX_SIZE).max(0) as usize;
+    let mem_bus_width_bits = attr(CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH);
+    let mem_clock_khz = attr(CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE);
+
+    let mut total_vram_bytes = 0usize;
+    if let Some(f) = a.cu_device_total_mem {
+        // SAFETY: `total_vram_bytes` is a valid stack out pointer.
+        let _ = unsafe { f(&mut total_vram_bytes, dev) }; // ignore: fallback 0 if unavailable
+    }
+
+    Some(CudaDriverDeviceInfo {
+        ordinal: device_ordinal,
+        driver_version,
+        name,
+        cc_major,
+        cc_minor,
+        sm_count,
+        l2_bytes,
+        persisting_l2_max_bytes,
+        mem_bus_width_bits,
+        mem_clock_khz,
+        free_vram_bytes: total_vram_bytes,
+        total_vram_bytes,
+    })
 }
 
 struct RawCudaContext {
@@ -643,6 +725,39 @@ impl CudaBuffer {
         // SAFETY: `src` outlives call or stream is synced before caller reuses `src`.
         check(
             unsafe { (self.api.cu_memcpy_htod_async)(self.ptr, src.as_ptr().cast(), n, stream.raw) },
+            "cuMemcpyHtoDAsync",
+        )
+    }
+
+    pub fn slice_htod_async<T>(
+        &self,
+        byte_offset: usize,
+        src: &[T],
+        stream: &CudaStream,
+    ) -> Result<(), QuantError> {
+        let n = core::mem::size_of_val(src);
+        let end = byte_offset
+            .checked_add(n)
+            .ok_or_else(|| QuantError::InvalidShape("H2D offset overflow".into()))?;
+        if end > self.bytes {
+            return Err(QuantError::InvalidShape(format!(
+                "H2D slice [{byte_offset}, {end}) > alloc {}",
+                self.bytes
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        // SAFETY: `src` outlives call or stream is synced before caller reuses `src`.
+        check(
+            unsafe {
+                (self.api.cu_memcpy_htod_async)(
+                    self.ptr + byte_offset as u64,
+                    src.as_ptr().cast(),
+                    n,
+                    stream.raw,
+                )
+            },
             "cuMemcpyHtoDAsync",
         )
     }

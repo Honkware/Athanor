@@ -18,6 +18,24 @@ pub struct AthanorConfig {
     pub vram_budget_gb: Option<u64>,
     pub ws_idle_timeout_sec: Option<u64>,
     pub synthetic: Option<bool>,
+    #[serde(default)]
+    pub draft: Option<String>,
+    #[serde(default)]
+    pub offline: Option<bool>,
+    #[serde(default)]
+    pub refresh: Option<bool>,
+    #[serde(default)]
+    pub strict_vram: Option<bool>,
+    #[serde(default)]
+    pub no_loop_guard: Option<bool>,
+    #[serde(default)]
+    pub thinking_budget: Option<usize>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub cors: Option<bool>,
+    #[serde(default)]
+    pub cors_origins: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +86,15 @@ pub struct ServeOverrides {
     pub port: Option<u16>,
     pub idle_unload_sec: Option<u64>,
     pub synthetic: Option<bool>,
+    pub draft: Option<String>,
+    pub offline: Option<bool>,
+    pub refresh: Option<bool>,
+    pub strict_vram: Option<bool>,
+    pub no_loop_guard: Option<bool>,
+    pub thinking_budget: Option<usize>,
+    pub api_key: Option<String>,
+    pub cors: Option<bool>,
+    pub cors_origins: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +111,15 @@ pub struct ResolvedConfig {
     pub card_class: CardClass,
     pub auto_budget_bytes: Option<u64>,
     pub toml_loaded: bool,
+    pub draft: Option<String>,
+    pub offline: bool,
+    pub refresh: bool,
+    pub strict_vram: bool,
+    pub no_loop_guard: bool,
+    pub thinking_budget: Option<usize>,
+    pub api_key: Option<String>,
+    pub cors: bool,
+    pub cors_origins: Vec<String>,
 }
 
 pub fn parse_auto_budget_comment(raw: &str) -> Option<u64> {
@@ -151,6 +187,52 @@ pub fn resolve_config_layered(
         .or(env_layer.synthetic)
         .or(file_cfg.synthetic)
         .unwrap_or(false);
+    let draft = cli_layer
+        .draft
+        .clone()
+        .or_else(|| env_layer.draft.clone())
+        .or(file_cfg.draft);
+    let offline = cli_layer
+        .offline
+        .or(env_layer.offline)
+        .or(file_cfg.offline)
+        .unwrap_or(false);
+    let refresh = cli_layer
+        .refresh
+        .or(env_layer.refresh)
+        .or(file_cfg.refresh)
+        .unwrap_or(false);
+    let strict_vram = cli_layer
+        .strict_vram
+        .or(env_layer.strict_vram)
+        .or(file_cfg.strict_vram)
+        .unwrap_or(false);
+    let no_loop_guard = cli_layer
+        .no_loop_guard
+        .or(env_layer.no_loop_guard)
+        .or(file_cfg.no_loop_guard)
+        .unwrap_or(false);
+    let thinking_budget = cli_layer
+        .thinking_budget
+        .or(env_layer.thinking_budget)
+        .or(file_cfg.thinking_budget);
+    let api_key = cli_layer
+        .api_key
+        .clone()
+        .or_else(|| env_layer.api_key.clone())
+        .or(file_cfg.api_key)
+        .filter(|s| !s.is_empty());
+    let cors_origins = cli_layer
+        .cors_origins
+        .clone()
+        .or_else(|| env_layer.cors_origins.clone())
+        .or(file_cfg.cors_origins)
+        .unwrap_or_default();
+    let cors = cli_layer
+        .cors
+        .or(env_layer.cors)
+        .or(file_cfg.cors)
+        .unwrap_or(!cors_origins.is_empty());
 
     ResolvedConfig {
         model,
@@ -169,6 +251,15 @@ pub fn resolve_config_layered(
         card_class: defaults.card_class,
         auto_budget_bytes,
         toml_loaded: toml_cfg.is_some(),
+        draft,
+        offline,
+        refresh,
+        strict_vram,
+        no_loop_guard,
+        thinking_budget,
+        api_key,
+        cors,
+        cors_origins,
     }
 }
 
@@ -190,6 +281,16 @@ pub fn load_and_resolve_config(
         (None, None)
     };
 
+    let env_origins = std::env::var("ATHANOR_CORS_ORIGINS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty());
+
     let env_layer = ServeOverrides {
         model: std::env::var("ATHANOR_MODEL").ok().filter(|s| !s.is_empty()),
         host: std::env::var("ATHANOR_HOST").ok().filter(|s| !s.is_empty()),
@@ -202,6 +303,29 @@ pub fn load_and_resolve_config(
         synthetic: std::env::var("ATHANOR_SYNTHETIC")
             .ok()
             .and_then(|v| parse_env_bool(&v)),
+        draft: std::env::var("ATHANOR_DRAFT").ok().filter(|s| !s.is_empty()),
+        offline: std::env::var("ATHANOR_OFFLINE")
+            .ok()
+            .and_then(|v| parse_env_bool(&v)),
+        refresh: std::env::var("ATHANOR_REFRESH")
+            .ok()
+            .and_then(|v| parse_env_bool(&v)),
+        strict_vram: std::env::var("ATHANOR_STRICT_VRAM")
+            .ok()
+            .and_then(|v| parse_env_bool(&v)),
+        no_loop_guard: std::env::var("ATHANOR_NO_LOOP_GUARD")
+            .ok()
+            .and_then(|v| parse_env_bool(&v)),
+        thinking_budget: std::env::var("ATHANOR_THINKING_BUDGET")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok()),
+        api_key: std::env::var("ATHANOR_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty()),
+        cors: std::env::var("ATHANOR_CORS")
+            .ok()
+            .and_then(|v| parse_env_bool(&v)),
+        cors_origins: env_origins,
     };
 
     Ok(resolve_config_layered(

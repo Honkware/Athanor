@@ -6,7 +6,6 @@ license.workspace = true
 
 [features]
 default = []
-cuda-static = []
 
 [dependencies]
 athanor-ir = { path = "../athanor-ir" }

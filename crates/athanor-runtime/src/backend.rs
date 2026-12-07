@@ -1,7 +1,7 @@
 use crate::arena::AlignedHostArena;
 use crate::engine::{RuntimeError, StepTimingsNs};
 use crate::hybrid_state::{GdnLayerShape, HybridStatePool, ReplaySsm};
-use athanor_ir::model::{ArchitectureKind, DType, LayerKind, ModelConfig};
+use athanor_ir::model::{ActivationKind, DType, LayerKind, ModelConfig};
 use athanor_ir::plan::{BatchLadder, ContextBucket, DecodePlan, TopologySignature};
 use athanor_ir::quant::WeightFormat;
 use athanor_quant::blocks::{
@@ -10,13 +10,10 @@ use athanor_quant::blocks::{
 };
 use athanor_quant::checkpoint::{TensorMeta, TensorSource};
 use athanor_quant::matmul::{MatmulScratch, QuantizedMatmul, default_matmul};
-use athanor_quant::pack_abi::{
-    GpuLayerUpload, GpuModelConfig, GpuModelHandle, GpuTensorDesc, KernelTableV1, PackInfo,
-    builtin_pack_info, kernel_table_v1, probe_cuda_device,
-};
+use athanor_quant::probe_cuda_device;
 use athanor_verify::parity::LayerTap;
 use half::{bf16, f16};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,18 +108,6 @@ impl WeightMatrix {
             | Self::Q4K { cols, .. }
             | Self::Q6K { cols, .. }
             | Self::Nvfp4 { cols, .. } => *cols,
-        }
-    }
-
-    pub(crate) fn as_gpu_slice(&self) -> Option<(u32, &[u8])> {
-        match self {
-            Self::F32 { data, .. } => Some((0, bytemuck::cast_slice(data))),
-            Self::F16 { data, .. } => Some((1, bytemuck::cast_slice(data))),
-            Self::Bf16 { data, .. } => Some((2, bytemuck::cast_slice(data))),
-            Self::Q8_0 { blocks, .. } => Some((3, bytemuck::cast_slice(blocks))),
-            Self::Q4K { blocks, .. } => Some((4, bytemuck::cast_slice(blocks))),
-            Self::Q6K { blocks, .. } => Some((5, bytemuck::cast_slice(blocks))),
-            Self::Nvfp4 { blocks, .. } => Some((6, bytemuck::cast_slice(blocks))),
         }
     }
 
@@ -283,6 +268,33 @@ impl WeightMatrix {
             self.gather_row(r, &mut out[r * cols..(r + 1) * cols])?;
         }
         Ok(out)
+    }
+
+    pub fn to_bf16_bits_vec(&self) -> Result<Vec<u16>, RuntimeError> {
+        match self {
+            Self::Bf16 { data, .. } => Ok(data.clone()),
+            Self::F16 { data, .. } => Ok(data
+                .iter()
+                .map(|&bits| bf16::from_f32(f16::from_bits(bits).to_f32()).to_bits())
+                .collect()),
+            Self::F32 { data, .. } => {
+                Ok(data.iter().map(|&v| bf16::from_f32(v).to_bits()).collect())
+            }
+            _ => {
+                let rows = self.rows();
+                let cols = self.cols();
+                let mut row_buf = vec![0.0f32; cols];
+                let mut out = vec![0u16; rows * cols];
+                for r in 0..rows {
+                    self.gather_row(r, &mut row_buf)?;
+                    let dst = &mut out[r * cols..(r + 1) * cols];
+                    for (d, &v) in dst.iter_mut().zip(&row_buf) {
+                        *d = bf16::from_f32(v).to_bits();
+                    }
+                }
+                Ok(out)
+            }
+        }
     }
 
     pub fn slice_rows(&self, start_row: usize, count: usize) -> Result<Self, RuntimeError> {
@@ -512,7 +524,7 @@ impl WeightMatrix {
 struct AttentionWeights {
     q_proj: WeightMatrix,
     k_proj: WeightMatrix,
-    v_proj: WeightMatrix,
+    v_proj: Option<WeightMatrix>,
     o_proj: WeightMatrix,
     q_bias: Option<Vec<f32>>,
     k_bias: Option<Vec<f32>>,
@@ -557,7 +569,10 @@ enum FfnWeights {
 
 struct LayerWeights {
     attn_norm: Vec<f32>,
+    post_attn_norm: Option<Vec<f32>>,
     ffn_norm: Vec<f32>,
+    post_ffn_norm: Option<Vec<f32>>,
+    layer_scalar: Option<f32>,
     mixer: TokenMixerWeights,
     ffn: FfnWeights,
 }
@@ -568,6 +583,23 @@ struct ModelWeights {
     output_norm: Vec<f32>,
     lm_head: WeightMatrix,
     max_cols: usize,
+}
+
+pub(crate) fn layer_candidates(
+    layer: usize,
+    gguf_suffixes: &[&str],
+    hf_suffixes: &[&str],
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(gguf_suffixes.len() + hf_suffixes.len() * 3);
+    for g in gguf_suffixes {
+        out.push(format!("blk.{layer}.{g}"));
+    }
+    for h in hf_suffixes {
+        out.push(format!("model.layers.{layer}.{h}"));
+        out.push(format!("language_model.model.layers.{layer}.{h}"));
+        out.push(format!("model.language_model.layers.{layer}.{h}"));
+    }
+    out
 }
 
 fn load_tensor_candidates(
@@ -626,15 +658,26 @@ fn load_model_weights(
             "token_embd.weight".into(),
             "tok_embd.weight".into(),
             "model.embed_tokens.weight".into(),
+            "language_model.model.embed_tokens.weight".into(),
+            "model.language_model.embed_tokens.weight".into(),
         ],
     )?;
     let output_norm = load_f32_vec_candidates(
         source,
-        &["output_norm.weight".into(), "model.norm.weight".into()],
+        &[
+            "output_norm.weight".into(),
+            "model.norm.weight".into(),
+            "language_model.model.norm.weight".into(),
+            "model.language_model.norm.weight".into(),
+        ],
     )?;
     let lm_head = match try_load_tensor_candidates(
         source,
-        &["output.weight".into(), "lm_head.weight".into()],
+        &[
+            "output.weight".into(),
+            "lm_head.weight".into(),
+            "language_model.lm_head.weight".into(),
+        ],
     )? {
         Some((_, mat)) => mat,
         None if cfg.tie_word_embeddings
@@ -652,109 +695,135 @@ fn load_model_weights(
 
     let mut max_cols = embed.cols().max(lm_head.cols());
     let mut layers = Vec::with_capacity(cfg.num_layers as usize);
-    let q_dim = (cfg.num_heads * cfg.head_dim) as usize;
-    let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
 
     for (l, &kind) in cfg.layer_kinds.iter().enumerate() {
         let attn_norm = load_f32_vec_candidates(
             source,
-            &[
-                format!("blk.{l}.attn_norm.weight"),
-                format!("model.layers.{l}.input_layernorm.weight"),
-            ],
+            &layer_candidates(l, &["attn_norm.weight"], &["input_layernorm.weight"]),
         )?;
-        let ffn_norm = load_f32_vec_candidates(
+        let (post_attn_norm, ffn_norm, post_ffn_norm) = if cfg.has_post_attn_norm {
+            let post_attn = load_f32_vec_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["post_attention_norm.weight", "attn_post_norm.weight"],
+                    &["post_attention_layernorm.weight"],
+                ),
+            )?;
+            let pre_ffn = load_f32_vec_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["ffn_norm.weight", "pre_ffn_norm.weight"],
+                    &["pre_feedforward_layernorm.weight"],
+                ),
+            )?;
+            let post_ffn = load_f32_vec_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["post_ffw_norm.weight", "post_ffn_norm.weight"],
+                    &["post_feedforward_layernorm.weight"],
+                ),
+            )?;
+            (Some(post_attn), pre_ffn, Some(post_ffn))
+        } else {
+            let ffn_n = load_f32_vec_candidates(
+                source,
+                &layer_candidates(
+                    l,
+                    &["ffn_norm.weight", "post_attention_norm.weight"],
+                    &["post_attention_layernorm.weight"],
+                ),
+            )?;
+            (None, ffn_n, None)
+        };
+        let layer_scalar = try_load_f32_vec_candidates(
             source,
-            &[
-                format!("blk.{l}.ffn_norm.weight"),
-                format!("blk.{l}.post_attention_norm.weight"),
-                format!("model.layers.{l}.post_attention_layernorm.weight"),
-            ],
-        )?;
+            &layer_candidates(
+                l,
+                &["layer_output_scale.weight"],
+                &["layer_scalar", "layer_scalar.weight"],
+            ),
+        )?
+        .and_then(|v| v.first().copied());
 
         let mixer = match kind {
             LayerKind::FullAttention | LayerKind::SlidingWindowAttention { .. } => {
+                let spec = cfg.layer_attn_spec(l);
+                let q_dim = (spec.num_heads * spec.head_dim) as usize;
+                let kv_dim = (spec.num_kv_heads * spec.head_dim) as usize;
+
                 let (q_proj, k_proj, v_proj) = if let Some((_, q_mat)) = try_load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.attn_q.weight"),
-                        format!("model.layers.{l}.self_attn.q_proj.weight"),
-                    ],
+                    &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
                 )? {
                     let (_, k_mat) = load_tensor_candidates(
                         source,
-                        &[
-                            format!("blk.{l}.attn_k.weight"),
-                            format!("model.layers.{l}.self_attn.k_proj.weight"),
-                        ],
+                        &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
                     )?;
-                    let (_, v_mat) = load_tensor_candidates(
-                        source,
-                        &[
-                            format!("blk.{l}.attn_v.weight"),
-                            format!("model.layers.{l}.self_attn.v_proj.weight"),
-                        ],
-                    )?;
+                    let v_mat = if spec.k_eq_v {
+                        try_load_tensor_candidates(
+                            source,
+                            &layer_candidates(l, &["attn_v.weight"], &["self_attn.v_proj.weight"]),
+                        )?
+                        .map(|(_, m)| m)
+                    } else {
+                        Some(
+                            load_tensor_candidates(
+                                source,
+                                &layer_candidates(
+                                    l,
+                                    &["attn_v.weight"],
+                                    &["self_attn.v_proj.weight"],
+                                ),
+                            )?
+                            .1,
+                        )
+                    };
                     (q_mat, k_mat, v_mat)
                 } else {
                     let (_, fused) = load_tensor_candidates(
                         source,
-                        &[
-                            format!("blk.{l}.attn_qkv.weight"),
-                            format!("model.layers.{l}.self_attn.qkv_proj.weight"),
-                        ],
+                        &layer_candidates(l, &["attn_qkv.weight"], &["self_attn.qkv_proj.weight"]),
                     )?;
                     let q_mat = fused.slice_rows(0, q_dim)?;
                     let k_mat = fused.slice_rows(q_dim, kv_dim)?;
-                    let v_mat = fused.slice_rows(q_dim + kv_dim, kv_dim)?;
+                    let v_mat = if spec.k_eq_v && fused.rows() < q_dim + 2 * kv_dim {
+                        None
+                    } else {
+                        Some(fused.slice_rows(q_dim + kv_dim, kv_dim)?)
+                    };
                     (q_mat, k_mat, v_mat)
                 };
                 let (_, o_proj) = load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.attn_output.weight"),
-                        format!("model.layers.{l}.self_attn.o_proj.weight"),
-                    ],
+                    &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
                 )?;
                 let q_bias = try_load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.attn_q.bias"),
-                        format!("model.layers.{l}.self_attn.q_proj.bias"),
-                    ],
+                    &layer_candidates(l, &["attn_q.bias"], &["self_attn.q_proj.bias"]),
                 )?;
                 let k_bias = try_load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.attn_k.bias"),
-                        format!("model.layers.{l}.self_attn.k_proj.bias"),
-                    ],
+                    &layer_candidates(l, &["attn_k.bias"], &["self_attn.k_proj.bias"]),
                 )?;
                 let v_bias = try_load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.attn_v.bias"),
-                        format!("model.layers.{l}.self_attn.v_proj.bias"),
-                    ],
+                    &layer_candidates(l, &["attn_v.bias"], &["self_attn.v_proj.bias"]),
                 )?;
                 let q_norm = try_load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.attn_q_norm.weight"),
-                        format!("model.layers.{l}.self_attn.q_norm.weight"),
-                    ],
+                    &layer_candidates(l, &["attn_q_norm.weight"], &["self_attn.q_norm.weight"]),
                 )?;
                 let k_norm = try_load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.attn_k_norm.weight"),
-                        format!("model.layers.{l}.self_attn.k_norm.weight"),
-                    ],
+                    &layer_candidates(l, &["attn_k_norm.weight"], &["self_attn.k_norm.weight"]),
                 )?;
                 max_cols = max_cols
                     .max(q_proj.cols())
                     .max(k_proj.cols())
-                    .max(v_proj.cols())
+                    .max(v_proj.as_ref().map_or(0, |v| v.cols()))
                     .max(o_proj.cols());
                 TokenMixerWeights::Attention(AttentionWeights {
                     q_proj,
@@ -774,24 +843,21 @@ fn load_model_weights(
                 let v_dim = shape.value_heads * shape.state_dim;
                 let (in_proj_qkv, in_proj_z) = if let Some((_, qkv)) = try_load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.attn_qkv.weight"),
-                        format!("blk.{l}.ssm_in.weight"),
-                        format!("model.layers.{l}.linear_attn.in_proj_qkv.weight"),
-                    ],
+                    &layer_candidates(
+                        l,
+                        &["attn_qkv.weight", "ssm_in.weight"],
+                        &["linear_attn.in_proj_qkv.weight"],
+                    ),
                 )? {
                     let (_, z) = load_tensor_candidates(
                         source,
-                        &[
-                            format!("blk.{l}.attn_gate.weight"),
-                            format!("model.layers.{l}.linear_attn.in_proj_z.weight"),
-                        ],
+                        &layer_candidates(l, &["attn_gate.weight"], &["linear_attn.in_proj_z.weight"]),
                     )?;
                     (qkv, z)
                 } else {
                     let (_, qkvz) = load_tensor_candidates(
                         source,
-                        &[format!("model.layers.{l}.linear_attn.in_proj_qkvz.weight")],
+                        &layer_candidates(l, &[], &["linear_attn.in_proj_qkvz.weight"]),
                     )?;
                     let qkv = qkvz.slice_rows(0, shape.conv_channels)?;
                     let z = qkvz.slice_rows(shape.conv_channels, v_dim)?;
@@ -799,10 +865,7 @@ fn load_model_weights(
                 };
                 let (in_proj_b, in_proj_a) = if let Some((_, ba)) = try_load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ssm_ba.weight"),
-                        format!("model.layers.{l}.linear_attn.in_proj_ba.weight"),
-                    ],
+                    &layer_candidates(l, &["ssm_ba.weight"], &["linear_attn.in_proj_ba.weight"]),
                 )? {
                     (
                         ba.slice_rows(0, shape.value_heads)?,
@@ -811,54 +874,33 @@ fn load_model_weights(
                 } else {
                     let (_, b) = load_tensor_candidates(
                         source,
-                        &[
-                            format!("blk.{l}.ssm_beta.weight"),
-                            format!("model.layers.{l}.linear_attn.in_proj_b.weight"),
-                        ],
+                        &layer_candidates(l, &["ssm_beta.weight"], &["linear_attn.in_proj_b.weight"]),
                     )?;
                     let (_, a) = load_tensor_candidates(
                         source,
-                        &[
-                            format!("blk.{l}.ssm_alpha.weight"),
-                            format!("model.layers.{l}.linear_attn.in_proj_a.weight"),
-                        ],
+                        &layer_candidates(l, &["ssm_alpha.weight"], &["linear_attn.in_proj_a.weight"]),
                     )?;
                     (b, a)
                 };
                 let conv1d_w = load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ssm_conv1d.weight"),
-                        format!("model.layers.{l}.linear_attn.conv1d.weight"),
-                    ],
+                    &layer_candidates(l, &["ssm_conv1d.weight"], &["linear_attn.conv1d.weight"]),
                 )?;
                 let a_log = load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ssm_a"),
-                        format!("model.layers.{l}.linear_attn.a_log"),
-                    ],
+                    &layer_candidates(l, &["ssm_a"], &["linear_attn.a_log"]),
                 )?;
                 let dt_bias = load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ssm_dt.bias"),
-                        format!("model.layers.{l}.linear_attn.dt_bias"),
-                    ],
+                    &layer_candidates(l, &["ssm_dt.bias"], &["linear_attn.dt_bias"]),
                 )?;
                 let norm_w = load_f32_vec_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ssm_norm.weight"),
-                        format!("model.layers.{l}.linear_attn.norm.weight"),
-                    ],
+                    &layer_candidates(l, &["ssm_norm.weight"], &["linear_attn.norm.weight"]),
                 )?;
                 let (_, out_proj) = load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ssm_out.weight"),
-                        format!("model.layers.{l}.linear_attn.out_proj.weight"),
-                    ],
+                    &layer_candidates(l, &["ssm_out.weight"], &["linear_attn.out_proj.weight"]),
                 )?;
                 max_cols = max_cols
                     .max(in_proj_qkv.cols())
@@ -882,34 +924,53 @@ fn load_model_weights(
         let ffn = if let Some(moe) = &cfg.moe {
             let (_, router) = load_tensor_candidates(
                 source,
-                &[
-                    format!("blk.{l}.ffn_gate_inp.weight"),
-                    format!("model.layers.{l}.mlp.gate.weight"),
-                ],
+                &layer_candidates(
+                    l,
+                    &["ffn_gate_inp.weight"],
+                    &[
+                        "mlp.gate.weight",
+                        "block_sparse_moe.gate.weight",
+                        "router.proj.weight",
+                        "mlp.router.proj.weight",
+                    ],
+                ),
             )?;
             let ne = moe.num_experts as usize;
             let mut experts = Vec::with_capacity(ne);
-            let first_per_exp = try_load_tensor_candidates(
-                source,
+            let e0_gate_names = layer_candidates(
+                l,
+                &["ffn_gate.0.weight"],
                 &[
-                    format!("blk.{l}.ffn_gate.0.weight"),
-                    format!("model.layers.{l}.mlp.experts.0.gate_proj.weight"),
+                    "mlp.experts.0.gate_proj.weight",
+                    "block_sparse_moe.experts.0.w1.weight",
+                    "experts.0.gate_proj.weight",
                 ],
-            )?;
+            );
+            let first_per_exp = try_load_tensor_candidates(source, &e0_gate_names)?;
             if let Some((_, g0)) = first_per_exp {
                 let (_, u0) = load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ffn_up.0.weight"),
-                        format!("model.layers.{l}.mlp.experts.0.up_proj.weight"),
-                    ],
+                    &layer_candidates(
+                        l,
+                        &["ffn_up.0.weight"],
+                        &[
+                            "mlp.experts.0.up_proj.weight",
+                            "block_sparse_moe.experts.0.w3.weight",
+                            "experts.0.up_proj.weight",
+                        ],
+                    ),
                 )?;
                 let (_, d0) = load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ffn_down.0.weight"),
-                        format!("model.layers.{l}.mlp.experts.0.down_proj.weight"),
-                    ],
+                    &layer_candidates(
+                        l,
+                        &["ffn_down.0.weight"],
+                        &[
+                            "mlp.experts.0.down_proj.weight",
+                            "block_sparse_moe.experts.0.w2.weight",
+                            "experts.0.down_proj.weight",
+                        ],
+                    ),
                 )?;
                 max_cols = max_cols.max(g0.cols()).max(d0.cols());
                 experts.push(MlpExpert {
@@ -918,26 +979,29 @@ fn load_model_weights(
                     down: d0,
                 });
                 for e in 1..ne {
+                    let g_gguf = format!("ffn_gate.{e}.weight");
+                    let u_gguf = format!("ffn_up.{e}.weight");
+                    let d_gguf = format!("ffn_down.{e}.weight");
+                    let g_hf0 = format!("mlp.experts.{e}.gate_proj.weight");
+                    let g_hf1 = format!("block_sparse_moe.experts.{e}.w1.weight");
+                    let g_hf2 = format!("experts.{e}.gate_proj.weight");
+                    let u_hf0 = format!("mlp.experts.{e}.up_proj.weight");
+                    let u_hf1 = format!("block_sparse_moe.experts.{e}.w3.weight");
+                    let u_hf2 = format!("experts.{e}.up_proj.weight");
+                    let d_hf0 = format!("mlp.experts.{e}.down_proj.weight");
+                    let d_hf1 = format!("block_sparse_moe.experts.{e}.w2.weight");
+                    let d_hf2 = format!("experts.{e}.down_proj.weight");
                     let (_, ge) = load_tensor_candidates(
                         source,
-                        &[
-                            format!("blk.{l}.ffn_gate.{e}.weight"),
-                            format!("model.layers.{l}.mlp.experts.{e}.gate_proj.weight"),
-                        ],
+                        &layer_candidates(l, &[&g_gguf], &[&g_hf0, &g_hf1, &g_hf2]),
                     )?;
                     let (_, ue) = load_tensor_candidates(
                         source,
-                        &[
-                            format!("blk.{l}.ffn_up.{e}.weight"),
-                            format!("model.layers.{l}.mlp.experts.{e}.up_proj.weight"),
-                        ],
+                        &layer_candidates(l, &[&u_gguf], &[&u_hf0, &u_hf1, &u_hf2]),
                     )?;
                     let (_, de) = load_tensor_candidates(
                         source,
-                        &[
-                            format!("blk.{l}.ffn_down.{e}.weight"),
-                            format!("model.layers.{l}.mlp.experts.{e}.down_proj.weight"),
-                        ],
+                        &layer_candidates(l, &[&d_gguf], &[&d_hf0, &d_hf1, &d_hf2]),
                     )?;
                     max_cols = max_cols.max(ge.cols()).max(de.cols());
                     experts.push(MlpExpert {
@@ -967,24 +1031,45 @@ fn load_model_weights(
 
             let shared = if let Some((_, sg)) = try_load_tensor_candidates(
                 source,
-                &[
-                    format!("blk.{l}.ffn_gate_shexp.weight"),
-                    format!("model.layers.{l}.mlp.shared_expert.gate_proj.weight"),
-                ],
+                &layer_candidates(
+                    l,
+                    &["ffn_gate_shexp.weight"],
+                    &["mlp.shared_expert.gate_proj.weight"],
+                ),
             )? {
                 let (_, su) = load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ffn_up_shexp.weight"),
-                        format!("model.layers.{l}.mlp.shared_expert.up_proj.weight"),
-                    ],
+                    &layer_candidates(
+                        l,
+                        &["ffn_up_shexp.weight"],
+                        &["mlp.shared_expert.up_proj.weight"],
+                    ),
                 )?;
                 let (_, sd) = load_tensor_candidates(
                     source,
-                    &[
-                        format!("blk.{l}.ffn_down_shexp.weight"),
-                        format!("model.layers.{l}.mlp.shared_expert.down_proj.weight"),
-                    ],
+                    &layer_candidates(
+                        l,
+                        &["ffn_down_shexp.weight"],
+                        &["mlp.shared_expert.down_proj.weight"],
+                    ),
+                )?;
+                max_cols = max_cols.max(sg.cols()).max(sd.cols());
+                Some(MlpExpert {
+                    gate: sg,
+                    up: su,
+                    down: sd,
+                })
+            } else if let Some((_, sg)) = try_load_tensor_candidates(
+                source,
+                &layer_candidates(l, &["ffn_gate.weight"], &["mlp.gate_proj.weight"]),
+            )? {
+                let (_, su) = load_tensor_candidates(
+                    source,
+                    &layer_candidates(l, &["ffn_up.weight"], &["mlp.up_proj.weight"]),
+                )?;
+                let (_, sd) = load_tensor_candidates(
+                    source,
+                    &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
                 )?;
                 max_cols = max_cols.max(sg.cols()).max(sd.cols());
                 Some(MlpExpert {
@@ -997,10 +1082,11 @@ fn load_model_weights(
             };
             let shared_gate = try_load_f32_vec_candidates(
                 source,
-                &[
-                    format!("blk.{l}.ffn_gate_inp_shexp.weight"),
-                    format!("model.layers.{l}.mlp.shared_expert_gate.weight"),
-                ],
+                &layer_candidates(
+                    l,
+                    &["ffn_gate_inp_shexp.weight"],
+                    &["mlp.shared_expert_gate.weight"],
+                ),
             )?;
             max_cols = max_cols.max(router.cols());
             FfnWeights::Moe {
@@ -1012,24 +1098,15 @@ fn load_model_weights(
         } else {
             let (_, gate) = load_tensor_candidates(
                 source,
-                &[
-                    format!("blk.{l}.ffn_gate.weight"),
-                    format!("model.layers.{l}.mlp.gate_proj.weight"),
-                ],
+                &layer_candidates(l, &["ffn_gate.weight"], &["mlp.gate_proj.weight"]),
             )?;
             let (_, up) = load_tensor_candidates(
                 source,
-                &[
-                    format!("blk.{l}.ffn_up.weight"),
-                    format!("model.layers.{l}.mlp.up_proj.weight"),
-                ],
+                &layer_candidates(l, &["ffn_up.weight"], &["mlp.up_proj.weight"]),
             )?;
             let (_, down) = load_tensor_candidates(
                 source,
-                &[
-                    format!("blk.{l}.ffn_down.weight"),
-                    format!("model.layers.{l}.mlp.down_proj.weight"),
-                ],
+                &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
             )?;
             max_cols = max_cols.max(gate.cols()).max(down.cols());
             FfnWeights::Dense(MlpExpert { gate, up, down })
@@ -1037,7 +1114,10 @@ fn load_model_weights(
 
         layers.push(LayerWeights {
             attn_norm,
+            post_attn_norm,
             ffn_norm,
+            post_ffn_norm,
+            layer_scalar,
             mixer,
             ffn,
         });
@@ -1084,8 +1164,15 @@ struct DecodeWorkBuffers {
 impl DecodeWorkBuffers {
     fn new(cfg: &ModelConfig, max_cols: usize, max_score_len: usize) -> Self {
         let hidden = cfg.hidden_size as usize;
-        let q_dim = (cfg.num_heads * cfg.head_dim) as usize;
-        let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
+        let mut max_q_dim = (cfg.num_heads * cfg.head_dim) as usize;
+        let mut max_kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
+        for l in 0..cfg.layer_kinds.len() {
+            if !matches!(cfg.layer_kinds[l], LayerKind::GatedDeltaNet { .. }) {
+                let spec = cfg.layer_attn_spec(l);
+                max_q_dim = max_q_dim.max((spec.num_heads * spec.head_dim) as usize);
+                max_kv_dim = max_kv_dim.max((spec.num_kv_heads * spec.head_dim) as usize);
+            }
+        }
         let moe_inter = cfg
             .moe
             .as_ref()
@@ -1123,10 +1210,10 @@ impl DecodeWorkBuffers {
             x: vec![0.0; hidden],
             res: vec![0.0; hidden],
             normed: vec![0.0; hidden],
-            q: vec![0.0; q_dim],
-            k: vec![0.0; kv_dim],
-            v: vec![0.0; kv_dim],
-            attn_heads: vec![0.0; q_dim],
+            q: vec![0.0; max_q_dim.max(1)],
+            k: vec![0.0; max_kv_dim.max(1)],
+            v: vec![0.0; max_kv_dim.max(1)],
+            attn_heads: vec![0.0; max_q_dim.max(1)],
             attn_out: vec![0.0; hidden],
             attn_scores: vec![0.0; max_score_len.max(1)],
             mlp_gate: vec![0.0; max_inter],
@@ -1163,44 +1250,86 @@ enum StateTarget<'a> {
         s_offsets: &'a [usize],
         k_buf: &'a mut [f32],
         v_buf: &'a mut [f32],
-        kv_stride: usize,
-        kv_dim: usize,
-        head_dim: usize,
+        kv_layer_offsets: &'a [usize],
+        kv_layer_kv_dims: &'a [usize],
+        kv_layer_head_dims: &'a [usize],
         gdn_conv: &'a mut [f32],
         gdn_s: &'a mut [f32],
     },
 }
 
-fn rms_norm_into(x: &[f32], w: &[f32], eps: f32, out: &mut [f32]) {
+fn rms_norm_into(x: &[f32], w: &[f32], eps: f32, add_one: bool, out: &mut [f32]) {
     let mut sum_sq = 0.0f64;
     for &val in x {
         let vf = val as f64;
         sum_sq += vf * vf;
     }
     let inv_rms = (sum_sq / (x.len() as f64) + eps as f64).sqrt().recip() as f32;
-    for ((dst, &xi), &wi) in out.iter_mut().zip(x).zip(w) {
-        *dst = xi * inv_rms * wi;
+    if add_one {
+        for ((dst, &xi), &wi) in out.iter_mut().zip(x).zip(w) {
+            *dst = xi * inv_rms * (1.0 + wi);
+        }
+    } else {
+        for ((dst, &xi), &wi) in out.iter_mut().zip(x).zip(w) {
+            *dst = xi * inv_rms * wi;
+        }
     }
 }
 
-fn rms_norm_head_inplace(head: &mut [f32], w: &[f32], eps: f32) {
+fn rms_norm_head_inplace(head: &mut [f32], w: &[f32], eps: f32, add_one: bool) {
     let mut sum_sq = 0.0f64;
     for &val in head.iter() {
         let vf = val as f64;
         sum_sq += vf * vf;
     }
     let inv_rms = (sum_sq / (head.len() as f64) + eps as f64).sqrt().recip() as f32;
-    for (dst, &wi) in head.iter_mut().zip(w) {
-        *dst = *dst * inv_rms * wi;
+    if add_one {
+        for (dst, &wi) in head.iter_mut().zip(w) {
+            *dst = *dst * inv_rms * (1.0 + wi);
+        }
+    } else {
+        for (dst, &wi) in head.iter_mut().zip(w) {
+            *dst = *dst * inv_rms * wi;
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-struct RopeCache<'a> {
-    cos: &'a [f32],
-    sin: &'a [f32],
+fn rms_norm_head_weightless_inplace(head: &mut [f32], eps: f32) {
+    let mut sum_sq = 0.0f64;
+    for &val in head.iter() {
+        let vf = val as f64;
+        sum_sq += vf * vf;
+    }
+    let inv_rms = (sum_sq / (head.len() as f64) + eps as f64).sqrt().recip() as f32;
+    for dst in head.iter_mut() {
+        *dst *= inv_rms;
+    }
+}
+
+struct LayerRopeTable {
+    inv_freq: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
     precomputed_len: usize,
-    theta: f32,
+    half_dim: usize,
+    rotary_pairs: usize,
+    proportional: bool,
+    yarn_attn_factor: f32,
+}
+
+impl LayerRopeTable {
+    fn empty() -> Self {
+        Self {
+            inv_freq: Vec::new(),
+            cos: Vec::new(),
+            sin: Vec::new(),
+            precomputed_len: 0,
+            half_dim: 0,
+            rotary_pairs: 0,
+            proportional: false,
+            yarn_attn_factor: 1.0,
+        }
+    }
 }
 
 fn apply_rope_heads(
@@ -1208,25 +1337,31 @@ fn apply_rope_heads(
     num_heads: usize,
     head_dim: usize,
     pos: usize,
-    rope: RopeCache<'_>,
+    rope: &LayerRopeTable,
     rope_neox: bool,
 ) {
     let half_d = head_dim / 2;
+    let pairs = rope.rotary_pairs.min(half_d);
     for h in 0..num_heads {
         let hv = &mut vecs[h * head_dim..(h + 1) * head_dim];
-        for i in 0..half_d {
-            let (c, s) = if pos < rope.precomputed_len {
-                let idx = pos * half_d + i;
+        for i in 0..pairs {
+            let (c, s) = if pos < rope.precomputed_len && i < rope.half_dim {
+                let idx = pos * rope.half_dim + i;
                 (rope.cos[idx], rope.sin[idx])
             } else {
-                let freq = rope.theta.powf(-2.0 * (i as f32) / (head_dim as f32));
+                let freq = rope.inv_freq[i];
                 let angle = (pos as f32) * freq;
-                (angle.cos(), angle.sin())
+                (
+                    angle.cos() * rope.yarn_attn_factor,
+                    angle.sin() * rope.yarn_attn_factor,
+                )
             };
-            let (idx0, idx1) = if rope_neox {
+            let (idx0, idx1) = if !rope_neox {
+                (2 * i, 2 * i + 1)
+            } else if rope.proportional {
                 (i, i + half_d)
             } else {
-                (2 * i, 2 * i + 1)
+                (i, i + pairs)
             };
             let x0 = hv[idx0];
             let x1 = hv[idx1];
@@ -1241,8 +1376,33 @@ fn silu_f32(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
-fn run_swiglu_expert(
+#[inline]
+fn apply_activation_f32(act: ActivationKind, x: f32) -> f32 {
+    match act {
+        ActivationKind::SiLu => silu_f32(x),
+        ActivationKind::GeLuTanh => {
+            let inner = 0.7978845608_f32 * (x + 0.044715_f32 * x * x * x);
+            0.5_f32 * x * (1.0_f32 + inner.tanh())
+        }
+        ActivationKind::GeLu => {
+            let z = x * std::f32::consts::FRAC_1_SQRT_2;
+            let az = z.abs();
+            let t = 1.0_f32 / (1.0_f32 + 0.3275911_f32 * az);
+            let poly = ((((1.061405429_f32 * t - 1.453152027_f32) * t + 1.421413741_f32) * t
+                - 0.284496736_f32)
+                * t
+                + 0.254829592_f32)
+                * t;
+            let erf_abs = 1.0_f32 - poly * (-az * az).exp();
+            let erf = if z < 0.0 { -erf_abs } else { erf_abs };
+            0.5_f32 * x * (1.0_f32 + erf)
+        }
+    }
+}
+
+fn run_gated_expert(
     expert: &MlpExpert,
+    act: ActivationKind,
     mm: &dyn QuantizedMatmul,
     work: &mut DecodeWorkBuffers,
 ) -> Result<(), RuntimeError> {
@@ -1254,7 +1414,7 @@ fn run_swiglu_expert(
         .up
         .matvec(mm, &work.normed, &mut work.mlp_up[..inter], &mut work.mm_scratch)?;
     for i in 0..inter {
-        work.mlp_gate[i] = silu_f32(work.mlp_gate[i]) * work.mlp_up[i];
+        work.mlp_gate[i] = apply_activation_f32(act, work.mlp_gate[i]) * work.mlp_up[i];
     }
     expert
         .down
@@ -1266,9 +1426,7 @@ fn run_token_forward(
     cfg: &ModelConfig,
     weights: &ModelWeights,
     mm: &dyn QuantizedMatmul,
-    rope_cos: &[f32],
-    rope_sin: &[f32],
-    precomputed_rope: usize,
+    rope_tables: &[LayerRopeTable],
     layer_tap: Option<&LayerTap>,
     token: u32,
     pos: usize,
@@ -1286,26 +1444,37 @@ fn run_token_forward(
     }
     let hidden = cfg.hidden_size as usize;
     weights.embed.gather_row(tok_idx, &mut work.x[..hidden])?;
-    let q_dim = (cfg.num_heads * cfg.head_dim) as usize;
-    let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
-    let head_dim = cfg.head_dim as usize;
-    let num_heads = cfg.num_heads as usize;
-    let num_kv_heads = cfg.num_kv_heads as usize;
-    let gqa_group = num_heads / num_kv_heads.max(1);
-    let attn_scale = (head_dim as f32).sqrt().recip();
+    if let Some(sc) = cfg.embed_scale {
+        for xi in &mut work.x[..hidden] {
+            *xi *= sc;
+        }
+    }
 
     for (l, lw) in weights.layers.iter().enumerate() {
         work.res.copy_from_slice(&work.x);
-        rms_norm_into(&work.x, &lw.attn_norm, cfg.rms_norm_eps, &mut work.normed);
+        rms_norm_into(
+            &work.x,
+            &lw.attn_norm,
+            cfg.rms_norm_eps,
+            cfg.rms_norm_add_one,
+            &mut work.normed,
+        );
 
         match &lw.mixer {
             TokenMixerWeights::Attention(attn) => {
+                let spec = cfg.layer_attn_spec(l);
+                let num_heads = spec.num_heads as usize;
+                let num_kv_heads = spec.num_kv_heads as usize;
+                let head_dim = spec.head_dim as usize;
+                let q_dim = num_heads * head_dim;
+                let kv_dim = num_kv_heads * head_dim;
+                let gqa_group = num_heads / num_kv_heads.max(1);
+                let attn_scale = cfg.attn_scale(l);
+
                 attn.q_proj
                     .matvec(mm, &work.normed, &mut work.q[..q_dim], &mut work.mm_scratch)?;
                 attn.k_proj
                     .matvec(mm, &work.normed, &mut work.k[..kv_dim], &mut work.mm_scratch)?;
-                attn.v_proj
-                    .matvec(mm, &work.normed, &mut work.v[..kv_dim], &mut work.mm_scratch)?;
                 if let Some(qb) = &attn.q_bias {
                     for (d, &b) in work.q[..q_dim].iter_mut().zip(qb) {
                         *d += b;
@@ -1316,10 +1485,16 @@ fn run_token_forward(
                         *d += b;
                     }
                 }
-                if let Some(vb) = &attn.v_bias {
-                    for (d, &b) in work.v[..kv_dim].iter_mut().zip(vb) {
-                        *d += b;
+                if let Some(vp) = &attn.v_proj {
+                    vp.matvec(mm, &work.normed, &mut work.v[..kv_dim], &mut work.mm_scratch)?;
+                    if let Some(vb) = &attn.v_bias {
+                        for (d, &b) in work.v[..kv_dim].iter_mut().zip(vb) {
+                            *d += b;
+                        }
                     }
+                } else {
+                    // k_eq_v: V comes from pre-k_norm / pre-RoPE K before k_norm mutates work.k.
+                    work.v[..kv_dim].copy_from_slice(&work.k[..kv_dim]);
                 }
                 if let Some(qn) = &attn.q_norm {
                     for h in 0..num_heads {
@@ -1327,6 +1502,7 @@ fn run_token_forward(
                             &mut work.q[h * head_dim..(h + 1) * head_dim],
                             qn,
                             cfg.rms_norm_eps,
+                            cfg.rms_norm_add_one,
                         );
                     }
                 }
@@ -1336,22 +1512,36 @@ fn run_token_forward(
                             &mut work.k[h * head_dim..(h + 1) * head_dim],
                             kn,
                             cfg.rms_norm_eps,
+                            cfg.rms_norm_add_one,
                         );
                     }
                 }
-                let rope = RopeCache {
-                    cos: rope_cos,
-                    sin: rope_sin,
-                    precomputed_len: precomputed_rope,
-                    theta: cfg.rope_theta,
-                };
-                apply_rope_heads(&mut work.q[..q_dim], num_heads, head_dim, pos, rope, cfg.rope_neox);
-                apply_rope_heads(&mut work.k[..kv_dim], num_kv_heads, head_dim, pos, rope, cfg.rope_neox);
+                if cfg.has_v_norm {
+                    for h in 0..num_kv_heads {
+                        rms_norm_head_weightless_inplace(
+                            &mut work.v[h * head_dim..(h + 1) * head_dim],
+                            cfg.rms_norm_eps,
+                        );
+                    }
+                }
+                apply_rope_heads(
+                    &mut work.q[..q_dim],
+                    num_heads,
+                    head_dim,
+                    pos,
+                    &rope_tables[l],
+                    cfg.rope_neox,
+                );
+                apply_rope_heads(
+                    &mut work.k[..kv_dim],
+                    num_kv_heads,
+                    head_dim,
+                    pos,
+                    &rope_tables[l],
+                    cfg.rope_neox,
+                );
 
-                let window = match cfg.layer_kinds[l] {
-                    LayerKind::SlidingWindowAttention { window } => window as usize,
-                    _ => 0,
-                };
+                let window = spec.sliding_window.unwrap_or(0) as usize;
                 let start_pos = if window > 0 {
                     (pos + 1).saturating_sub(window)
                 } else {
@@ -1378,7 +1568,11 @@ fn run_token_forward(
                             let mut max_score = f32::NEG_INFINITY;
                             for (si, t) in (start_pos..=pos).enumerate() {
                                 let (k_t, _) = pool.read_kv_head(*slot, kv_layer, t, kvh)?;
-                                let score = mm.dot_f32(q_vec, k_t, &mut work.mm_scratch)? * attn_scale;
+                                let mut score =
+                                    mm.dot_f32(q_vec, k_t, &mut work.mm_scratch)? * attn_scale;
+                                if let Some(cap) = cfg.attn_logit_softcapping {
+                                    score = cap * (score / cap).tanh();
+                                }
                                 work.attn_scores[si] = score;
                                 if score > max_score {
                                     max_score = score;
@@ -1406,28 +1600,35 @@ fn run_token_forward(
                         kv_layer_map,
                         k_buf,
                         v_buf,
-                        kv_stride,
-                        kv_dim: s_kv_dim,
-                        head_dim: s_head_dim,
+                        kv_layer_offsets,
+                        kv_layer_kv_dims,
+                        kv_layer_head_dims,
                         ..
                     } => {
                         let kv_layer = kv_layer_map[l].ok_or_else(|| {
                             RuntimeError::InvalidPlan(format!("layer {l} missing KV map"))
                         })?;
-                        let write_off = kv_layer * (*kv_stride) + pos * (*s_kv_dim);
-                        k_buf[write_off..write_off + *s_kv_dim]
-                            .copy_from_slice(&work.k[..*s_kv_dim]);
-                        v_buf[write_off..write_off + *s_kv_dim]
-                            .copy_from_slice(&work.v[..*s_kv_dim]);
+                        let s_base = kv_layer_offsets[kv_layer];
+                        let s_kv_dim = kv_layer_kv_dims[kv_layer];
+                        let s_head_dim = kv_layer_head_dims[kv_layer];
+                        let write_off = s_base + pos * s_kv_dim;
+                        k_buf[write_off..write_off + s_kv_dim]
+                            .copy_from_slice(&work.k[..s_kv_dim]);
+                        v_buf[write_off..write_off + s_kv_dim]
+                            .copy_from_slice(&work.v[..s_kv_dim]);
 
                         for qh in 0..num_heads {
                             let kvh = qh / gqa_group;
                             let q_vec = &work.q[qh * head_dim..(qh + 1) * head_dim];
                             let mut max_score = f32::NEG_INFINITY;
                             for (si, t) in (start_pos..=pos).enumerate() {
-                                let off = kv_layer * (*kv_stride) + t * (*s_kv_dim) + kvh * (*s_head_dim);
-                                let k_t = &k_buf[off..off + *s_head_dim];
-                                let score = mm.dot_f32(q_vec, k_t, &mut work.mm_scratch)? * attn_scale;
+                                let off = s_base + t * s_kv_dim + kvh * s_head_dim;
+                                let k_t = &k_buf[off..off + s_head_dim];
+                                let mut score =
+                                    mm.dot_f32(q_vec, k_t, &mut work.mm_scratch)? * attn_scale;
+                                if let Some(cap) = cfg.attn_logit_softcapping {
+                                    score = cap * (score / cap).tanh();
+                                }
                                 work.attn_scores[si] = score;
                                 if score > max_score {
                                     max_score = score;
@@ -1444,8 +1645,8 @@ fn run_token_forward(
                             out_h.fill(0.0);
                             for (si, t) in (start_pos..=pos).enumerate() {
                                 let p = work.attn_scores[si] * inv_sum;
-                                let off = kv_layer * (*kv_stride) + t * (*s_kv_dim) + kvh * (*s_head_dim);
-                                let v_t = &v_buf[off..off + *s_head_dim];
+                                let off = s_base + t * s_kv_dim + kvh * s_head_dim;
+                                let v_t = &v_buf[off..off + s_head_dim];
                                 for (dst, &vt) in out_h.iter_mut().zip(v_t) {
                                     *dst += p * vt;
                                 }
@@ -1603,15 +1804,34 @@ fn run_token_forward(
             }
         }
 
-        for i in 0..hidden {
-            work.x[i] = work.res[i] + work.attn_out[i];
+        if let Some(pan) = &lw.post_attn_norm {
+            rms_norm_into(
+                &work.attn_out,
+                pan,
+                cfg.rms_norm_eps,
+                cfg.rms_norm_add_one,
+                &mut work.normed,
+            );
+            for i in 0..hidden {
+                work.x[i] = work.res[i] + work.normed[i];
+            }
+        } else {
+            for i in 0..hidden {
+                work.x[i] = work.res[i] + work.attn_out[i];
+            }
         }
         work.res.copy_from_slice(&work.x);
-        rms_norm_into(&work.x, &lw.ffn_norm, cfg.rms_norm_eps, &mut work.normed);
+        rms_norm_into(
+            &work.x,
+            &lw.ffn_norm,
+            cfg.rms_norm_eps,
+            cfg.rms_norm_add_one,
+            &mut work.normed,
+        );
 
         match &lw.ffn {
             FfnWeights::Dense(expert) => {
-                run_swiglu_expert(expert, mm, work)?;
+                run_gated_expert(expert, cfg.activation, mm, work)?;
             }
             FfnWeights::Moe {
                 router,
@@ -1673,14 +1893,14 @@ fn run_token_forward(
                 work.moe_acc.fill(0.0);
                 for k_slot in 0..topk {
                     let (eid, weight) = work.topk_experts[k_slot];
-                    run_swiglu_expert(&experts[eid], mm, work)?;
+                    run_gated_expert(&experts[eid], cfg.activation, mm, work)?;
                     for i in 0..hidden {
                         work.moe_acc[i] += weight * work.mlp_out[i];
                     }
                 }
 
                 if let Some(sh_exp) = shared {
-                    run_swiglu_expert(sh_exp, mm, work)?;
+                    run_gated_expert(sh_exp, cfg.activation, mm, work)?;
                     let gate_scale = if let Some(sg_w) = shared_gate {
                         let g_dot = mm.dot_f32(sg_w, &work.normed, &mut work.mm_scratch)?;
                         1.0f32 / (1.0 + (-g_dot).exp())
@@ -1695,8 +1915,26 @@ fn run_token_forward(
             }
         }
 
-        for i in 0..hidden {
-            work.x[i] = work.res[i] + work.mlp_out[i];
+        if let Some(pfn) = &lw.post_ffn_norm {
+            rms_norm_into(
+                &work.mlp_out,
+                pfn,
+                cfg.rms_norm_eps,
+                cfg.rms_norm_add_one,
+                &mut work.normed,
+            );
+            for i in 0..hidden {
+                work.x[i] = work.res[i] + work.normed[i];
+            }
+        } else {
+            for i in 0..hidden {
+                work.x[i] = work.res[i] + work.mlp_out[i];
+            }
+        }
+        if let Some(ls) = lw.layer_scalar {
+            for v in &mut work.x[..hidden] {
+                *v *= ls;
+            }
         }
         if let Some(tap) = layer_tap
             && tap.is_enabled()
@@ -1711,7 +1949,13 @@ fn run_token_forward(
         }
     }
 
-    rms_norm_into(&work.x, &weights.output_norm, cfg.rms_norm_eps, &mut work.normed);
+    rms_norm_into(
+        &work.x,
+        &weights.output_norm,
+        cfg.rms_norm_eps,
+        cfg.rms_norm_add_one,
+        &mut work.normed,
+    );
     if let Some(tap) = layer_tap
         && tap.is_enabled()
     {
@@ -1725,6 +1969,11 @@ fn run_token_forward(
         weights
             .lm_head
             .matvec(mm, &work.normed, &mut l_dst[..vocab], &mut work.mm_scratch)?;
+        if let Some(cap) = cfg.final_logit_softcapping {
+            for v in &mut l_dst[..vocab] {
+                *v = cap * (*v / cap).tanh();
+            }
+        }
         if let Some(tap) = layer_tap
             && tap.is_enabled()
         {
@@ -1741,9 +1990,7 @@ pub struct CpuReferenceBackend {
     arena: AlignedHostArena,
     state_pool: HybridStatePool,
     work: DecodeWorkBuffers,
-    rope_cos: Vec<f32>,
-    rope_sin: Vec<f32>,
-    precomputed_rope: usize,
+    rope_tables: Vec<LayerRopeTable>,
     prepared_sig: Option<TopologySignature>,
     layer_tap: Option<Arc<LayerTap>>,
 }
@@ -1765,16 +2012,43 @@ impl CpuReferenceBackend {
         let work = DecodeWorkBuffers::new(&cfg, weights.max_cols, max_score_len);
 
         let precomputed_rope = (cfg.max_seq_len as usize).min(4096);
-        let half_d = (cfg.head_dim as usize) / 2;
-        let mut rope_cos = vec![0.0f32; precomputed_rope * half_d];
-        let mut rope_sin = vec![0.0f32; precomputed_rope * half_d];
-        for pos in 0..precomputed_rope {
-            for i in 0..half_d {
-                let freq = cfg.rope_theta.powf(-2.0 * (i as f32) / (cfg.head_dim as f32));
-                let angle = (pos as f32) * freq;
-                rope_cos[pos * half_d + i] = angle.cos();
-                rope_sin[pos * half_d + i] = angle.sin();
+        let mut rope_tables = Vec::with_capacity(cfg.layer_kinds.len());
+        for (l, &kind) in cfg.layer_kinds.iter().enumerate() {
+            if matches!(kind, LayerKind::GatedDeltaNet { .. }) {
+                rope_tables.push(LayerRopeTable::empty());
+                continue;
             }
+            let spec = cfg.layer_attn_spec(l);
+            let head_dim = spec.head_dim as usize;
+            let half_dim = head_dim / 2;
+            let inv_freq = cfg.compute_rope_inv_freq(l);
+            let yarn_attn_factor = cfg.yarn_attention_factor(l);
+            let rotary_pairs = if half_dim == 0 {
+                0
+            } else {
+                (((head_dim as f32 * spec.partial_rotary_factor.clamp(0.0, 1.0)).round() as usize)
+                    / 2)
+                .clamp(1, half_dim)
+            };
+            let mut cos = vec![0.0f32; precomputed_rope * half_dim];
+            let mut sin = vec![0.0f32; precomputed_rope * half_dim];
+            for pos in 0..precomputed_rope {
+                for i in 0..half_dim {
+                    let angle = (pos as f32) * inv_freq[i];
+                    cos[pos * half_dim + i] = angle.cos() * yarn_attn_factor;
+                    sin[pos * half_dim + i] = angle.sin() * yarn_attn_factor;
+                }
+            }
+            rope_tables.push(LayerRopeTable {
+                inv_freq,
+                cos,
+                sin,
+                precomputed_len: precomputed_rope,
+                half_dim,
+                rotary_pairs,
+                proportional: spec.proportional_rope,
+                yarn_attn_factor,
+            });
         }
 
         Ok(Self {
@@ -1784,9 +2058,7 @@ impl CpuReferenceBackend {
             arena,
             state_pool,
             work,
-            rope_cos,
-            rope_sin,
-            precomputed_rope,
+            rope_tables,
             prepared_sig: Some(initial_plan.topology_signature()),
             layer_tap: None,
         })
@@ -1814,6 +2086,21 @@ impl CpuReferenceBackend {
 
     pub fn reset_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
         self.state_pool.reset_slot(slot)
+    }
+
+    pub fn rewind_slot(&mut self, slot: usize, new_len: usize) -> Result<(), RuntimeError> {
+        if self.cfg.gdn_layer_count() > 0 {
+            return Err(RuntimeError::StateError(
+                "cannot rewind slot on hybrid model with GatedDeltaNet layers".into(),
+            ));
+        }
+        let cur_len = self.state_pool.seq_len(slot)?;
+        if new_len > cur_len {
+            return Err(RuntimeError::StateError(format!(
+                "cannot rewind slot {slot} from {cur_len} to {new_len}"
+            )));
+        }
+        self.state_pool.set_seq_len(slot, new_len)
     }
 
     pub fn set_layer_tap(&mut self, tap: Option<Arc<LayerTap>>) {
@@ -1846,8 +2133,12 @@ impl CpuReferenceBackend {
         let mut gdn_shapes = Vec::new();
         let mut conv_offsets = Vec::new();
         let mut s_offsets = Vec::new();
+        let mut kv_layer_offsets = Vec::new();
+        let mut kv_layer_kv_dims = Vec::new();
+        let mut kv_layer_head_dims = Vec::new();
         let mut total_conv = 0usize;
         let mut total_s = 0usize;
+        let mut total_kv_elems = 0usize;
         let mut num_kv = 0usize;
 
         for (idx, &kind) in self.cfg.layer_kinds.iter().enumerate() {
@@ -1860,16 +2151,20 @@ impl CpuReferenceBackend {
                 total_s += sh.s_elems;
                 gdn_shapes.push(sh);
             } else {
+                let spec = self.cfg.layer_attn_spec(idx);
+                let kv_dim_l = (spec.num_kv_heads * spec.head_dim) as usize;
+                kv_layer_offsets.push(total_kv_elems);
+                kv_layer_kv_dims.push(kv_dim_l);
+                kv_layer_head_dims.push(spec.head_dim as usize);
+                total_kv_elems += n_toks * kv_dim_l;
                 kv_layer_map.push(Some(num_kv));
                 gdn_layer_map.push(None);
                 num_kv += 1;
             }
         }
 
-        let kv_dim = (self.cfg.num_kv_heads * self.cfg.head_dim) as usize;
-        let kv_stride = n_toks * kv_dim;
-        let mut k_buf = vec![0.0f32; num_kv * kv_stride];
-        let mut v_buf = vec![0.0f32; num_kv * kv_stride];
+        let mut k_buf = vec![0.0f32; total_kv_elems];
+        let mut v_buf = vec![0.0f32; total_kv_elems];
         let mut gdn_conv = vec![0.0f32; total_conv];
         let mut gdn_s = vec![0.0f32; total_s];
         let mut out = vec![0.0f32; n_toks * hidden];
@@ -1882,9 +2177,9 @@ impl CpuReferenceBackend {
             s_offsets: &s_offsets,
             k_buf: &mut k_buf,
             v_buf: &mut v_buf,
-            kv_stride,
-            kv_dim,
-            head_dim: self.cfg.head_dim as usize,
+            kv_layer_offsets: &kv_layer_offsets,
+            kv_layer_kv_dims: &kv_layer_kv_dims,
+            kv_layer_head_dims: &kv_layer_head_dims,
             gdn_conv: &mut gdn_conv,
             gdn_s: &mut gdn_s,
         };
@@ -1894,9 +2189,7 @@ impl CpuReferenceBackend {
                 &self.cfg,
                 &self.weights,
                 self.matmul.as_ref(),
-                &self.rope_cos,
-                &self.rope_sin,
-                self.precomputed_rope,
+                &self.rope_tables,
                 self.layer_tap.as_deref(),
                 tok,
                 pos,
@@ -2028,9 +2321,7 @@ impl DecodeBackend for CpuReferenceBackend {
                 &self.cfg,
                 &self.weights,
                 self.matmul.as_ref(),
-                &self.rope_cos,
-                &self.rope_sin,
-                self.precomputed_rope,
+                &self.rope_tables,
                 self.layer_tap.as_deref(),
                 tok as u32,
                 pos_u,
@@ -2076,8 +2367,6 @@ impl DecodeBackend for CpuReferenceBackend {
 }
 
 pub struct CudaGraphBackend {
-    kernel_table: KernelTableV1,
-    pack_info: PackInfo,
     max_batch: u32,
     ladder: Vec<u32>,
     prepared_signature: Option<TopologySignature>,
@@ -2093,14 +2382,10 @@ impl CudaGraphBackend {
                 "CudaGraphBackend max_batch must be > 0".into(),
             ));
         }
-        let kernel_table = kernel_table_v1();
-        let pack_info = builtin_pack_info();
         let ladder = BatchLadder::build(max_batch);
-        let has_gpu = kernel_table.rmsnorm_f32.is_some()
+        let has_gpu = probe_cuda_device(0).is_some()
             && std::path::Path::new("/dev/nvidia0").exists();
         Ok(Self {
-            kernel_table,
-            pack_info,
             max_batch,
             ladder,
             prepared_signature: None,
@@ -2108,14 +2393,6 @@ impl CudaGraphBackend {
             captured_rungs: Vec::new(),
             has_gpu,
         })
-    }
-
-    pub fn kernel_table(&self) -> &KernelTableV1 {
-        &self.kernel_table
-    }
-
-    pub fn pack_info(&self) -> &PackInfo {
-        &self.pack_info
     }
 
     pub fn batch_ladder(&self) -> &[u32] {
@@ -2258,529 +2535,12 @@ impl DecodeBackend for CudaGraphBackend {
         }
         if !self.has_gpu {
             return Err(RuntimeError::CudaUnavailable(
-                "no CUDA GPU or static kernel pack active on host".into(),
+                "no CUDA GPU active on host".into(),
             ));
         }
         Err(RuntimeError::CudaUnavailable(
             "CUDA graph dispatch requires an active device context".into(),
         ))
-    }
-}
-
-fn mat_to_gpu_desc(mat: &WeightMatrix, name: &str) -> Result<GpuTensorDesc, RuntimeError> {
-    let (fmt, bytes) = mat.as_gpu_slice().ok_or_else(|| {
-        RuntimeError::InvalidArgument(format!("tensor {name} cannot be represented for GPU upload"))
-    })?;
-    Ok(GpuTensorDesc::from_bytes(bytes, mat.rows(), mat.cols(), fmt))
-}
-
-pub struct GpuDenseModel {
-    cfg: ModelConfig,
-    handle: Mutex<GpuModelHandle>,
-    slot_seq_lens: Vec<usize>,
-    max_slots: usize,
-    kv_max_seq: usize,
-}
-
-impl GpuDenseModel {
-    pub fn from_tensor_source(
-        source: &dyn TensorSource,
-        cfg: ModelConfig,
-        max_slots: usize,
-    ) -> Result<Self, RuntimeError> {
-        if cfg.arch != ArchitectureKind::DenseTransformer {
-            return Err(RuntimeError::CudaUnavailable(
-                "GPU dense backend supports DenseTransformer models only".into(),
-            ));
-        }
-        if cfg.head_dim == 0
-            || cfg.head_dim > 256
-            || !cfg.head_dim.is_multiple_of(2)
-            || cfg.num_kv_heads == 0
-            || !cfg.num_heads.is_multiple_of(cfg.num_kv_heads)
-            || cfg.hidden_size == 0
-            || cfg.vocab_size == 0
-        {
-            return Err(RuntimeError::InvalidArgument(
-                "invalid dense geometry for GpuDenseModel".into(),
-            ));
-        }
-
-        let dev = probe_cuda_device(0).ok_or_else(|| {
-            RuntimeError::CudaUnavailable("no CUDA device available for GpuDenseModel".into())
-        })?;
-
-        let kv_max_seq = (cfg.max_seq_len as usize).clamp(1, 4096);
-        let q_dim = (cfg.num_heads * cfg.head_dim) as usize;
-        let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as usize;
-        let hidden = cfg.hidden_size as usize;
-        let head_dim = cfg.head_dim as usize;
-        let kv_per_slot = (cfg.num_layers as u64) * (kv_max_seq as u64) * (kv_dim as u64) * 8;
-        let free_vram = dev.free_vram_bytes;
-        let max_fit = if kv_per_slot > 0 && free_vram > 0 {
-            ((free_vram / 3) / kv_per_slot)
-                .saturating_sub(1)
-                .clamp(1, 8) as usize
-        } else {
-            1
-        };
-        let gpu_slots = max_slots.clamp(1, max_fit);
-
-        let (_, embed) = load_tensor_candidates(
-            source,
-            &[
-                "token_embd.weight".into(),
-                "tok_embd.weight".into(),
-                "model.embed_tokens.weight".into(),
-            ],
-        )?;
-        let output_norm = load_f32_vec_candidates(
-            source,
-            &["output_norm.weight".into(), "model.norm.weight".into()],
-        )?;
-        if output_norm.len() != hidden {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "output_norm length {} != hidden_size {hidden}",
-                output_norm.len()
-            )));
-        }
-
-        let (lm_head_opt, tied_lm_head) = match try_load_tensor_candidates(
-            source,
-            &["output.weight".into(), "lm_head.weight".into()],
-        )? {
-            Some((_, mat)) => (Some(mat), false),
-            None if cfg.tie_word_embeddings
-                || (embed.rows() == cfg.vocab_size as usize && embed.cols() == hidden) =>
-            {
-                (None, true)
-            }
-            None => {
-                return Err(RuntimeError::MissingTensor(
-                    "output.weight | lm_head.weight".into(),
-                ));
-            }
-        };
-
-        if embed.cols() != hidden || embed.rows() < cfg.vocab_size as usize {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "embed shape ({}, {}) incompatible with vocab {} hidden {hidden}",
-                embed.rows(),
-                embed.cols(),
-                cfg.vocab_size
-            )));
-        }
-        let (lm_rows, lm_cols) = match &lm_head_opt {
-            Some(mat) => (mat.rows(), mat.cols()),
-            None => (embed.rows(), embed.cols()),
-        };
-        if lm_rows != cfg.vocab_size as usize || lm_cols != hidden {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "lm_head shape ({lm_rows}, {lm_cols}) != ({}, {hidden})",
-                cfg.vocab_size
-            )));
-        }
-
-        let embed_desc = mat_to_gpu_desc(&embed, "embed")?;
-        let lm_desc = match &lm_head_opt {
-            Some(mat) => Some(mat_to_gpu_desc(mat, "lm_head")?),
-            None => None,
-        };
-
-        let gpu_cfg = GpuModelConfig {
-            num_layers: cfg.num_layers,
-            vocab_size: cfg.vocab_size,
-            hidden_size: cfg.hidden_size,
-            intermediate_size: cfg.intermediate_size,
-            num_heads: cfg.num_heads,
-            num_kv_heads: cfg.num_kv_heads,
-            head_dim: cfg.head_dim,
-            max_seq_len: kv_max_seq as u32,
-            max_slots: gpu_slots as u32,
-            rope_neox: u32::from(cfg.rope_neox),
-            rms_norm_eps: cfg.rms_norm_eps,
-            rope_theta: cfg.rope_theta,
-        };
-
-        let mut handle = GpuModelHandle::create(
-            &gpu_cfg,
-            &embed_desc,
-            &output_norm,
-            lm_desc.as_ref(),
-            tied_lm_head,
-        )?;
-        drop(embed);
-        drop(output_norm);
-        drop(lm_head_opt);
-
-        for l in 0..cfg.num_layers as usize {
-            let kind = cfg.layer_kinds.get(l).copied().ok_or_else(|| {
-                RuntimeError::InvalidPlan(format!("layer_kinds missing layer {l}"))
-            })?;
-            let window = match kind {
-                LayerKind::FullAttention => 0u32,
-                LayerKind::SlidingWindowAttention { window } => window,
-                LayerKind::GatedDeltaNet { .. } => {
-                    return Err(RuntimeError::CudaUnavailable(format!(
-                        "GpuDenseModel does not support GatedDeltaNet at layer {l}"
-                    )));
-                }
-            };
-
-            let attn_norm = load_f32_vec_candidates(
-                source,
-                &[
-                    format!("blk.{l}.attn_norm.weight"),
-                    format!("model.layers.{l}.input_layernorm.weight"),
-                ],
-            )?;
-            let ffn_norm = load_f32_vec_candidates(
-                source,
-                &[
-                    format!("blk.{l}.ffn_norm.weight"),
-                    format!("blk.{l}.post_attention_norm.weight"),
-                    format!("model.layers.{l}.post_attention_layernorm.weight"),
-                ],
-            )?;
-            if attn_norm.len() != hidden || ffn_norm.len() != hidden {
-                return Err(RuntimeError::InvalidArgument(format!(
-                    "layer {l} norm lengths ({}, {}) != hidden_size {hidden}",
-                    attn_norm.len(),
-                    ffn_norm.len()
-                )));
-            }
-
-            let (q_proj, k_proj, v_proj) = if let Some((_, q_mat)) = try_load_tensor_candidates(
-                source,
-                &[
-                    format!("blk.{l}.attn_q.weight"),
-                    format!("model.layers.{l}.self_attn.q_proj.weight"),
-                ],
-            )? {
-                let (_, k_mat) = load_tensor_candidates(
-                    source,
-                    &[
-                        format!("blk.{l}.attn_k.weight"),
-                        format!("model.layers.{l}.self_attn.k_proj.weight"),
-                    ],
-                )?;
-                let (_, v_mat) = load_tensor_candidates(
-                    source,
-                    &[
-                        format!("blk.{l}.attn_v.weight"),
-                        format!("model.layers.{l}.self_attn.v_proj.weight"),
-                    ],
-                )?;
-                (q_mat, k_mat, v_mat)
-            } else {
-                let (_, fused) = load_tensor_candidates(
-                    source,
-                    &[
-                        format!("blk.{l}.attn_qkv.weight"),
-                        format!("model.layers.{l}.self_attn.qkv_proj.weight"),
-                    ],
-                )?;
-                let q_mat = fused.slice_rows(0, q_dim)?;
-                let k_mat = fused.slice_rows(q_dim, kv_dim)?;
-                let v_mat = fused.slice_rows(q_dim + kv_dim, kv_dim)?;
-                (q_mat, k_mat, v_mat)
-            };
-
-            let (_, o_proj) = load_tensor_candidates(
-                source,
-                &[
-                    format!("blk.{l}.attn_output.weight"),
-                    format!("model.layers.{l}.self_attn.o_proj.weight"),
-                ],
-            )?;
-            if q_proj.rows() != q_dim
-                || q_proj.cols() != hidden
-                || k_proj.rows() != kv_dim
-                || k_proj.cols() != hidden
-                || v_proj.rows() != kv_dim
-                || v_proj.cols() != hidden
-                || o_proj.rows() != hidden
-                || o_proj.cols() != q_dim
-            {
-                return Err(RuntimeError::InvalidArgument(format!(
-                    "layer {l} attention projection shape mismatch"
-                )));
-            }
-
-            let q_bias = try_load_f32_vec_candidates(
-                source,
-                &[
-                    format!("blk.{l}.attn_q.bias"),
-                    format!("model.layers.{l}.self_attn.q_proj.bias"),
-                ],
-            )?;
-            let k_bias = try_load_f32_vec_candidates(
-                source,
-                &[
-                    format!("blk.{l}.attn_k.bias"),
-                    format!("model.layers.{l}.self_attn.k_proj.bias"),
-                ],
-            )?;
-            let v_bias = try_load_f32_vec_candidates(
-                source,
-                &[
-                    format!("blk.{l}.attn_v.bias"),
-                    format!("model.layers.{l}.self_attn.v_proj.bias"),
-                ],
-            )?;
-            let q_norm = try_load_f32_vec_candidates(
-                source,
-                &[
-                    format!("blk.{l}.attn_q_norm.weight"),
-                    format!("model.layers.{l}.self_attn.q_norm.weight"),
-                ],
-            )?;
-            let k_norm = try_load_f32_vec_candidates(
-                source,
-                &[
-                    format!("blk.{l}.attn_k_norm.weight"),
-                    format!("model.layers.{l}.self_attn.k_norm.weight"),
-                ],
-            )?;
-            if q_bias.as_ref().is_some_and(|b| b.len() != q_dim)
-                || k_bias.as_ref().is_some_and(|b| b.len() != kv_dim)
-                || v_bias.as_ref().is_some_and(|b| b.len() != kv_dim)
-                || q_norm.as_ref().is_some_and(|n| n.len() != head_dim)
-                || k_norm.as_ref().is_some_and(|n| n.len() != head_dim)
-            {
-                return Err(RuntimeError::InvalidArgument(format!(
-                    "layer {l} optional attention bias/norm length mismatch"
-                )));
-            }
-
-            let (_, gate_proj) = load_tensor_candidates(
-                source,
-                &[
-                    format!("blk.{l}.ffn_gate.weight"),
-                    format!("model.layers.{l}.mlp.gate_proj.weight"),
-                ],
-            )?;
-            let (_, up_proj) = load_tensor_candidates(
-                source,
-                &[
-                    format!("blk.{l}.ffn_up.weight"),
-                    format!("model.layers.{l}.mlp.up_proj.weight"),
-                ],
-            )?;
-            let (_, down_proj) = load_tensor_candidates(
-                source,
-                &[
-                    format!("blk.{l}.ffn_down.weight"),
-                    format!("model.layers.{l}.mlp.down_proj.weight"),
-                ],
-            )?;
-            if gate_proj.cols() != hidden
-                || up_proj.cols() != hidden
-                || up_proj.rows() != gate_proj.rows()
-                || down_proj.rows() != hidden
-                || down_proj.cols() != gate_proj.rows()
-            {
-                return Err(RuntimeError::InvalidArgument(format!(
-                    "layer {l} MLP projection shape mismatch"
-                )));
-            }
-
-            let upload = GpuLayerUpload {
-                layer_idx: l as u32,
-                window,
-                attn_norm: &attn_norm,
-                ffn_norm: &ffn_norm,
-                q_proj: mat_to_gpu_desc(&q_proj, "q_proj")?,
-                k_proj: mat_to_gpu_desc(&k_proj, "k_proj")?,
-                v_proj: mat_to_gpu_desc(&v_proj, "v_proj")?,
-                o_proj: mat_to_gpu_desc(&o_proj, "o_proj")?,
-                q_bias: q_bias.as_deref(),
-                k_bias: k_bias.as_deref(),
-                v_bias: v_bias.as_deref(),
-                q_norm: q_norm.as_deref(),
-                k_norm: k_norm.as_deref(),
-                gate_proj: mat_to_gpu_desc(&gate_proj, "gate_proj")?,
-                up_proj: mat_to_gpu_desc(&up_proj, "up_proj")?,
-                down_proj: mat_to_gpu_desc(&down_proj, "down_proj")?,
-            };
-            handle.upload_layer(&upload)?;
-        }
-
-        Ok(Self {
-            cfg,
-            handle: Mutex::new(handle),
-            slot_seq_lens: vec![0; gpu_slots],
-            max_slots: gpu_slots,
-            kv_max_seq,
-        })
-    }
-
-    pub fn backend_name(&self) -> &'static str {
-        "cuda-gpu"
-    }
-
-    pub fn max_slots(&self) -> usize {
-        self.max_slots
-    }
-
-    pub fn kv_max_seq(&self) -> usize {
-        self.kv_max_seq
-    }
-
-    pub fn slot_seq_len(&self, slot: usize) -> Result<usize, RuntimeError> {
-        self.slot_seq_lens
-            .get(slot)
-            .copied()
-            .ok_or_else(|| RuntimeError::InvalidArgument(format!("slot {slot} out of bounds")))
-    }
-
-    pub fn reset_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
-        if slot >= self.max_slots {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "slot {slot} >= max_slots {}",
-                self.max_slots
-            )));
-        }
-        let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
-        guard.reset_slot(slot as u32)?;
-        self.slot_seq_lens[slot] = 0;
-        Ok(())
-    }
-
-    pub fn step_into(
-        &mut self,
-        slot: usize,
-        token: u32,
-        use_graph: bool,
-        out_logits: Option<&mut [f32]>,
-    ) -> Result<(u32, StepTimingsNs), RuntimeError> {
-        if slot >= self.max_slots {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "slot {slot} >= max_slots {}",
-                self.max_slots
-            )));
-        }
-        let pos = self.slot_seq_lens[slot];
-        if pos >= self.kv_max_seq {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "position {pos} >= kv_max_seq {}",
-                self.kv_max_seq
-            )));
-        }
-        if token >= self.cfg.vocab_size {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "token {token} >= vocab_size {}",
-                self.cfg.vocab_size
-            )));
-        }
-        let vocab = self.cfg.vocab_size as usize;
-        let logits_slice = match out_logits {
-            Some(buf) => {
-                if buf.len() < vocab {
-                    return Err(RuntimeError::InvalidArgument(format!(
-                        "out_logits len {} < vocab_size {vocab}",
-                        buf.len()
-                    )));
-                }
-                Some(&mut buf[..vocab])
-            }
-            None => None,
-        };
-
-        let t0 = Instant::now();
-        let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
-        let (next_tok, gpu_ns) = guard.step(
-            slot as u32,
-            token as i32,
-            pos as i32,
-            use_graph,
-            logits_slice,
-            None,
-        )?;
-        self.slot_seq_lens[slot] = pos + 1;
-        let compute_ns = t0.elapsed().as_nanos() as u64;
-        Ok((
-            next_tok,
-            StepTimingsNs {
-                host_submit_ns: 0,
-                compute_ns,
-                gpu_compute_ns: Some(gpu_ns),
-            },
-        ))
-    }
-
-    pub fn decode_greedy_loop(
-        &mut self,
-        slot: usize,
-        first_token: u32,
-        steps: u32,
-        use_graph: bool,
-    ) -> Result<(Vec<u32>, f64), RuntimeError> {
-        if slot >= self.max_slots {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "slot {slot} >= max_slots {}",
-                self.max_slots
-            )));
-        }
-        let start_pos = self.slot_seq_lens[slot];
-        if start_pos + (steps as usize) > self.kv_max_seq {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "start_pos {start_pos} + steps {steps} > kv_max_seq {}",
-                self.kv_max_seq
-            )));
-        }
-        if first_token >= self.cfg.vocab_size {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "first_token {first_token} >= vocab_size {}",
-                self.cfg.vocab_size
-            )));
-        }
-        let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
-        let (tokens, total_ms) = guard.decode_greedy_loop(
-            slot as u32,
-            first_token as i32,
-            start_pos as i32,
-            steps,
-            use_graph,
-        )?;
-        self.slot_seq_lens[slot] = start_pos + (steps as usize);
-        Ok((tokens, total_ms))
-    }
-
-    pub fn hidden_states(&self, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
-        if tokens.is_empty() {
-            return Ok(Vec::new());
-        }
-        if tokens.len() > self.kv_max_seq {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "hidden_states len {} > kv_max_seq {}",
-                tokens.len(),
-                self.kv_max_seq
-            )));
-        }
-        let hidden = self.cfg.hidden_size as usize;
-        let scratch_slot = self.max_slots as u32;
-        let mut out = vec![0.0f32; tokens.len() * hidden];
-        let mut guard = self.handle.lock().unwrap_or_else(|p| p.into_inner());
-        guard.reset_slot(scratch_slot)?;
-        for (pos, &tok) in tokens.iter().enumerate() {
-            if tok >= self.cfg.vocab_size {
-                return Err(RuntimeError::InvalidArgument(format!(
-                    "token {tok} >= vocab_size {}",
-                    self.cfg.vocab_size
-                )));
-            }
-            guard.step(
-                scratch_slot,
-                tok as i32,
-                pos as i32,
-                false,
-                None,
-                Some(&mut out[pos * hidden..(pos + 1) * hidden]),
-            )?;
-        }
-        guard.reset_slot(scratch_slot)?;
-        Ok(out)
     }
 }
 

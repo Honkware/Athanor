@@ -1,18 +1,29 @@
+use crate::chat_template::{ChatMessage, ChatRenderOptions, render_chat_prompt, stop_strings};
 use crate::lifecycle::{
     ActiveModel, CountedBody, LifecycleError, ModelSupervisor, ModelTarget,
 };
-use crate::tool_stream::{ToolStreamEmitter, ToolStreamEvent, Utf8ChunkDecoder};
+use crate::metrics::{ServerMetrics, apply_cors_headers, check_api_key};
+use crate::tool_stream::{
+    ToolStreamEmitter, ToolStreamEvent, Utf8ChunkDecoder, build_tool_choice_schema,
+};
 use athanor_quant::Tokenizer;
-use athanor_runtime::qwen4::{Qwen4SamplingParams, sampling::sample_logits};
+use athanor_runtime::loop_guard::{
+    GuardAction, LoopEvent, LoopGuard, LoopGuardConfig, prompt_opens_thinking,
+};
+use athanor_runtime::sampling::{SamplingParams, sample_logits_with_bias};
+use athanor_runtime::speculative::generate_speculative_stream_deferred;
 use athanor_sched::spec::SplitMix64;
 use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
+use axum::Router;
+use axum::body::Body;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Json, State};
-use axum::http::StatusCode;
+use axum::http::header::{HeaderName, HeaderValue, ORIGIN};
+use axum::http::{Method, Request, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -25,6 +36,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 pub const DEFAULT_MAX_WS_ACTIVE_RESPONSES: usize = 16;
 pub const DEFAULT_MAX_WS_STREAM_SLOTS: usize = 32;
+const LOOP_EVENT_HEADER: HeaderName = HeaderName::from_static("x-athanor-loop-event");
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -32,6 +44,11 @@ pub struct ServerConfig {
     pub idle_unload_after: Duration,
     pub max_ws_active_responses: usize,
     pub max_ws_stream_slots: usize,
+    pub api_key: Option<String>,
+    pub cors_enabled: bool,
+    pub cors_origins: Vec<String>,
+    pub default_loop_guard: bool,
+    pub default_thinking_budget: Option<usize>,
 }
 
 impl Default for ServerConfig {
@@ -41,6 +58,11 @@ impl Default for ServerConfig {
             idle_unload_after: Duration::ZERO,
             max_ws_active_responses: DEFAULT_MAX_WS_ACTIVE_RESPONSES,
             max_ws_stream_slots: DEFAULT_MAX_WS_STREAM_SLOTS,
+            api_key: None,
+            cors_enabled: false,
+            cors_origins: Vec::new(),
+            default_loop_guard: true,
+            default_thinking_budget: None,
         }
     }
 }
@@ -77,6 +99,7 @@ pub struct AppState {
     pub config: ServerConfig,
     pub responses: Arc<Mutex<ResponseHistory>>,
     pub req_counter: Arc<AtomicU64>,
+    pub metrics: Arc<ServerMetrics>,
 }
 
 impl AppState {
@@ -86,6 +109,7 @@ impl AppState {
             config,
             responses: Arc::new(Mutex::new(ResponseHistory::default())),
             req_counter: Arc::new(AtomicU64::new(1)),
+            metrics: Arc::new(ServerMetrics::new()),
         }
     }
 
@@ -98,6 +122,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health_handler))
+        .route("/metrics", get(metrics_handler))
         .route("/v1/models", get(list_models_handler))
         .route("/v1/models/switch", post(switch_model_handler))
         .route("/v1/models/unload", post(unload_model_handler))
@@ -107,7 +132,63 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .route("/v1/responses", get(ws_responses_handler))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_and_cors_middleware))
         .with_state(state)
+}
+
+async fn auth_and_cors_middleware(
+    State(state): State<AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let origin = req
+        .headers()
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let path = req.uri().path().to_string();
+    let cors_wildcard = ["*".to_string()];
+    let allowed_origins: &[String] = if state.config.cors_origins.is_empty() {
+        &cors_wildcard
+    } else {
+        &state.config.cors_origins
+    };
+
+    if state.config.cors_enabled && req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        apply_cors_headers(origin.as_deref(), allowed_origins, resp.headers_mut());
+        return resp;
+    }
+
+    let requires_auth = path != "/health" && (path.starts_with("/v1/") || path == "/metrics");
+    if requires_auth
+        && let Some(expected) = state.config.api_key.as_deref().filter(|k| !k.is_empty())
+        && !check_api_key(req.headers(), expected)
+    {
+        let mut resp = if path.starts_with("/v1/messages") {
+            anthropic_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "invalid or missing API key".to_string(),
+            )
+        } else {
+            json_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "invalid or missing API key".to_string(),
+            )
+        };
+        if state.config.cors_enabled {
+            apply_cors_headers(origin.as_deref(), allowed_origins, resp.headers_mut());
+        }
+        return resp;
+    }
+
+    let mut resp = next.run(req).await;
+    if state.config.cors_enabled {
+        apply_cors_headers(origin.as_deref(), allowed_origins, resp.headers_mut());
+    }
+    resp
 }
 
 pub async fn serve_listener(
@@ -176,6 +257,35 @@ fn lifecycle_err_response(err: LifecycleError, anthropic_fmt: bool) -> Response 
     }
 }
 
+struct MetricsRequestGuard {
+    metrics: Arc<ServerMetrics>,
+    failed: bool,
+}
+
+impl MetricsRequestGuard {
+    fn start(metrics: &Arc<ServerMetrics>) -> Self {
+        metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        metrics.active_requests.fetch_add(1, Ordering::Relaxed);
+        Self {
+            metrics: Arc::clone(metrics),
+            failed: false,
+        }
+    }
+
+    fn mark_error(&mut self) {
+        if !self.failed {
+            self.failed = true;
+            self.metrics.requests_errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for MetricsRequestGuard {
+    fn drop(&mut self) {
+        self.metrics.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn health_handler(State(state): State<AppState>) -> Response {
     let sup_state = state.supervisor.state();
     let tracker = state.supervisor.usage_tracker();
@@ -193,6 +303,22 @@ async fn health_handler(State(state): State<AppState>) -> Response {
             "active_requests": tracker.active_count(),
             "last_error": state.supervisor.last_error(),
         })),
+    )
+        .into_response()
+}
+
+async fn metrics_handler(State(state): State<AppState>) -> Response {
+    let (active_slots, max_slots, model_loaded) = state.supervisor.slot_metrics();
+    let body = state
+        .metrics
+        .render_prometheus(active_slots, max_slots, model_loaded);
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
     )
         .into_response()
 }
@@ -219,6 +345,8 @@ struct SwitchRequest {
     model: String,
     id: Option<String>,
     #[serde(default)]
+    draft: Option<String>,
+    #[serde(default)]
     synthetic: bool,
 }
 
@@ -226,7 +354,7 @@ async fn switch_model_handler(
     State(state): State<AppState>,
     Json(req): Json<SwitchRequest>,
 ) -> Response {
-    let target = ModelTarget::parse(&req.model, req.synthetic);
+    let target = ModelTarget::parse_with_draft(&req.model, req.draft.as_deref(), req.synthetic);
     let model_id = req.id.unwrap_or_else(|| target.display_id());
     match state.supervisor.switch_model(model_id.clone(), target).await {
         Ok(active) => (
@@ -234,21 +362,28 @@ async fn switch_model_handler(
             Json(json!({
                 "status": "serving",
                 "model": active.id,
+                "draft": active.draft_id,
                 "stage_history": state.supervisor.stage_history(),
                 "vram_plan": active.vram_plan,
             })),
         )
             .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "error": err.to_string(),
-                "state": state.supervisor.state(),
-                "active_model": state.supervisor.active_model_id(),
-                "stage_history": state.supervisor.stage_history(),
-            })),
-        )
-            .into_response(),
+        Err(err) => {
+            let status = match &err {
+                LifecycleError::PrepareFailed { .. } => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            (
+                status,
+                Json(json!({
+                    "error": err.to_string(),
+                    "state": state.supervisor.state(),
+                    "active_model": state.supervisor.active_model_id(),
+                    "stage_history": state.supervisor.stage_history(),
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -318,22 +453,83 @@ struct ChatJsonSchemaSpec {
     schema: Option<Value>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+struct AnthropicThinkingSpec {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    budget_tokens: Option<usize>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct SamplingOverrides {
     top_p: Option<f32>,
     top_k: Option<usize>,
     seed: Option<u64>,
+    repetition_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    min_p: Option<f32>,
+    dry_multiplier: Option<f32>,
+    dry_base: Option<f32>,
+    dry_allowed_length: Option<usize>,
+    dry_count_multiplier: Option<f32>,
+    dry_count_base: Option<f32>,
+    dry_count_allowed: Option<usize>,
+    dry_count_min_match: Option<usize>,
+    dry_penalty_last_n: Option<usize>,
 }
 
 impl SamplingOverrides {
-    fn into_qwen4_params(self, temperature: f32) -> Qwen4SamplingParams {
-        Qwen4SamplingParams {
-            temperature,
-            top_k: self.top_k.unwrap_or(0),
-            top_p: self.top_p.unwrap_or(1.0),
-            repetition_penalty: 1.0,
-            seed: self.seed.unwrap_or(0x4154_484E_4F52_0001),
+    fn into_params(self, temperature: f32) -> SamplingParams {
+        let mut params = SamplingParams::interactive_default();
+        params.temperature = temperature;
+        if let Some(v) = self.top_k {
+            params.top_k = v;
         }
+        if let Some(v) = self.top_p {
+            params.top_p = v;
+        }
+        if let Some(v) = self.seed {
+            params.seed = v;
+        }
+        if let Some(v) = self.repetition_penalty {
+            params.repetition_penalty = v;
+        }
+        if let Some(v) = self.presence_penalty {
+            params.presence_penalty = v;
+        }
+        if let Some(v) = self.frequency_penalty {
+            params.frequency_penalty = v;
+        }
+        if let Some(v) = self.min_p {
+            params.min_p = v;
+        }
+        if let Some(v) = self.dry_multiplier {
+            params.dry_multiplier = v;
+        }
+        if let Some(v) = self.dry_base {
+            params.dry_base = v;
+        }
+        if let Some(v) = self.dry_allowed_length {
+            params.dry_allowed_length = v;
+        }
+        if let Some(v) = self.dry_count_multiplier {
+            params.dry_count_multiplier = v;
+        }
+        if let Some(v) = self.dry_count_base {
+            params.dry_count_base = v;
+        }
+        if let Some(v) = self.dry_count_allowed {
+            params.dry_count_allowed = v;
+        }
+        if let Some(v) = self.dry_count_min_match {
+            params.dry_count_min_match = v;
+        }
+        if let Some(v) = self.dry_penalty_last_n {
+            params.dry_penalty_last_n = v;
+        }
+        params
     }
 }
 
@@ -354,6 +550,30 @@ struct ChatCompletionRequest {
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    dry_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_base: Option<f32>,
+    #[serde(default)]
+    dry_allowed_length: Option<usize>,
+    #[serde(default)]
+    dry_count_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_count_base: Option<f32>,
+    #[serde(default)]
+    dry_count_allowed: Option<usize>,
+    #[serde(default)]
+    dry_count_min_match: Option<usize>,
+    #[serde(default)]
+    dry_penalty_last_n: Option<usize>,
+    #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
     stop: Option<StringOrVec>,
@@ -361,6 +581,16 @@ struct ChatCompletionRequest {
     response_format: Option<ChatResponseFormat>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<Value>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
+    loop_guard: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -378,9 +608,37 @@ struct CompletionRequest {
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    dry_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_base: Option<f32>,
+    #[serde(default)]
+    dry_allowed_length: Option<usize>,
+    #[serde(default)]
+    dry_count_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_count_base: Option<f32>,
+    #[serde(default)]
+    dry_count_allowed: Option<usize>,
+    #[serde(default)]
+    dry_count_min_match: Option<usize>,
+    #[serde(default)]
+    dry_penalty_last_n: Option<usize>,
+    #[serde(default)]
     stream: Option<bool>,
     #[serde(default)]
     stop: Option<StringOrVec>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
+    loop_guard: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -407,9 +665,43 @@ struct AnthropicMessagesRequest {
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    dry_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_base: Option<f32>,
+    #[serde(default)]
+    dry_allowed_length: Option<usize>,
+    #[serde(default)]
+    dry_count_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_count_base: Option<f32>,
+    #[serde(default)]
+    dry_count_allowed: Option<usize>,
+    #[serde(default)]
+    dry_count_min_match: Option<usize>,
+    #[serde(default)]
+    dry_penalty_last_n: Option<usize>,
+    #[serde(default)]
     stop_sequences: Option<Vec<String>>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
+    thinking: Option<AnthropicThinkingSpec>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
+    loop_guard: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -421,6 +713,73 @@ struct AnthropicCountTokensRequest {
     messages: Vec<AnthropicMessageInput>,
     #[serde(default)]
     tools: Option<Vec<Value>>,
+    #[serde(default)]
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    thinking: Option<AnthropicThinkingSpec>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ToolChoiceMode {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
+
+fn parse_tool_choice(raw: Option<&Value>, anthropic_style: bool) -> Result<ToolChoiceMode, String> {
+    let Some(val) = raw else {
+        return Ok(ToolChoiceMode::Auto);
+    };
+    match val {
+        Value::Null => Ok(ToolChoiceMode::Auto),
+        Value::String(s) => match s.as_str() {
+            "auto" => Ok(ToolChoiceMode::Auto),
+            "none" => Ok(ToolChoiceMode::None),
+            "required" => Ok(ToolChoiceMode::Required),
+            "any" if anthropic_style => Ok(ToolChoiceMode::Required),
+            other => Err(format!("unsupported tool_choice {other:?}")),
+        },
+        Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str);
+            match kind {
+                Some("auto") => Ok(ToolChoiceMode::Auto),
+                Some("none") => Ok(ToolChoiceMode::None),
+                Some("any") | Some("required") => Ok(ToolChoiceMode::Required),
+                Some("tool") => {
+                    let name = map
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "tool_choice.name is required for type=\"tool\"".to_string())?;
+                    Ok(ToolChoiceMode::Named(name.to_string()))
+                }
+                Some("function") => {
+                    let name = map
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| map.get("name").and_then(Value::as_str))
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            "tool_choice.function.name is required for type=\"function\"".to_string()
+                        })?;
+                    Ok(ToolChoiceMode::Named(name.to_string()))
+                }
+                Some(other) => Err(format!("unsupported tool_choice.type {other:?}")),
+                None => {
+                    if let Some(name) = map.get("name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        Ok(ToolChoiceMode::Named(name.to_string()))
+                    } else {
+                        Err("tool_choice object missing \"type\"".to_string())
+                    }
+                }
+            }
+        }
+        _ => Err("tool_choice must be a string or object".to_string()),
+    }
 }
 
 fn extract_text_from_value(val: &Value) -> String {
@@ -450,55 +809,62 @@ fn extract_text_from_value(val: &Value) -> String {
     }
 }
 
-fn format_openai_prompt(messages: &[ChatMessageInput], tools: Option<&[Value]>) -> String {
-    let mut prompt = String::new();
-    if let Some(tool_list) = tools
-        && !tool_list.is_empty()
-    {
-        prompt.push_str("<|system|>\nTools: ");
-        prompt.push_str(&serde_json::to_string(tool_list).unwrap_or_default());
-        prompt.push('\n');
-    }
-    for msg in messages {
-        prompt.push_str("<|");
-        prompt.push_str(&msg.role);
-        prompt.push_str("|>\n");
-        prompt.push_str(&extract_text_from_value(&msg.content));
-        prompt.push('\n');
-    }
-    prompt.push_str("<|assistant|>\n");
-    prompt
+fn format_openai_prompt(
+    active: &ActiveModel,
+    messages: &[ChatMessageInput],
+    tools: Option<&[Value]>,
+    enable_thinking: Option<bool>,
+) -> String {
+    let chat_msgs: Vec<ChatMessage> = messages
+        .iter()
+        .map(|msg| ChatMessage {
+            role: msg.role.clone(),
+            content: extract_text_from_value(&msg.content),
+        })
+        .collect();
+    render_chat_prompt(
+        &active.chat_template,
+        &chat_msgs,
+        &ChatRenderOptions {
+            tools,
+            enable_thinking,
+            add_generation_prompt: true,
+        },
+    )
 }
 
 fn format_anthropic_prompt(
+    active: &ActiveModel,
     system: Option<&Value>,
     messages: &[AnthropicMessageInput],
     tools: Option<&[Value]>,
+    enable_thinking: Option<bool>,
 ) -> String {
-    let mut prompt = String::new();
+    let mut chat_msgs = Vec::with_capacity(messages.len() + 1);
     if let Some(sys) = system {
         let sys_text = extract_text_from_value(sys);
         if !sys_text.is_empty() {
-            prompt.push_str("System: ");
-            prompt.push_str(&sys_text);
-            prompt.push('\n');
+            chat_msgs.push(ChatMessage {
+                role: "system".to_string(),
+                content: sys_text,
+            });
         }
     }
-    if let Some(tool_list) = tools
-        && !tool_list.is_empty()
-    {
-        prompt.push_str("Tools: ");
-        prompt.push_str(&serde_json::to_string(tool_list).unwrap_or_default());
-        prompt.push('\n');
-    }
     for msg in messages {
-        prompt.push_str(&msg.role);
-        prompt.push_str(": ");
-        prompt.push_str(&extract_text_from_value(&msg.content));
-        prompt.push('\n');
+        chat_msgs.push(ChatMessage {
+            role: msg.role.clone(),
+            content: extract_text_from_value(&msg.content),
+        });
     }
-    prompt.push_str("assistant: ");
-    prompt
+    render_chat_prompt(
+        &active.chat_template,
+        &chat_msgs,
+        &ChatRenderOptions {
+            tools,
+            enable_thinking,
+            add_generation_prompt: true,
+        },
+    )
 }
 
 fn extract_schema_json(rf: Option<&ChatResponseFormat>) -> Result<Option<String>, String> {
@@ -609,6 +975,21 @@ enum StopReason {
     Length,
     StopSequence,
     Cancelled,
+    RepetitionDetected,
+}
+
+struct GenerationRequestCfg<'a> {
+    prompt_tokens: &'a [u32],
+    max_new_tokens: u32,
+    temperature: f32,
+    sampling: SamplingOverrides,
+    stop_sequences: &'a [String],
+    schema_json: Option<&'a str>,
+    defer_schema_until_answer: bool,
+    loop_guard_enabled: bool,
+    thinking_budget: Option<usize>,
+    starts_in_thinking: bool,
+    cancel: Option<&'a AtomicBool>,
 }
 
 struct GenerationOutcome {
@@ -616,21 +997,180 @@ struct GenerationOutcome {
     prompt_tokens: usize,
     completion_tokens: usize,
     stop_reason: StopReason,
+    ttft_ms: f64,
+    drafted_tokens: usize,
+    accepted_tokens: usize,
+    loop_events: Vec<LoopEvent>,
+    loop_event_header: Option<&'static str>,
 }
 
-#[allow(clippy::too_many_arguments)]
+fn record_outcome_metrics(metrics: &ServerMetrics, out: &GenerationOutcome) {
+    metrics
+        .prompt_tokens_total
+        .fetch_add(out.prompt_tokens as u64, Ordering::Relaxed);
+    metrics
+        .completion_tokens_total
+        .fetch_add(out.completion_tokens as u64, Ordering::Relaxed);
+    metrics.observe_ttft_ms(out.ttft_ms);
+    if out.drafted_tokens > 0 {
+        metrics
+            .speculative_drafted_total
+            .fetch_add(out.drafted_tokens as u64, Ordering::Relaxed);
+    }
+    if out.accepted_tokens > 0 {
+        metrics
+            .speculative_accepted_total
+            .fetch_add(out.accepted_tokens as u64, Ordering::Relaxed);
+    }
+    for &ev in &out.loop_events {
+        match ev {
+            LoopEvent::ThinkingLoopBroken => {
+                metrics
+                    .loop_thinking_broken_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            LoopEvent::ThinkingBudgetReached => {
+                metrics
+                    .loop_thinking_budget_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            LoopEvent::RepetitionDetected => {
+                metrics
+                    .loop_repetition_stop_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+fn attach_loop_event_header(resp: &mut Response, header_val: Option<&'static str>) {
+    if let Some(val) = header_val {
+        resp.headers_mut()
+            .insert(LOOP_EVENT_HEADER, HeaderValue::from_static(val));
+    }
+}
+
+struct ToolFeed {
+    emitter: ToolStreamEmitter,
+    inject_on_brace: bool,
+    in_thinking: bool,
+    close_tag: String,
+    think_tail: String,
+    ws_buf: String,
+    decided: bool,
+}
+
+impl ToolFeed {
+    fn new(
+        active: &ActiveModel,
+        starts_in_thinking: bool,
+        tools_enabled: bool,
+        inject_on_brace: bool,
+    ) -> Self {
+        let mut emitter = if starts_in_thinking {
+            ToolStreamEmitter::new_in_thinking(
+                &active.thinking_tags.open_text,
+                &active.thinking_tags.close_text,
+            )
+        } else {
+            ToolStreamEmitter::with_thinking_tags(
+                &active.thinking_tags.open_text,
+                &active.thinking_tags.close_text,
+            )
+        };
+        emitter.set_tools_enabled(tools_enabled);
+        Self {
+            emitter,
+            inject_on_brace,
+            in_thinking: starts_in_thinking && !active.thinking_tags.close_text.is_empty(),
+            close_tag: active.thinking_tags.close_text.clone(),
+            think_tail: String::new(),
+            ws_buf: String::new(),
+            decided: !inject_on_brace,
+        }
+    }
+
+    fn push_str(&mut self, piece: &str) -> Vec<ToolStreamEvent> {
+        if piece.is_empty() {
+            return Vec::new();
+        }
+        if !self.inject_on_brace || self.decided {
+            return self.emitter.push_str(piece);
+        }
+        if self.in_thinking {
+            let mut combined = String::with_capacity(self.think_tail.len() + piece.len());
+            combined.push_str(&self.think_tail);
+            combined.push_str(piece);
+            if let Some(pos) = combined.find(&self.close_tag) {
+                let split_at = pos + self.close_tag.len();
+                let tail_consumed = self.think_tail.len();
+                self.think_tail.clear();
+                self.in_thinking = false;
+                let mut evs = if split_at > tail_consumed {
+                    self.emitter
+                        .push_str(&combined[tail_consumed..split_at])
+                } else {
+                    Vec::new()
+                };
+                if split_at < combined.len() {
+                    evs.extend(self.push_post_think(&combined[split_at..]));
+                }
+                return evs;
+            }
+            let keep = self.close_tag.len().saturating_sub(1);
+            if combined.len() > keep {
+                let mut cut = combined.len() - keep;
+                while !combined.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                self.think_tail = combined[cut..].to_string();
+            } else {
+                self.think_tail = combined;
+            }
+            return self.emitter.push_str(piece);
+        }
+        self.push_post_think(piece)
+    }
+
+    fn push_post_think(&mut self, piece: &str) -> Vec<ToolStreamEvent> {
+        self.ws_buf.push_str(piece);
+        let Some(non_ws) = self
+            .ws_buf
+            .bytes()
+            .position(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+        else {
+            return Vec::new();
+        };
+        self.decided = true;
+        let first_b = self.ws_buf.as_bytes()[non_ws];
+        let rest = std::mem::take(&mut self.ws_buf);
+        if first_b == b'{' {
+            let mut wrapped = String::with_capacity("<tool_call>".len() + rest.len());
+            wrapped.push_str("<tool_call>");
+            wrapped.push_str(&rest);
+            self.emitter.push_str(&wrapped)
+        } else {
+            self.emitter.push_str(&rest)
+        }
+    }
+
+    fn finish(mut self) -> (Vec<ToolStreamEvent>, Vec<crate::tool_stream::ParsedToolCall>) {
+        let mut evs = if !self.ws_buf.is_empty() {
+            self.emitter.push_str(&std::mem::take(&mut self.ws_buf))
+        } else {
+            Vec::new()
+        };
+        evs.extend(self.emitter.finish());
+        (evs, self.emitter.into_completed_calls())
+    }
+}
+
 fn run_generation_sync(
     active: &Arc<ActiveModel>,
-    prompt_tokens: &[u32],
-    max_new_tokens: u32,
-    temperature: f32,
-    sampling: SamplingOverrides,
-    stop_sequences: &[String],
-    schema_json: Option<&str>,
-    cancel: Option<&AtomicBool>,
+    req_cfg: &GenerationRequestCfg<'_>,
     mut on_piece: impl FnMut(&str) -> bool,
 ) -> Result<GenerationOutcome, String> {
-    let mut automaton = if let Some(schema) = schema_json {
+    let mut automaton = if let Some(schema) = req_cfg.schema_json {
         Some(
             JsonSchemaAutomaton::new(schema, Arc::clone(&active.trie))
                 .map_err(|e| format!("invalid json schema: {e}"))?,
@@ -639,47 +1179,158 @@ fn run_generation_sync(
         None
     };
 
+    let guard_cfg = LoopGuardConfig {
+        enabled: req_cfg.loop_guard_enabled,
+        thinking_budget: req_cfg.thinking_budget,
+        ..LoopGuardConfig::default()
+    };
+    let use_guard = req_cfg.loop_guard_enabled || req_cfg.defer_schema_until_answer;
+    let mut guard = use_guard.then(|| {
+        LoopGuard::new(
+            guard_cfg,
+            active.thinking_tags.clone(),
+            req_cfg.starts_in_thinking,
+        )
+    });
+
     let slot = active.checkout_slot();
     let _lease = SequenceLease {
         active: Arc::clone(active),
         slot,
     };
 
-    let effective_prompt: Vec<u32> = if prompt_tokens.is_empty() {
+    let effective_prompt: Vec<u32> = if req_cfg.prompt_tokens.is_empty() {
         vec![active.config.bos_token_id.unwrap_or(0)]
     } else {
-        prompt_tokens.to_vec()
+        req_cfg.prompt_tokens.to_vec()
     };
 
-    if max_new_tokens == 0 {
+    if req_cfg.max_new_tokens == 0 {
+        let loop_events = guard.as_ref().map(|g| g.events().to_vec()).unwrap_or_default();
+        let loop_event_header = guard.as_ref().and_then(LoopGuard::primary_event_header);
         return Ok(GenerationOutcome {
             text: String::new(),
-            prompt_tokens: prompt_tokens.len(),
+            prompt_tokens: req_cfg.prompt_tokens.len(),
             completion_tokens: 0,
             stop_reason: StopReason::Length,
+            ttft_ms: 0.0,
+            drafted_tokens: 0,
+            accepted_tokens: 0,
+            loop_events,
+            loop_event_header,
         });
     }
 
-    let sampling_params = sampling.into_qwen4_params(temperature);
+    let sampling_params = req_cfg.sampling.into_params(req_cfg.temperature);
     let mut utf8 = Utf8ChunkDecoder::default();
     let mut generated = String::new();
     let mut completion_tokens = 0usize;
     let mut stop_reason = StopReason::Length;
 
-    let prefill_res = {
+    if let Some(ref draft_mutex) = active.draft_model {
+        let bos_id = active.config.bos_token_id;
+        let (spec_stats, local_stop) = {
+            let mut target_model = active.model.lock().unwrap_or_else(|p| p.into_inner());
+            let mut draft_model = draft_mutex.lock().unwrap_or_else(|p| p.into_inner());
+            let mut local_stop = StopReason::Length;
+            let (_toks, stats) = generate_speculative_stream_deferred(
+                &mut target_model,
+                &mut draft_model,
+                slot,
+                &effective_prompt,
+                req_cfg.max_new_tokens as usize,
+                4,
+                &sampling_params,
+                automaton.as_mut(),
+                req_cfg.defer_schema_until_answer,
+                guard.as_mut(),
+                req_cfg.cancel,
+                |tok| {
+                    if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        local_stop = StopReason::Cancelled;
+                        return false;
+                    }
+                    if active.trie.is_eos(tok) || active.config.eos_token_ids.contains(&tok) {
+                        local_stop = StopReason::Eos;
+                        return false;
+                    }
+                    completion_tokens += 1;
+                    let piece = if bos_id == Some(tok) {
+                        String::new()
+                    } else if let Ok(bytes) = active.trie.token_bytes(tok) {
+                        utf8.push(bytes)
+                    } else {
+                        String::new()
+                    };
+                    if let Some(reason) = push_piece_with_stops(
+                        &mut generated,
+                        &piece,
+                        req_cfg.stop_sequences,
+                        &mut on_piece,
+                    ) {
+                        local_stop = reason;
+                        return false;
+                    }
+                    true
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            (stats, local_stop)
+        };
+        stop_reason = if spec_stats.repetition_stopped {
+            StopReason::RepetitionDetected
+        } else if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire))
+            && local_stop == StopReason::Length
+        {
+            StopReason::Cancelled
+        } else {
+            local_stop
+        };
+        let tail = utf8.finish();
+        if !tail.is_empty() && stop_reason != StopReason::Cancelled {
+            generated.push_str(&tail);
+            let _ = on_piece(&tail); // ignore: downstream receiver may already have closed.
+        }
+        let loop_event_header = guard
+            .as_ref()
+            .and_then(LoopGuard::primary_event_header)
+            .or_else(|| {
+                if spec_stats.repetition_stopped {
+                    Some(LoopEvent::RepetitionDetected.as_str())
+                } else {
+                    None
+                }
+            });
+        return Ok(GenerationOutcome {
+            text: generated,
+            prompt_tokens: req_cfg.prompt_tokens.len(),
+            completion_tokens,
+            stop_reason,
+            ttft_ms: spec_stats.ttft_ms,
+            drafted_tokens: spec_stats.drafted_tokens,
+            accepted_tokens: spec_stats.accepted_tokens,
+            loop_events: spec_stats.events,
+            loop_event_header,
+        });
+    }
+
+    let (prefill_res, t_prefill_ms) = {
         let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
-        if model.is_qwen4() {
+        if model.supports_gpu_stream() {
             let bos_id = active.config.bos_token_id;
-            model
-                .try_generate_qwen4_stream(
+            let res = model
+                .try_generate_stream_with_guard(
+                    slot,
                     &effective_prompt,
-                    max_new_tokens as usize,
+                    req_cfg.max_new_tokens as usize,
                     true,
                     &sampling_params,
                     automaton.as_mut(),
-                    cancel,
+                    req_cfg.defer_schema_until_answer,
+                    guard.as_mut(),
+                    req_cfg.cancel,
                     |tok| {
-                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                             stop_reason = StopReason::Cancelled;
                             return false;
                         }
@@ -695,171 +1346,185 @@ fn run_generation_sync(
                         } else {
                             String::new()
                         };
-                        if let Some(reason) =
-                            push_piece_with_stops(&mut generated, &piece, stop_sequences, &mut on_piece)
-                        {
+                        if let Some(reason) = push_piece_with_stops(
+                            &mut generated,
+                            &piece,
+                            req_cfg.stop_sequences,
+                            &mut on_piece,
+                        ) {
                             stop_reason = reason;
                             return false;
-                        }
-                        if schema_json.is_some() {
-                            let t = generated.trim();
-                            if (t.ends_with('}') || t.ends_with(']'))
-                                && serde_json::from_str::<Value>(t).is_ok()
-                            {
-                                stop_reason = StopReason::Eos;
-                                return false;
-                            }
                         }
                         true
                     },
                 )
                 .map_err(|e| e.to_string())?;
 
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) && stop_reason == StopReason::Length
-            {
-                stop_reason = StopReason::Cancelled;
+            if let Some((_toks, stats, report)) = res {
+                if report.repetition_stopped {
+                    stop_reason = StopReason::RepetitionDetected;
+                } else if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                    && stop_reason == StopReason::Length
+                {
+                    stop_reason = StopReason::Cancelled;
+                }
+                let tail = utf8.finish();
+                if !tail.is_empty() && stop_reason != StopReason::Cancelled {
+                    generated.push_str(&tail);
+                    let _ = on_piece(&tail); // ignore: downstream receiver may already have closed.
+                }
+                let loop_event_header = guard
+                    .as_ref()
+                    .and_then(LoopGuard::primary_event_header)
+                    .or_else(|| {
+                        report
+                            .repetition_stopped
+                            .then(|| LoopEvent::RepetitionDetected.as_str())
+                    });
+                let (drafted_tokens, accepted_tokens) = stats
+                    .profile
+                    .as_ref()
+                    .map_or((0, 0), |p| (p.drafted_tokens, p.accepted_tokens));
+                return Ok(GenerationOutcome {
+                    text: generated,
+                    prompt_tokens: req_cfg.prompt_tokens.len(),
+                    completion_tokens,
+                    stop_reason,
+                    ttft_ms: stats.ttft_ms,
+                    drafted_tokens,
+                    accepted_tokens,
+                    loop_events: report.events,
+                    loop_event_header,
+                });
             }
-            let tail = utf8.finish();
-            if !tail.is_empty() && stop_reason != StopReason::Cancelled {
-                generated.push_str(&tail);
-                let _ = on_piece(&tail); // ignore: downstream receiver may already have closed.
-            }
-            return Ok(GenerationOutcome {
-                text: generated,
-                prompt_tokens: prompt_tokens.len(),
-                completion_tokens,
-                stop_reason,
-            });
         }
-        model
-            .prefill(slot, &effective_prompt)
-            .map_err(|e| e.to_string())?
+        let t0 = Instant::now();
+        let pre = model.prefill(slot, &effective_prompt).map_err(|e| e.to_string())?;
+        (pre, t0.elapsed().as_secs_f64() * 1000.0)
     };
 
     let vocab = active.trie.vocab_size();
     let mut bitmask = TokenBitmask::new(vocab);
-    let mut forced_mask = TokenBitmask::new(vocab);
     let mut rng = SplitMix64(
-        sampling
+        req_cfg
+            .sampling
             .seed
             .unwrap_or_else(|| (slot as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     );
-
-    let first_tok = if let Some(auto) = automaton.as_mut() {
-        match auto.compute_mask_into(&mut bitmask).map_err(|e| e.to_string())? {
-            MaskResult::Terminated => None,
-            MaskResult::AllAllowed => {
-                sample_logits(&prefill_res.logits, None, None, &[], &sampling_params, &mut rng)
-            }
-            MaskResult::ForcedTokens(toks) => {
-                sample_logits(&prefill_res.logits, None, Some(toks), &[], &sampling_params, &mut rng)
-            }
-            MaskResult::Bitmask(_) => sample_logits(
-                &prefill_res.logits,
-                Some(&bitmask),
-                None,
-                &[],
-                &sampling_params,
-                &mut rng,
-            ),
-        }
-    } else if temperature <= 0.0 {
-        Some(prefill_res.next_token)
+    let track_history = sampling_params.has_token_penalties()
+        || sampling_params.has_dry()
+        || guard.is_some();
+    let mut history = if track_history {
+        let mut v = Vec::with_capacity(effective_prompt.len() + req_cfg.max_new_tokens as usize);
+        v.extend_from_slice(&effective_prompt);
+        v
     } else {
-        sample_logits(&prefill_res.logits, None, None, &[], &sampling_params, &mut rng)
+        Vec::new()
     };
 
-    let Some(mut cur_tok) = first_tok else {
-        return Ok(GenerationOutcome {
-            text: generated,
-            prompt_tokens: prompt_tokens.len(),
-            completion_tokens: 0,
-            stop_reason: StopReason::Eos,
-        });
-    };
-
-    for step in 0..max_new_tokens {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+    let mut cur_tok = 0u32;
+    for step in 0..req_cfg.max_new_tokens {
+        if req_cfg.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             stop_reason = StopReason::Cancelled;
             break;
         }
-        if step > 0 {
-            let mask_words_active = if let Some(auto) = automaton.as_mut() {
-                match auto.compute_mask_into(&mut bitmask).map_err(|e| e.to_string())? {
-                    MaskResult::Terminated => {
-                        stop_reason = StopReason::Eos;
-                        break;
-                    }
-                    MaskResult::AllAllowed => 0,
-                    MaskResult::ForcedTokens(toks) => {
-                        let Some(&first_forced) = toks.first() else {
-                            stop_reason = StopReason::Eos;
-                            break;
-                        };
-                        forced_mask.clear();
-                        forced_mask.allow_token(first_forced);
-                        2
-                    }
-                    MaskResult::Bitmask(_) => 1,
-                }
-            } else {
-                0
-            };
+        let guard_action = guard.as_ref().map(LoopGuard::next_action);
+        if guard_action == Some(GuardAction::StopRepetition) {
+            stop_reason = StopReason::RepetitionDetected;
+            break;
+        }
+        let schema_active = automaton.is_some()
+            && (!req_cfg.defer_schema_until_answer
+                || !guard.as_ref().is_some_and(LoopGuard::in_thinking));
 
+        let step_logits_owned;
+        let step_next_tok;
+        let logits_ref: &[f32] = if step == 0 {
+            step_next_tok = prefill_res.next_token;
+            &prefill_res.logits
+        } else {
             let step_res = {
                 let mut model = active.model.lock().unwrap_or_else(|p| p.into_inner());
-                model
-                    .decode_step(slot, cur_tok)
-                    .map_err(|e| e.to_string())?
+                model.decode_step(slot, cur_tok).map_err(|e| e.to_string())?
             };
+            step_next_tok = step_res.next_token;
+            step_logits_owned = step_res.logits;
+            &step_logits_owned
+        };
 
-            let next_tok_opt = if mask_words_active == 1 {
-                if bitmask.is_allowed(step_res.next_token) && temperature <= 0.0 {
-                    Some(step_res.next_token)
-                } else {
-                    sample_logits(
-                        &step_res.logits,
-                        Some(&bitmask),
-                        None,
-                        &[],
-                        &sampling_params,
-                        &mut rng,
-                    )
-                }
-            } else if mask_words_active == 2 {
-                if forced_mask.is_allowed(step_res.next_token) && temperature <= 0.0 {
-                    Some(step_res.next_token)
-                } else {
-                    sample_logits(
-                        &step_res.logits,
-                        Some(&forced_mask),
-                        None,
-                        &[],
-                        &sampling_params,
-                        &mut rng,
-                    )
-                }
-            } else if temperature <= 0.0 {
-                Some(step_res.next_token)
-            } else {
-                sample_logits(
-                    &step_res.logits,
-                    None,
-                    None,
-                    &[],
-                    &sampling_params,
-                    &mut rng,
-                )
-            };
-
-            let Some(chosen) = next_tok_opt else {
-                stop_reason = StopReason::Eos;
-                break;
-            };
-            cur_tok = chosen;
+        let mut active_bias = None;
+        let mut forced_guard = None;
+        if let Some(act) = guard_action {
+            match act {
+                GuardAction::ForceToken(ft) => forced_guard = Some(ft),
+                GuardAction::BiasToken { token, bias } => active_bias = Some((token, bias)),
+                GuardAction::Continue | GuardAction::StopRepetition => {}
+            }
         }
 
-        if let Some(auto) = automaton.as_mut() {
+        let mut is_forced_schema = false;
+        let chosen_opt = if let Some(ft) = forced_guard {
+            if schema_active && let Some(auto) = automaton.as_mut() {
+                if auto.try_accept_token(ft).map_err(|e| e.to_string())? {
+                    Some(ft)
+                } else {
+                    None
+                }
+            } else {
+                Some(ft)
+            }
+        } else if schema_active && let Some(auto) = automaton.as_mut() {
+            match auto.compute_mask_into(&mut bitmask).map_err(|e| e.to_string())? {
+                MaskResult::Terminated => None,
+                MaskResult::AllAllowed => sample_logits_with_bias(
+                    logits_ref,
+                    None,
+                    None,
+                    &history,
+                    &sampling_params,
+                    active_bias,
+                    &mut rng,
+                ),
+                MaskResult::ForcedTokens(toks) => {
+                    is_forced_schema = true;
+                    toks.first().copied()
+                }
+                MaskResult::Bitmask(_) => sample_logits_with_bias(
+                    logits_ref,
+                    Some(&bitmask),
+                    None,
+                    &history,
+                    &sampling_params,
+                    active_bias,
+                    &mut rng,
+                ),
+            }
+        } else if req_cfg.temperature <= 0.0
+            && !sampling_params.needs_full_logits(&history, active_bias)
+        {
+            Some(step_next_tok)
+        } else {
+            sample_logits_with_bias(
+                logits_ref,
+                None,
+                None,
+                &history,
+                &sampling_params,
+                active_bias,
+                &mut rng,
+            )
+        };
+
+        let Some(chosen) = chosen_opt else {
+            stop_reason = StopReason::Eos;
+            break;
+        };
+        cur_tok = chosen;
+
+        if schema_active
+            && forced_guard.is_none()
+            && let Some(auto) = automaton.as_mut()
+        {
             let accepted = auto.try_accept_token(cur_tok).map_err(|e| e.to_string())?;
             if !accepted {
                 stop_reason = StopReason::Eos;
@@ -875,18 +1540,29 @@ fn run_generation_sync(
         }
 
         completion_tokens += 1;
+        if track_history {
+            history.push(cur_tok);
+        }
         let piece = {
             let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
             decode_token_piece(model.tokenizer(), cur_tok, &mut utf8)
         };
         if let Some(reason) =
-            push_piece_with_stops(&mut generated, &piece, stop_sequences, &mut on_piece)
+            push_piece_with_stops(&mut generated, &piece, req_cfg.stop_sequences, &mut on_piece)
         {
             stop_reason = reason;
             break;
         }
 
-        if let Some(auto) = automaton.as_ref()
+        if let Some(g) = guard.as_mut()
+            && g.observe_token(cur_tok, &piece, is_forced_schema) == GuardAction::StopRepetition
+        {
+            stop_reason = StopReason::RepetitionDetected;
+            break;
+        }
+
+        if schema_active
+            && let Some(auto) = automaton.as_ref()
             && auto.is_accepting()
             && matches!(
                 auto.accepted_bytes()
@@ -907,11 +1583,19 @@ fn run_generation_sync(
         let _ = on_piece(&tail); // ignore: downstream receiver may already have closed.
     }
 
+    let loop_events = guard.as_ref().map(|g| g.events().to_vec()).unwrap_or_default();
+    let loop_event_header = guard.as_ref().and_then(LoopGuard::primary_event_header);
+
     Ok(GenerationOutcome {
         text: generated,
-        prompt_tokens: prompt_tokens.len(),
+        prompt_tokens: req_cfg.prompt_tokens.len(),
         completion_tokens,
         stop_reason,
+        ttft_ms: t_prefill_ms,
+        drafted_tokens: 0,
+        accepted_tokens: 0,
+        loop_events,
+        loop_event_header,
     })
 }
 
@@ -983,23 +1667,89 @@ async fn openai_chat_completions(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
+    let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
     let (active, in_use_guard) = match state.supervisor.acquire_for_request().await {
         Ok(pair) => pair,
-        Err(err) => return lifecycle_err_response(err, false),
+        Err(err) => {
+            req_metrics.mark_error();
+            return lifecycle_err_response(err, false);
+        }
     };
 
-    let schema_json = match extract_schema_json(req.response_format.as_ref()) {
+    let tool_choice = match parse_tool_choice(req.tool_choice.as_ref(), false) {
+        Ok(tc) => tc,
+        Err(msg) => {
+            req_metrics.mark_error();
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
+    };
+
+    let rf_schema = match extract_schema_json(req.response_format.as_ref()) {
         Ok(s) => s,
-        Err(msg) => return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+        Err(msg) => {
+            req_metrics.mark_error();
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
     };
 
-    let prompt_str = format_openai_prompt(&req.messages, req.tools.as_deref());
+    let (effective_tools, tools_enabled, schema_json, defer_schema, tool_choice_forced) =
+        match &tool_choice {
+            ToolChoiceMode::None => (None, false, rf_schema, false, false),
+            ToolChoiceMode::Auto => (
+                req.tools.as_deref().filter(|t| !t.is_empty()),
+                true,
+                rf_schema,
+                false,
+                false,
+            ),
+            ToolChoiceMode::Required | ToolChoiceMode::Named(_) => {
+                if rf_schema.is_some() {
+                    req_metrics.mark_error();
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "cannot combine response_format schema with forced tool_choice".to_string(),
+                    );
+                }
+                let Some(tools_slice) = req.tools.as_deref().filter(|t| !t.is_empty()) else {
+                    req_metrics.mark_error();
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "tool_choice requires non-empty tools list".to_string(),
+                    );
+                };
+                let forced_name = match &tool_choice {
+                    ToolChoiceMode::Named(n) => Some(n.as_str()),
+                    _ => None,
+                };
+                let Some(tc_schema) = build_tool_choice_schema(tools_slice, forced_name) else {
+                    req_metrics.mark_error();
+                    return json_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "unable to build schema for requested tool_choice".to_string(),
+                    );
+                };
+                (Some(tools_slice), true, Some(tc_schema), true, true)
+            }
+        };
+
+    let enable_thinking = req.enable_thinking.or_else(|| {
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(Value::as_bool)
+    });
+    let prompt_str = format_openai_prompt(&active, &req.messages, effective_tools, enable_thinking);
+    let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
     let prompt_tokens = {
         let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
         model.tokenizer().encode(&prompt_str, true)
     };
     let max_ctx = active.config.max_seq_len as usize;
     if prompt_tokens.len() > max_ctx {
+        req_metrics.mark_error();
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -1017,19 +1767,46 @@ async fn openai_chat_completions(
         top_p: req.top_p,
         top_k: req.top_k,
         seed: req.seed,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        min_p: req.min_p,
+        dry_multiplier: req.dry_multiplier,
+        dry_base: req.dry_base,
+        dry_allowed_length: req.dry_allowed_length,
+        dry_count_multiplier: req.dry_count_multiplier,
+        dry_count_base: req.dry_count_base,
+        dry_count_allowed: req.dry_count_allowed,
+        dry_count_min_match: req.dry_count_min_match,
+        dry_penalty_last_n: req.dry_penalty_last_n,
     };
-    let stop_seqs = req.stop.map(StringOrVec::into_vec).unwrap_or_default();
+    let loop_guard_enabled = req.loop_guard.unwrap_or(state.config.default_loop_guard);
+    let thinking_budget = req
+        .thinking_budget
+        .or_else(|| (enable_thinking == Some(false)).then_some(0))
+        .or(state.config.default_thinking_budget);
+
+    let mut stop_seqs = req.stop.map(StringOrVec::into_vec).unwrap_or_default();
+    for stop in stop_strings(active.template_family) {
+        if !stop_seqs.iter().any(|s| s == stop) {
+            stop_seqs.push((*stop).to_string());
+        }
+    }
     let model_name = req.model.unwrap_or_else(|| active.id.clone());
     let chat_id = state.next_id("chatcmpl");
     let created = unix_timestamp();
 
     if req.stream.unwrap_or(false) {
+        let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
+            .then_some(LoopEvent::ThinkingBudgetReached.as_str());
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
         let chat_c = chat_id.clone();
+        let metrics_c = Arc::clone(&state.metrics);
 
         tokio::task::spawn_blocking(move || {
+            let mut req_guard = req_metrics;
             let role_chunk = json!({
                 "id": chat_c,
                 "object": "chat.completion.chunk",
@@ -1048,29 +1825,45 @@ async fn openai_chat_completions(
                 return;
             }
 
-            let mut emitter = ToolStreamEmitter::new();
-            let gen_res = run_generation_sync(
-                &active_c,
-                &prompt_tokens,
-                max_new,
+            let mut feed = ToolFeed::new(&active_c, starts_in_thinking, tools_enabled, tool_choice_forced);
+            let cfg = GenerationRequestCfg {
+                prompt_tokens: &prompt_tokens,
+                max_new_tokens: max_new,
                 temperature,
                 sampling,
-                &stop_seqs,
-                schema_json.as_deref(),
-                None,
-                |piece| {
-                    let evs = emitter.push_str(piece);
-                    push_openai_tool_events(evs, &chat_c, created, &model_c, &tx)
-                },
-            );
+                stop_sequences: &stop_seqs,
+                schema_json: schema_json.as_deref(),
+                defer_schema_until_answer: defer_schema,
+                loop_guard_enabled,
+                thinking_budget,
+                starts_in_thinking,
+                cancel: None,
+            };
+            let gen_res = run_generation_sync(&active_c, &cfg, |piece| {
+                let evs = feed.push_str(piece);
+                push_openai_tool_events(evs, &chat_c, created, &model_c, &tx)
+            });
 
-            let tail_evs = emitter.finish();
+            let (tail_evs, completed) = feed.finish();
             let _ = push_openai_tool_events(tail_evs, &chat_c, created, &model_c, &tx); // ignore: receiver may close early.
 
             let finish_reason = match &gen_res {
-                Ok(out) if !emitter.completed_calls().is_empty() => "tool_calls",
-                Ok(out) if out.stop_reason == StopReason::Length => "length",
-                _ => "stop",
+                Ok(out) => {
+                    record_outcome_metrics(&metrics_c, out);
+                    if !completed.is_empty() {
+                        "tool_calls"
+                    } else if out.stop_reason == StopReason::RepetitionDetected {
+                        "repetition_detected"
+                    } else if out.stop_reason == StopReason::Length {
+                        "length"
+                    } else {
+                        "stop"
+                    }
+                }
+                Err(_) => {
+                    req_guard.mark_error();
+                    "stop"
+                }
             };
             let done_chunk = json!({
                 "id": chat_c,
@@ -1088,31 +1881,41 @@ async fn openai_chat_completions(
         });
 
         let body_stream = CountedBody::new(ReceiverStream::new(rx), in_use_guard);
-        return Sse::new(body_stream)
+        let mut resp = Sse::new(body_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
+        attach_loop_event_header(&mut resp, pre_loop_header);
+        return resp;
     }
 
+    let active_c = Arc::clone(&active);
     let gen_res = tokio::task::spawn_blocking(move || {
         let _hold = in_use_guard;
-        run_generation_sync(
-            &active,
-            &prompt_tokens,
-            max_new,
+        let cfg = GenerationRequestCfg {
+            prompt_tokens: &prompt_tokens,
+            max_new_tokens: max_new,
             temperature,
             sampling,
-            &stop_seqs,
-            schema_json.as_deref(),
-            None,
-            |_| true,
-        )
+            stop_sequences: &stop_seqs,
+            schema_json: schema_json.as_deref(),
+            defer_schema_until_answer: defer_schema,
+            loop_guard_enabled,
+            thinking_budget,
+            starts_in_thinking,
+            cancel: None,
+        };
+        run_generation_sync(&active_c, &cfg, |_| true)
     })
     .await;
 
     let outcome = match gen_res {
         Ok(Ok(out)) => out,
-        Ok(Err(msg)) => return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+        Ok(Err(msg)) => {
+            req_metrics.mark_error();
+            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
         Err(join_err) => {
+            req_metrics.mark_error();
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
@@ -1120,24 +1923,24 @@ async fn openai_chat_completions(
             );
         }
     };
+    record_outcome_metrics(&state.metrics, &outcome);
 
-    let mut emitter = ToolStreamEmitter::new();
+    let mut feed = ToolFeed::new(&active, starts_in_thinking, tools_enabled, tool_choice_forced);
     let mut text = String::new();
     let mut reasoning = String::new();
-    for ev in emitter
-        .push_str(&outcome.text)
-        .into_iter()
-        .chain(emitter.finish())
-    {
+    let head_evs = feed.push_str(&outcome.text);
+    let (tail_evs, tool_calls) = feed.finish();
+    for ev in head_evs.into_iter().chain(tail_evs) {
         match ev {
             ToolStreamEvent::TextDelta(t) => text.push_str(&t),
             ToolStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
             _ => {}
         }
     }
-    let tool_calls = emitter.into_completed_calls();
     let finish_reason = if !tool_calls.is_empty() {
         "tool_calls"
+    } else if outcome.stop_reason == StopReason::RepetitionDetected {
+        "repetition_detected"
     } else if outcome.stop_reason == StopReason::Length {
         "length"
     } else {
@@ -1166,7 +1969,7 @@ async fn openai_chat_completions(
         msg_obj.insert("reasoning_content".into(), Value::String(reasoning));
     }
 
-    (
+    let mut resp = (
         StatusCode::OK,
         Json(json!({
             "id": chat_id,
@@ -1185,25 +1988,33 @@ async fn openai_chat_completions(
             }
         })),
     )
-        .into_response()
+        .into_response();
+    attach_loop_event_header(&mut resp, outcome.loop_event_header);
+    resp
 }
 
 async fn openai_completions(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
 ) -> Response {
+    let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
     let (active, in_use_guard) = match state.supervisor.acquire_for_request().await {
         Ok(pair) => pair,
-        Err(err) => return lifecycle_err_response(err, false),
+        Err(err) => {
+            req_metrics.mark_error();
+            return lifecycle_err_response(err, false);
+        }
     };
 
     let prompt_str = req.prompt.into_vec().join("\n");
+    let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
     let prompt_tokens = {
         let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
         model.tokenizer().encode(&prompt_str, true)
     };
     let max_ctx = active.config.max_seq_len as usize;
     if prompt_tokens.len() > max_ctx {
+        req_metrics.mark_error();
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -1222,43 +2033,76 @@ async fn openai_completions(
         top_p: req.top_p,
         top_k: req.top_k,
         seed: req.seed,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        min_p: req.min_p,
+        dry_multiplier: req.dry_multiplier,
+        dry_base: req.dry_base,
+        dry_allowed_length: req.dry_allowed_length,
+        dry_count_multiplier: req.dry_count_multiplier,
+        dry_count_base: req.dry_count_base,
+        dry_count_allowed: req.dry_count_allowed,
+        dry_count_min_match: req.dry_count_min_match,
+        dry_penalty_last_n: req.dry_penalty_last_n,
     };
+    let loop_guard_enabled = req.loop_guard.unwrap_or(state.config.default_loop_guard);
+    let thinking_budget = req.thinking_budget.or(state.config.default_thinking_budget);
     let stop_seqs = req.stop.map(StringOrVec::into_vec).unwrap_or_default();
     let model_name = req.model.unwrap_or_else(|| active.id.clone());
     let cmpl_id = state.next_id("cmpl");
     let created = unix_timestamp();
 
     if req.stream.unwrap_or(false) {
+        let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
+            .then_some(LoopEvent::ThinkingBudgetReached.as_str());
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
         let id_c = cmpl_id.clone();
+        let metrics_c = Arc::clone(&state.metrics);
 
         tokio::task::spawn_blocking(move || {
-            let res = run_generation_sync(
-                &active_c,
-                &prompt_tokens,
-                max_new,
+            let mut req_guard = req_metrics;
+            let cfg = GenerationRequestCfg {
+                prompt_tokens: &prompt_tokens,
+                max_new_tokens: max_new,
                 temperature,
                 sampling,
-                &stop_seqs,
-                None,
-                None,
-                |piece| {
-                    let payload = json!({
-                        "id": id_c,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_c,
-                        "choices": [{ "text": piece, "index": 0, "finish_reason": null }]
-                    });
-                    tx.blocking_send(Ok(Event::default().data(payload.to_string())))
-                        .is_ok()
-                },
-            );
-            let finish_reason = match res {
-                Ok(out) if out.stop_reason == StopReason::Length => "length",
-                _ => "stop",
+                stop_sequences: &stop_seqs,
+                schema_json: None,
+                defer_schema_until_answer: false,
+                loop_guard_enabled,
+                thinking_budget,
+                starts_in_thinking,
+                cancel: None,
+            };
+            let res = run_generation_sync(&active_c, &cfg, |piece| {
+                let payload = json!({
+                    "id": id_c,
+                    "object": "text_completion",
+                    "created": created,
+                    "model": model_c,
+                    "choices": [{ "text": piece, "index": 0, "finish_reason": null }]
+                });
+                tx.blocking_send(Ok(Event::default().data(payload.to_string())))
+                    .is_ok()
+            });
+            let finish_reason = match &res {
+                Ok(out) => {
+                    record_outcome_metrics(&metrics_c, out);
+                    if out.stop_reason == StopReason::RepetitionDetected {
+                        "repetition_detected"
+                    } else if out.stop_reason == StopReason::Length {
+                        "length"
+                    } else {
+                        "stop"
+                    }
+                }
+                Err(_) => {
+                    req_guard.mark_error();
+                    "stop"
+                }
             };
             let done_payload = json!({
                 "id": id_c,
@@ -1272,35 +2116,43 @@ async fn openai_completions(
         });
 
         let body_stream = CountedBody::new(ReceiverStream::new(rx), in_use_guard);
-        return Sse::new(body_stream)
+        let mut resp = Sse::new(body_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
+        attach_loop_event_header(&mut resp, pre_loop_header);
+        return resp;
     }
 
     let res = tokio::task::spawn_blocking(move || {
         let _hold = in_use_guard;
-        run_generation_sync(
-            &active,
-            &prompt_tokens,
-            max_new,
+        let cfg = GenerationRequestCfg {
+            prompt_tokens: &prompt_tokens,
+            max_new_tokens: max_new,
             temperature,
             sampling,
-            &stop_seqs,
-            None,
-            None,
-            |_| true,
-        )
+            stop_sequences: &stop_seqs,
+            schema_json: None,
+            defer_schema_until_answer: false,
+            loop_guard_enabled,
+            thinking_budget,
+            starts_in_thinking,
+            cancel: None,
+        };
+        run_generation_sync(&active, &cfg, |_| true)
     })
     .await;
 
     match res {
         Ok(Ok(outcome)) => {
-            let finish_reason = if outcome.stop_reason == StopReason::Length {
+            record_outcome_metrics(&state.metrics, &outcome);
+            let finish_reason = if outcome.stop_reason == StopReason::RepetitionDetected {
+                "repetition_detected"
+            } else if outcome.stop_reason == StopReason::Length {
                 "length"
             } else {
                 "stop"
             };
-            (
+            let mut resp = (
                 StatusCode::OK,
                 Json(json!({
                     "id": cmpl_id,
@@ -1319,10 +2171,22 @@ async fn openai_completions(
                     }
                 })),
             )
-                .into_response()
+                .into_response();
+            attach_loop_event_header(&mut resp, outcome.loop_event_header);
+            resp
         }
-        Ok(Err(msg)) => json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
-        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", err.to_string()),
+        Ok(Err(msg)) => {
+            req_metrics.mark_error();
+            json_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
+        }
+        Err(err) => {
+            req_metrics.mark_error();
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                err.to_string(),
+            )
+        }
     }
 }
 
@@ -1334,8 +2198,20 @@ async fn anthropic_count_tokens(
         Ok(pair) => pair,
         Err(err) => return lifecycle_err_response(err, true),
     };
-    let prompt_str =
-        format_anthropic_prompt(req.system.as_ref(), &req.messages, req.tools.as_deref());
+    let enable_thinking = req.enable_thinking.or_else(|| {
+        req.thinking.as_ref().and_then(|t| match t.kind.as_deref() {
+            Some("disabled") => Some(false),
+            Some("enabled") => Some(true),
+            _ => t.budget_tokens.map(|_| true),
+        })
+    });
+    let prompt_str = format_anthropic_prompt(
+        &active,
+        req.system.as_ref(),
+        &req.messages,
+        req.tools.as_deref(),
+        enable_thinking,
+    );
     let count = {
         let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
         model.tokenizer().encode(&prompt_str, true).len()
@@ -1358,19 +2234,80 @@ async fn anthropic_messages(
     State(state): State<AppState>,
     Json(req): Json<AnthropicMessagesRequest>,
 ) -> Response {
+    let mut req_metrics = MetricsRequestGuard::start(&state.metrics);
     let (active, in_use_guard) = match state.supervisor.acquire_for_request().await {
         Ok(pair) => pair,
-        Err(err) => return lifecycle_err_response(err, true),
+        Err(err) => {
+            req_metrics.mark_error();
+            return lifecycle_err_response(err, true);
+        }
     };
 
-    let prompt_str =
-        format_anthropic_prompt(req.system.as_ref(), &req.messages, req.tools.as_deref());
+    let tool_choice = match parse_tool_choice(req.tool_choice.as_ref(), true) {
+        Ok(tc) => tc,
+        Err(msg) => {
+            req_metrics.mark_error();
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
+        }
+    };
+
+    let (effective_tools, tools_enabled, schema_json, defer_schema, tool_choice_forced) =
+        match &tool_choice {
+            ToolChoiceMode::None => (None, false, None, false, false),
+            ToolChoiceMode::Auto => (
+                req.tools.as_deref().filter(|t| !t.is_empty()),
+                true,
+                None,
+                false,
+                false,
+            ),
+            ToolChoiceMode::Required | ToolChoiceMode::Named(_) => {
+                let Some(tools_slice) = req.tools.as_deref().filter(|t| !t.is_empty()) else {
+                    req_metrics.mark_error();
+                    return anthropic_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "tool_choice requires non-empty tools list".to_string(),
+                    );
+                };
+                let forced_name = match &tool_choice {
+                    ToolChoiceMode::Named(n) => Some(n.as_str()),
+                    _ => None,
+                };
+                let Some(tc_schema) = build_tool_choice_schema(tools_slice, forced_name) else {
+                    req_metrics.mark_error();
+                    return anthropic_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        "unable to build schema for requested tool_choice".to_string(),
+                    );
+                };
+                (Some(tools_slice), true, Some(tc_schema), true, true)
+            }
+        };
+
+    let enable_thinking = req.enable_thinking.or_else(|| {
+        req.thinking.as_ref().and_then(|t| match t.kind.as_deref() {
+            Some("disabled") => Some(false),
+            Some("enabled") => Some(true),
+            _ => t.budget_tokens.map(|_| true),
+        })
+    });
+    let prompt_str = format_anthropic_prompt(
+        &active,
+        req.system.as_ref(),
+        &req.messages,
+        effective_tools,
+        enable_thinking,
+    );
+    let starts_in_thinking = prompt_opens_thinking(&prompt_str, &active.thinking_tags);
     let prompt_tokens = {
         let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
         model.tokenizer().encode(&prompt_str, true)
     };
     let max_ctx = active.config.max_seq_len as usize;
     if prompt_tokens.len() > max_ctx {
+        req_metrics.mark_error();
         return anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -1387,19 +2324,47 @@ async fn anthropic_messages(
         top_p: req.top_p,
         top_k: req.top_k,
         seed: req.seed,
+        repetition_penalty: req.repetition_penalty,
+        presence_penalty: req.presence_penalty,
+        frequency_penalty: req.frequency_penalty,
+        min_p: req.min_p,
+        dry_multiplier: req.dry_multiplier,
+        dry_base: req.dry_base,
+        dry_allowed_length: req.dry_allowed_length,
+        dry_count_multiplier: req.dry_count_multiplier,
+        dry_count_base: req.dry_count_base,
+        dry_count_allowed: req.dry_count_allowed,
+        dry_count_min_match: req.dry_count_min_match,
+        dry_penalty_last_n: req.dry_penalty_last_n,
     };
-    let stop_seqs = req.stop_sequences.unwrap_or_default();
+    let loop_guard_enabled = req.loop_guard.unwrap_or(state.config.default_loop_guard);
+    let thinking_budget = req
+        .thinking_budget
+        .or_else(|| req.thinking.as_ref().and_then(|t| t.budget_tokens))
+        .or_else(|| (enable_thinking == Some(false)).then_some(0))
+        .or(state.config.default_thinking_budget);
+
+    let mut stop_seqs = req.stop_sequences.unwrap_or_default();
+    for stop in stop_strings(active.template_family) {
+        if !stop_seqs.iter().any(|s| s == stop) {
+            stop_seqs.push((*stop).to_string());
+        }
+    }
     let model_name = req.model.unwrap_or_else(|| active.id.clone());
     let msg_id = state.next_id("msg");
 
     if req.stream.unwrap_or(false) {
+        let pre_loop_header = (loop_guard_enabled && starts_in_thinking && thinking_budget == Some(0))
+            .then_some(LoopEvent::ThinkingBudgetReached.as_str());
         let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(64);
         let active_c = Arc::clone(&active);
         let model_c = model_name.clone();
         let id_c = msg_id.clone();
         let input_tokens = prompt_tokens.len();
+        let metrics_c = Arc::clone(&state.metrics);
 
         tokio::task::spawn_blocking(move || {
+            let mut req_guard = req_metrics;
             let start_ev = json!({
                 "type": "message_start",
                 "message": {
@@ -1417,15 +2382,65 @@ async fn anthropic_messages(
                 return;
             }
 
-            let mut block_open = false;
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum BlockKind {
+                None,
+                Thinking,
+                Text,
+                Tool,
+            }
+
+            let mut block_kind = BlockKind::None;
             let mut block_index = 0usize;
-            let mut emitter = ToolStreamEmitter::new();
+            let mut feed = ToolFeed::new(&active_c, starts_in_thinking, tools_enabled, tool_choice_forced);
+
+            let close_block = |bk: &mut BlockKind, bi: &mut usize| -> bool {
+                if *bk != BlockKind::None {
+                    let stop_ev = json!({
+                        "type": "content_block_stop",
+                        "index": *bi
+                    });
+                    if !send_anthropic_event(&tx, "content_block_stop", stop_ev) {
+                        return false;
+                    }
+                    *bi += 1;
+                    *bk = BlockKind::None;
+                }
+                true
+            };
 
             let mut emit_evs = |evs: Vec<ToolStreamEvent>| -> bool {
                 for ev in evs {
                     match ev {
+                        ToolStreamEvent::ReasoningDelta(r) => {
+                            if block_kind != BlockKind::Thinking {
+                                if !close_block(&mut block_kind, &mut block_index) {
+                                    return false;
+                                }
+                                let open_ev = json!({
+                                    "type": "content_block_start",
+                                    "index": block_index,
+                                    "content_block": { "type": "thinking", "thinking": "" }
+                                });
+                                if !send_anthropic_event(&tx, "content_block_start", open_ev) {
+                                    return false;
+                                }
+                                block_kind = BlockKind::Thinking;
+                            }
+                            let delta_ev = json!({
+                                "type": "content_block_delta",
+                                "index": block_index,
+                                "delta": { "type": "thinking_delta", "thinking": r }
+                            });
+                            if !send_anthropic_event(&tx, "content_block_delta", delta_ev) {
+                                return false;
+                            }
+                        }
                         ToolStreamEvent::TextDelta(t) => {
-                            if !block_open {
+                            if block_kind != BlockKind::Text {
+                                if !close_block(&mut block_kind, &mut block_index) {
+                                    return false;
+                                }
                                 let open_ev = json!({
                                     "type": "content_block_start",
                                     "index": block_index,
@@ -1434,7 +2449,7 @@ async fn anthropic_messages(
                                 if !send_anthropic_event(&tx, "content_block_start", open_ev) {
                                     return false;
                                 }
-                                block_open = true;
+                                block_kind = BlockKind::Text;
                             }
                             let delta_ev = json!({
                                 "type": "content_block_delta",
@@ -1446,16 +2461,8 @@ async fn anthropic_messages(
                             }
                         }
                         ToolStreamEvent::ToolCallStart { id, name, .. } => {
-                            if block_open {
-                                let stop_ev = json!({
-                                    "type": "content_block_stop",
-                                    "index": block_index
-                                });
-                                if !send_anthropic_event(&tx, "content_block_stop", stop_ev) {
-                                    return false;
-                                }
-                                block_index += 1;
-                                block_open = false;
+                            if !close_block(&mut block_kind, &mut block_index) {
+                                return false;
                             }
                             let open_ev = json!({
                                 "type": "content_block_start",
@@ -1470,7 +2477,7 @@ async fn anthropic_messages(
                             if !send_anthropic_event(&tx, "content_block_start", open_ev) {
                                 return false;
                             }
-                            block_open = true;
+                            block_kind = BlockKind::Tool;
                         }
                         ToolStreamEvent::ToolArgumentsDelta { delta, .. } => {
                             let delta_ev = json!({
@@ -1483,40 +2490,34 @@ async fn anthropic_messages(
                             }
                         }
                         ToolStreamEvent::ToolCallEnd { .. } => {
-                            if block_open {
-                                let stop_ev = json!({
-                                    "type": "content_block_stop",
-                                    "index": block_index
-                                });
-                                if !send_anthropic_event(&tx, "content_block_stop", stop_ev) {
-                                    return false;
-                                }
-                                block_index += 1;
-                                block_open = false;
+                            if !close_block(&mut block_kind, &mut block_index) {
+                                return false;
                             }
                         }
-                        ToolStreamEvent::ReasoningDelta(_) => {}
                     }
                 }
                 true
             };
 
-            let gen_res = run_generation_sync(
-                &active_c,
-                &prompt_tokens,
-                max_new,
+            let cfg = GenerationRequestCfg {
+                prompt_tokens: &prompt_tokens,
+                max_new_tokens: max_new,
                 temperature,
                 sampling,
-                &stop_seqs,
-                None,
-                None,
-                |piece| emit_evs(emitter.push_str(piece)),
-            );
+                stop_sequences: &stop_seqs,
+                schema_json: schema_json.as_deref(),
+                defer_schema_until_answer: defer_schema,
+                loop_guard_enabled,
+                thinking_budget,
+                starts_in_thinking,
+                cancel: None,
+            };
+            let gen_res = run_generation_sync(&active_c, &cfg, |piece| emit_evs(feed.push_str(piece)));
 
-            let tail_evs = emitter.finish();
+            let (tail_evs, completed) = feed.finish();
             let _ = emit_evs(tail_evs); // ignore: client disconnect checked on terminal event.
 
-            if !block_open && block_index == 0 {
+            if block_kind == BlockKind::None && block_index == 0 {
                 let open_ev = json!({
                     "type": "content_block_start",
                     "index": 0,
@@ -1525,9 +2526,9 @@ async fn anthropic_messages(
                 if !send_anthropic_event(&tx, "content_block_start", open_ev) {
                     return;
                 }
-                block_open = true;
+                block_kind = BlockKind::Text;
             }
-            if block_open {
+            if block_kind != BlockKind::None {
                 let stop_ev = json!({
                     "type": "content_block_stop",
                     "index": block_index
@@ -1537,9 +2538,10 @@ async fn anthropic_messages(
                 }
             }
 
-            let has_tools = !emitter.completed_calls().is_empty();
+            let has_tools = !completed.is_empty();
             let (stop_reason, output_tokens) = match gen_res {
                 Ok(out) => {
+                    record_outcome_metrics(&metrics_c, &out);
                     let reason = if has_tools {
                         "tool_use"
                     } else if out.stop_reason == StopReason::Length {
@@ -1551,7 +2553,10 @@ async fn anthropic_messages(
                     };
                     (reason, out.completion_tokens)
                 }
-                Err(_) => ("end_turn", 0),
+                Err(_) => {
+                    req_guard.mark_error();
+                    ("end_turn", 0)
+                }
             };
 
             let msg_delta = json!({
@@ -1564,51 +2569,63 @@ async fn anthropic_messages(
         });
 
         let body_stream = CountedBody::new(ReceiverStream::new(rx), in_use_guard);
-        return Sse::new(body_stream)
+        let mut resp = Sse::new(body_stream)
             .keep_alive(KeepAlive::default())
             .into_response();
+        attach_loop_event_header(&mut resp, pre_loop_header);
+        return resp;
     }
 
+    let active_c = Arc::clone(&active);
     let gen_res = tokio::task::spawn_blocking(move || {
         let _hold = in_use_guard;
-        run_generation_sync(
-            &active,
-            &prompt_tokens,
-            max_new,
+        let cfg = GenerationRequestCfg {
+            prompt_tokens: &prompt_tokens,
+            max_new_tokens: max_new,
             temperature,
             sampling,
-            &stop_seqs,
-            None,
-            None,
-            |_| true,
-        )
+            stop_sequences: &stop_seqs,
+            schema_json: schema_json.as_deref(),
+            defer_schema_until_answer: defer_schema,
+            loop_guard_enabled,
+            thinking_budget,
+            starts_in_thinking,
+            cancel: None,
+        };
+        run_generation_sync(&active_c, &cfg, |_| true)
     })
     .await;
 
     let outcome = match gen_res {
         Ok(Ok(out)) => out,
         Ok(Err(msg)) => {
+            req_metrics.mark_error();
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg);
         }
         Err(err) => {
+            req_metrics.mark_error();
             return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", err.to_string());
         }
     };
+    record_outcome_metrics(&state.metrics, &outcome);
 
-    let mut emitter = ToolStreamEmitter::new();
+    let mut feed = ToolFeed::new(&active, starts_in_thinking, tools_enabled, tool_choice_forced);
     let mut text = String::new();
-    for ev in emitter
-        .push_str(&outcome.text)
-        .into_iter()
-        .chain(emitter.finish())
-    {
-        if let ToolStreamEvent::TextDelta(t) = ev {
-            text.push_str(&t);
+    let mut reasoning = String::new();
+    let head_evs = feed.push_str(&outcome.text);
+    let (tail_evs, tool_calls) = feed.finish();
+    for ev in head_evs.into_iter().chain(tail_evs) {
+        match ev {
+            ToolStreamEvent::TextDelta(t) => text.push_str(&t),
+            ToolStreamEvent::ReasoningDelta(r) => reasoning.push_str(&r),
+            _ => {}
         }
     }
-    let tool_calls = emitter.into_completed_calls();
     let mut blocks = Vec::new();
-    if !text.is_empty() || tool_calls.is_empty() {
+    if !reasoning.is_empty() {
+        blocks.push(json!({ "type": "thinking", "thinking": reasoning }));
+    }
+    if !text.is_empty() || (tool_calls.is_empty() && blocks.is_empty()) {
         blocks.push(json!({ "type": "text", "text": text }));
     }
     for call in &tool_calls {
@@ -1630,7 +2647,7 @@ async fn anthropic_messages(
         "end_turn"
     };
 
-    (
+    let mut resp = (
         StatusCode::OK,
         Json(json!({
             "id": msg_id,
@@ -1646,7 +2663,9 @@ async fn anthropic_messages(
             }
         })),
     )
-        .into_response()
+        .into_response();
+    attach_loop_event_header(&mut resp, outcome.loop_event_header);
+    resp
 }
 
 struct ActiveWsTask {
@@ -1690,6 +2709,34 @@ struct WsClientFrame {
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    dry_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_base: Option<f32>,
+    #[serde(default)]
+    dry_allowed_length: Option<usize>,
+    #[serde(default)]
+    dry_count_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_count_base: Option<f32>,
+    #[serde(default)]
+    dry_count_allowed: Option<usize>,
+    #[serde(default)]
+    dry_count_min_match: Option<usize>,
+    #[serde(default)]
+    dry_penalty_last_n: Option<usize>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
+    loop_guard: Option<bool>,
+    #[serde(default)]
     model: Option<String>,
 }
 
@@ -1713,6 +2760,34 @@ struct WsResponseCreateSpec {
     top_k: Option<usize>,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default)]
+    repetition_penalty: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    dry_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_base: Option<f32>,
+    #[serde(default)]
+    dry_allowed_length: Option<usize>,
+    #[serde(default)]
+    dry_count_multiplier: Option<f32>,
+    #[serde(default)]
+    dry_count_base: Option<f32>,
+    #[serde(default)]
+    dry_count_allowed: Option<usize>,
+    #[serde(default)]
+    dry_count_min_match: Option<usize>,
+    #[serde(default)]
+    dry_penalty_last_n: Option<usize>,
+    #[serde(default)]
+    thinking_budget: Option<usize>,
+    #[serde(default)]
+    loop_guard: Option<bool>,
 }
 
 async fn ws_responses_handler(
@@ -1950,7 +3025,27 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                             top_p: spec.top_p.or(parsed.top_p),
                             top_k: spec.top_k.or(parsed.top_k),
                             seed: spec.seed.or(parsed.seed),
+                            repetition_penalty: spec.repetition_penalty.or(parsed.repetition_penalty),
+                            presence_penalty: spec.presence_penalty.or(parsed.presence_penalty),
+                            frequency_penalty: spec.frequency_penalty.or(parsed.frequency_penalty),
+                            min_p: spec.min_p.or(parsed.min_p),
+                            dry_multiplier: spec.dry_multiplier.or(parsed.dry_multiplier),
+                            dry_base: spec.dry_base.or(parsed.dry_base),
+                            dry_allowed_length: spec.dry_allowed_length.or(parsed.dry_allowed_length),
+                            dry_count_multiplier: spec.dry_count_multiplier.or(parsed.dry_count_multiplier),
+                            dry_count_base: spec.dry_count_base.or(parsed.dry_count_base),
+                            dry_count_allowed: spec.dry_count_allowed.or(parsed.dry_count_allowed),
+                            dry_count_min_match: spec.dry_count_min_match.or(parsed.dry_count_min_match),
+                            dry_penalty_last_n: spec.dry_penalty_last_n.or(parsed.dry_penalty_last_n),
                         };
+                        let loop_guard_enabled = spec
+                            .loop_guard
+                            .or(parsed.loop_guard)
+                            .unwrap_or(state.config.default_loop_guard);
+                        let thinking_budget = spec
+                            .thinking_budget
+                            .or(parsed.thinking_budget)
+                            .or(state.config.default_thinking_budget);
                         let req_model = spec.model.or(parsed.model);
 
                         let mut full_prompt = String::new();
@@ -1997,7 +3092,9 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                         let rid_c = response_id.clone();
 
                         tokio::spawn(async move {
+                            let mut req_metrics = MetricsRequestGuard::start(&state_c.metrics);
                             let Ok((active, in_use_guard)) = state_c.supervisor.acquire_for_request().await else {
+                                req_metrics.mark_error();
                                 let err_json = json!({
                                     "type": "error",
                                     "stream_id": stream_val,
@@ -2029,6 +3126,8 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                                 return;
                             }
 
+                            let starts_in_thinking =
+                                prompt_opens_thinking(&full_prompt, &active.thinking_tags);
                             let prompt_tokens = {
                                 let model = active.model.lock().unwrap_or_else(|p| p.into_inner());
                                 model.tokenizer().encode(&full_prompt, true)
@@ -2046,33 +3145,37 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                             let cancel_blocking = Arc::clone(&cancel_flag);
                             let res = tokio::task::spawn_blocking(move || {
                                 let _hold = in_use_guard;
-                                run_generation_sync(
-                                    &active,
-                                    &prompt_tokens,
-                                    max_new,
+                                let cfg = GenerationRequestCfg {
+                                    prompt_tokens: &prompt_tokens,
+                                    max_new_tokens: max_new,
                                     temperature,
                                     sampling,
-                                    &[],
-                                    None,
-                                    Some(&cancel_blocking),
-                                    |piece| {
-                                        let delta_msg = json!({
-                                            "type": "response.output_text.delta",
-                                            "stream_id": stream_val_c,
-                                            "response_id": rid_blocking,
-                                            "output_index": 0,
-                                            "content_index": 0,
-                                            "delta": piece,
-                                        })
-                                        .to_string();
-                                        tx_blocking.blocking_send(WsWorkerMsg::Json(delta_msg)).is_ok()
-                                    },
-                                )
+                                    stop_sequences: &[],
+                                    schema_json: None,
+                                    defer_schema_until_answer: false,
+                                    loop_guard_enabled,
+                                    thinking_budget,
+                                    starts_in_thinking,
+                                    cancel: Some(&cancel_blocking),
+                                };
+                                run_generation_sync(&active, &cfg, |piece| {
+                                    let delta_msg = json!({
+                                        "type": "response.output_text.delta",
+                                        "stream_id": stream_val_c,
+                                        "response_id": rid_blocking,
+                                        "output_index": 0,
+                                        "content_index": 0,
+                                        "delta": piece,
+                                    })
+                                    .to_string();
+                                    tx_blocking.blocking_send(WsWorkerMsg::Json(delta_msg)).is_ok()
+                                })
                             })
                             .await;
 
                             match res {
                                 Ok(Ok(outcome)) if outcome.stop_reason == StopReason::Cancelled => {
+                                    record_outcome_metrics(&state_c.metrics, &outcome);
                                     let cancelled = json!({
                                         "type": "response.cancelled",
                                         "stream_id": stream_val,
@@ -2092,6 +3195,7 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                                     }).await;
                                 }
                                 Ok(Ok(outcome)) => {
+                                    record_outcome_metrics(&state_c.metrics, &outcome);
                                     let done_text = json!({
                                         "type": "response.output_text.done",
                                         "stream_id": stream_val,
@@ -2134,6 +3238,7 @@ async fn run_responses_ws(mut socket: WebSocket, state: AppState) {
                                     }).await;
                                 }
                                 _ => {
+                                    req_metrics.mark_error();
                                     let err_json = json!({
                                         "type": "error",
                                         "stream_id": stream_val,

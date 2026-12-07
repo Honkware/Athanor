@@ -99,6 +99,53 @@ pub struct PleConfig {
     pub embed_dim: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ActivationKind {
+    #[default]
+    SiLu,
+    GeLuTanh,
+    GeLu,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum RopeScaling {
+    #[default]
+    None,
+    Linear {
+        factor: f32,
+    },
+    Llama3 {
+        factor: f32,
+        low_freq_factor: f32,
+        high_freq_factor: f32,
+        original_max_position_embeddings: u32,
+    },
+    Yarn {
+        factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        original_max_position_embeddings: u32,
+        mscale: f32,
+        mscale_all_dim: f32,
+    },
+    Proportional {
+        partial_rotary_factor: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayerAttentionSpec {
+    pub num_heads: u32,
+    pub num_kv_heads: u32,
+    pub head_dim: u32,
+    pub rope_theta: f32,
+    pub partial_rotary_factor: f32,
+    pub proportional_rope: bool,
+    pub rope_scaling: RopeScaling,
+    pub sliding_window: Option<u32>,
+    pub k_eq_v: bool,
+}
+
 fn default_rope_neox() -> bool {
     true
 }
@@ -131,6 +178,86 @@ pub struct ModelConfig {
     pub qsa: Option<QsaConfig>,
     #[serde(default)]
     pub ple: Option<PleConfig>,
+    #[serde(default)]
+    pub activation: ActivationKind,
+    #[serde(default)]
+    pub rms_norm_add_one: bool,
+    #[serde(default)]
+    pub has_post_attn_norm: bool,
+    #[serde(default)]
+    pub has_post_ffn_norm: bool,
+    #[serde(default)]
+    pub has_qkv_bias: bool,
+    #[serde(default)]
+    pub has_qk_norm: bool,
+    #[serde(default)]
+    pub has_v_norm: bool,
+    #[serde(default)]
+    pub embed_scale: Option<f32>,
+    #[serde(default)]
+    pub query_pre_attn_scalar: Option<f32>,
+    #[serde(default)]
+    pub attn_logit_softcapping: Option<f32>,
+    #[serde(default)]
+    pub final_logit_softcapping: Option<f32>,
+    #[serde(default)]
+    pub rope_local_theta: Option<f32>,
+    #[serde(default)]
+    pub rope_scaling: RopeScaling,
+    #[serde(default)]
+    pub global_head_dim: Option<u32>,
+    #[serde(default)]
+    pub num_global_kv_heads: Option<u32>,
+    #[serde(default)]
+    pub global_k_eq_v: bool,
+    #[serde(default)]
+    pub global_partial_rotary_factor: Option<f32>,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            arch: ArchitectureKind::DenseTransformer,
+            model_type: "llama".into(),
+            vocab_size: 256,
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_layers: 1,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 16,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            rope_neox: true,
+            max_seq_len: 512,
+            layer_kinds: vec![LayerKind::FullAttention],
+            moe: None,
+            tie_word_embeddings: false,
+            bos_token_id: Some(1),
+            eos_token_ids: vec![2],
+            gdn_defaults: None,
+            qwen4_hc: None,
+            qsa: None,
+            ple: None,
+            activation: ActivationKind::SiLu,
+            rms_norm_add_one: false,
+            has_post_attn_norm: false,
+            has_post_ffn_norm: false,
+            has_qkv_bias: false,
+            has_qk_norm: false,
+            has_v_norm: false,
+            embed_scale: None,
+            query_pre_attn_scalar: None,
+            attn_logit_softcapping: None,
+            final_logit_softcapping: None,
+            rope_local_theta: None,
+            rope_scaling: RopeScaling::None,
+            global_head_dim: None,
+            num_global_kv_heads: None,
+            global_k_eq_v: false,
+            global_partial_rotary_factor: None,
+        }
+    }
 }
 
 impl ModelConfig {
@@ -154,6 +281,183 @@ impl ModelConfig {
             .count()
     }
 
+    pub fn layer_attn_spec(&self, layer_idx: usize) -> LayerAttentionSpec {
+        let kind = self
+            .layer_kinds
+            .get(layer_idx)
+            .copied()
+            .unwrap_or(LayerKind::FullAttention);
+        let sliding_window = match kind {
+            LayerKind::SlidingWindowAttention { window } => Some(window),
+            _ => None,
+        };
+        let is_global_full = matches!(kind, LayerKind::FullAttention);
+        let head_dim = if is_global_full {
+            self.global_head_dim.unwrap_or(self.head_dim)
+        } else {
+            self.head_dim
+        };
+        let num_kv_heads = if is_global_full {
+            self.num_global_kv_heads.unwrap_or(self.num_kv_heads)
+        } else {
+            self.num_kv_heads
+        };
+        let rope_theta = if sliding_window.is_some() {
+            self.rope_local_theta.unwrap_or(self.rope_theta)
+        } else {
+            self.rope_theta
+        };
+        let (partial_rotary_factor, proportional_rope, rope_scaling) = if sliding_window.is_some() {
+            (
+                self.qsa.map_or(1.0, |q| q.partial_rotary_factor),
+                false,
+                RopeScaling::None,
+            )
+        } else {
+            match self.rope_scaling {
+                RopeScaling::Proportional {
+                    partial_rotary_factor,
+                } => (
+                    self.global_partial_rotary_factor
+                        .unwrap_or(partial_rotary_factor),
+                    true,
+                    self.rope_scaling,
+                ),
+                other => {
+                    let prf = self
+                        .global_partial_rotary_factor
+                        .or_else(|| self.qsa.map(|q| q.partial_rotary_factor))
+                        .unwrap_or(1.0);
+                    (prf, false, other)
+                }
+            }
+        };
+        LayerAttentionSpec {
+            num_heads: self.num_heads,
+            num_kv_heads,
+            head_dim,
+            rope_theta,
+            partial_rotary_factor,
+            proportional_rope,
+            rope_scaling,
+            sliding_window,
+            k_eq_v: is_global_full && self.global_k_eq_v,
+        }
+    }
+
+    pub fn attn_scale(&self, layer_idx: usize) -> f32 {
+        if let Some(scalar) = self.query_pre_attn_scalar
+            && scalar > 0.0
+        {
+            return 1.0 / scalar.sqrt();
+        }
+        let hd = self.layer_attn_spec(layer_idx).head_dim.max(1) as f32;
+        1.0 / hd.sqrt()
+    }
+
+    pub fn yarn_attention_factor(&self, layer_idx: usize) -> f32 {
+        let spec = self.layer_attn_spec(layer_idx);
+        if let RopeScaling::Yarn {
+            factor,
+            mscale,
+            mscale_all_dim,
+            ..
+        } = spec.rope_scaling
+        {
+            if factor <= 1.0 {
+                return 1.0;
+            }
+            let get_m = |m: f32| 0.1 * m * factor.ln() + 1.0;
+            if mscale != 0.0 && mscale_all_dim != 0.0 {
+                get_m(mscale) / get_m(mscale_all_dim)
+            } else {
+                get_m(if mscale != 0.0 { mscale } else { 1.0 })
+            }
+        } else {
+            1.0
+        }
+    }
+
+    pub fn compute_rope_inv_freq(&self, layer_idx: usize) -> Vec<f32> {
+        let spec = self.layer_attn_spec(layer_idx);
+        let head_dim = spec.head_dim as usize;
+        let half = head_dim / 2;
+        if half == 0 {
+            return Vec::new();
+        }
+        let prf = spec.partial_rotary_factor.clamp(0.0, 1.0);
+        let rotary_pairs = (((head_dim as f32 * prf).round() as usize) / 2).clamp(1, half);
+        let rotary_dim = rotary_pairs * 2;
+        let denom_dim = if spec.proportional_rope {
+            head_dim as f32
+        } else {
+            rotary_dim as f32
+        };
+        let mut inv_freq = vec![0.0f32; half];
+        for (i, slot) in inv_freq.iter_mut().take(rotary_pairs).enumerate() {
+            *slot = 1.0 / spec.rope_theta.powf((2 * i) as f32 / denom_dim);
+        }
+
+        match spec.rope_scaling {
+            RopeScaling::None | RopeScaling::Proportional { .. } => {}
+            RopeScaling::Linear { factor } => {
+                if factor > 0.0 {
+                    for v in inv_freq.iter_mut().take(rotary_pairs) {
+                        *v /= factor;
+                    }
+                }
+            }
+            RopeScaling::Llama3 {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            } => {
+                let old_ctx = original_max_position_embeddings as f32;
+                let low_wavelen = old_ctx / low_freq_factor.max(1e-6);
+                let high_wavelen = old_ctx / high_freq_factor.max(1e-6);
+                let span = (high_freq_factor - low_freq_factor).max(1e-6);
+                for v in inv_freq.iter_mut().take(rotary_pairs) {
+                    let wavelen = 2.0 * std::f32::consts::PI / *v;
+                    if wavelen > low_wavelen {
+                        *v /= factor;
+                    } else if wavelen >= high_wavelen {
+                        let smooth = (old_ctx / wavelen - low_freq_factor) / span;
+                        *v = (1.0 - smooth) * (*v / factor) + smooth * (*v);
+                    }
+                }
+            }
+            RopeScaling::Yarn {
+                factor,
+                beta_fast,
+                beta_slow,
+                original_max_position_embeddings,
+                ..
+            } => {
+                if factor > 1.0 {
+                    let old_ctx = original_max_position_embeddings.max(1) as f32;
+                    let ln_base = spec.rope_theta.ln().max(1e-6);
+                    let corr = |rot: f32| {
+                        (rotary_dim as f32 * (old_ctx / (rot * 2.0 * std::f32::consts::PI)).ln())
+                            / (2.0 * ln_base)
+                    };
+                    let low = corr(beta_fast).floor().max(0.0);
+                    let mut high = corr(beta_slow).ceil().min((rotary_dim.saturating_sub(1)) as f32);
+                    if (low - high).abs() < 1e-6 {
+                        high += 0.001;
+                    }
+                    let diff = (high - low).max(1e-6);
+                    for (i, v) in inv_freq.iter_mut().take(rotary_pairs).enumerate() {
+                        let ramp = ((i as f32 - low) / diff).clamp(0.0, 1.0);
+                        let extrap = 1.0 - ramp;
+                        *v = (*v / factor) * (1.0 - extrap) + (*v) * extrap;
+                    }
+                }
+            }
+        }
+        inv_freq
+    }
+
     pub fn from_hf_config_json(raw: &str) -> Result<Self, IrError> {
         let root: Value =
             serde_json::from_str(raw).map_err(|e| IrError::InvalidConfig(e.to_string()))?;
@@ -165,6 +469,10 @@ impl ModelConfig {
             .and_then(Value::as_str)
             .unwrap_or("llama")
             .to_string();
+        let arch_norm = text
+            .get("model_type")
+            .and_then(Value::as_str)
+            .unwrap_or(model_type.as_str());
 
         let hidden_size = req_u32(text, "hidden_size")?;
         let num_layers = req_u32(text, "num_hidden_layers")?;
@@ -189,12 +497,22 @@ impl ModelConfig {
             .get("rms_norm_eps")
             .and_then(Value::as_f64)
             .unwrap_or(1e-6) as f32;
-        let rope_params = text.get("rope_parameters").or_else(|| text.get("rope_scaling"));
+        let rope_params = text.get("rope_parameters");
+        let rope_full = rope_params
+            .and_then(|rp| rp.get("full_attention"))
+            .or(rope_params);
+        let rope_sliding = rope_params.and_then(|rp| rp.get("sliding_attention"));
+        let rope_scaling_obj = text.get("rope_scaling").or(rope_full);
         let rope_theta = text
             .get("rope_theta")
-            .or_else(|| rope_params.and_then(|rp| rp.get("rope_theta")))
+            .or_else(|| rope_full.and_then(|rp| rp.get("rope_theta")))
             .and_then(Value::as_f64)
             .unwrap_or(10_000.0) as f32;
+        let rope_local_theta = text
+            .get("rope_local_base_freq")
+            .or_else(|| rope_sliding.and_then(|rs| rs.get("rope_theta")))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
         let max_seq_len = text
             .get("max_position_embeddings")
             .and_then(Value::as_u64)
@@ -238,6 +556,7 @@ impl ModelConfig {
             num_experts: ne,
             num_experts_per_tok: text
                 .get("num_experts_per_tok")
+                .or_else(|| text.get("top_k_experts"))
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
                 .unwrap_or(2),
@@ -257,8 +576,14 @@ impl ModelConfig {
         });
 
         let gdn_defaults = if text.get("linear_num_value_heads").is_some()
-            || text.get("layer_types").is_some()
-        {
+            || text.get("layer_types").and_then(Value::as_array).is_some_and(|arr| {
+                arr.iter().any(|v| {
+                    matches!(
+                        v.as_str(),
+                        Some("linear_attention" | "gated_delta_net" | "mamba")
+                    )
+                })
+            }) {
             Some(GdnDefaults {
                 qk_heads: text
                     .get("linear_num_key_heads")
@@ -303,7 +628,7 @@ impl ModelConfig {
             .map(|inh| QsaConfig {
                 partial_rotary_factor: text
                     .get("partial_rotary_factor")
-                    .or_else(|| rope_params.and_then(|rp| rp.get("partial_rotary_factor")))
+                    .or_else(|| rope_full.and_then(|rp| rp.get("partial_rotary_factor")))
                     .and_then(Value::as_f64)
                     .unwrap_or(1.0) as f32,
                 output_gate_sigmoid: text
@@ -370,7 +695,8 @@ impl ModelConfig {
             .get("sliding_window")
             .and_then(Value::as_u64)
             .map(|v| v as u32);
-        let layer_kinds = build_layer_kinds(text, num_layers, sliding_window, gdn_defaults)?;
+        let layer_kinds =
+            build_layer_kinds(text, arch_norm, num_layers, sliding_window, gdn_defaults)?;
 
         let arch = if layer_kinds
             .iter()
@@ -382,6 +708,104 @@ impl ModelConfig {
         } else {
             ArchitectureKind::DenseTransformer
         };
+
+        let is_gemma123 = matches!(
+            arch_norm,
+            "gemma" | "gemma2" | "gemma3" | "gemma3_text" | "gemma3n" | "gemma3n_text"
+        );
+        let is_gemma4 = matches!(arch_norm, "gemma4" | "gemma4_text");
+        let is_any_gemma = is_gemma123 || is_gemma4;
+        let activation = match text
+            .get("hidden_activation")
+            .or_else(|| text.get("hidden_act"))
+            .and_then(Value::as_str)
+        {
+            Some("gelu_pytorch_tanh" | "gelu_new" | "gelu_fast") => ActivationKind::GeLuTanh,
+            Some("gelu") => ActivationKind::GeLu,
+            Some("silu" | "swiglu") => ActivationKind::SiLu,
+            _ if is_any_gemma => ActivationKind::GeLuTanh,
+            _ => ActivationKind::SiLu,
+        };
+        let rms_norm_add_one = is_gemma123;
+        let has_post_attn_norm = matches!(
+            arch_norm,
+            "gemma2"
+                | "gemma3"
+                | "gemma3_text"
+                | "gemma3n"
+                | "gemma3n_text"
+                | "gemma4"
+                | "gemma4_text"
+        );
+        let has_post_ffn_norm = has_post_attn_norm;
+        let has_qkv_bias = text
+            .get("attention_bias")
+            .and_then(Value::as_bool)
+            .unwrap_or(matches!(arch_norm, "qwen2" | "qwen2_moe"));
+        let has_qk_norm = text
+            .get("qk_norm")
+            .and_then(Value::as_bool)
+            .unwrap_or(matches!(
+                arch_norm,
+                "qwen3"
+                    | "qwen3_moe"
+                    | "qwen3_next"
+                    | "qwen4_moe"
+                    | "qwen4_moe_text"
+                    | "gemma3"
+                    | "gemma3_text"
+                    | "gemma4"
+                    | "gemma4_text"
+                    | "olmoe"
+            ));
+        let has_v_norm = is_gemma4;
+        let embed_scale = text
+            .get("embedding_multiplier")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .or_else(|| is_any_gemma.then(|| (hidden_size as f32).sqrt()));
+        let query_pre_attn_scalar = text
+            .get("query_pre_attn_scalar")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .or_else(|| is_gemma4.then_some(1.0));
+        let attn_logit_softcapping = text
+            .get("attn_logit_softcapping")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .filter(|v| *v > 0.0);
+        let final_logit_softcapping = text
+            .get("final_logit_softcapping")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .filter(|v| *v > 0.0);
+        let global_head_dim = text
+            .get("global_head_dim")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32);
+        let num_global_kv_heads = text
+            .get("num_global_key_value_heads")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32);
+        let global_k_eq_v = text
+            .get("attention_k_eq_v")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let global_partial_rotary_factor = rope_full
+            .and_then(|rf| rf.get("partial_rotary_factor"))
+            .or_else(|| text.get("partial_rotary_factor"))
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+
+        let mut rope_scaling = parse_hf_rope_scaling(rope_scaling_obj);
+        if is_gemma4
+            && matches!(rope_scaling, RopeScaling::None)
+            && let Some(prf) = global_partial_rotary_factor
+        {
+            rope_scaling = RopeScaling::Proportional {
+                partial_rotary_factor: prf,
+            };
+        }
 
         Ok(Self {
             arch,
@@ -406,6 +830,23 @@ impl ModelConfig {
             qwen4_hc,
             qsa,
             ple,
+            activation,
+            rms_norm_add_one,
+            has_post_attn_norm,
+            has_post_ffn_norm,
+            has_qkv_bias,
+            has_qk_norm,
+            has_v_norm,
+            embed_scale,
+            query_pre_attn_scalar,
+            attn_logit_softcapping,
+            final_logit_softcapping,
+            rope_local_theta,
+            rope_scaling,
+            global_head_dim,
+            num_global_kv_heads,
+            global_k_eq_v,
+            global_partial_rotary_factor,
         })
     }
 
@@ -420,14 +861,41 @@ impl ModelConfig {
         let hidden_size = kv_u32(kv, &key("embedding_length"))?;
         let num_layers = kv_u32(kv, &key("block_count"))?;
         let num_heads = kv_u32(kv, &key("attention.head_count"))?;
-        let num_kv_heads = kv
+        let raw_kv_heads = kv
             .get(&key("attention.head_count_kv"))
             .and_then(GgufMetaValue::as_u32)
             .unwrap_or(num_heads);
-        let head_dim = kv
+        let raw_head_dim = kv
             .get(&key("attention.key_length"))
             .and_then(GgufMetaValue::as_u32)
             .unwrap_or_else(|| hidden_size / num_heads.max(1));
+        let (num_kv_heads, num_global_kv_heads) = if let Some(swa_kv) = kv
+            .get(&key("attention.head_count_kv_swa"))
+            .and_then(GgufMetaValue::as_u32)
+        {
+            (swa_kv, Some(raw_kv_heads))
+        } else if let Some(glob_kv) = kv
+            .get(&key("attention.head_count_kv_global"))
+            .and_then(GgufMetaValue::as_u32)
+        {
+            (raw_kv_heads, Some(glob_kv))
+        } else {
+            (raw_kv_heads, None)
+        };
+        let (head_dim, global_head_dim) = if let Some(swa_hd) = kv
+            .get(&key("attention.key_length_swa"))
+            .and_then(GgufMetaValue::as_u32)
+        {
+            (swa_hd, Some(raw_head_dim))
+        } else if let Some(glob_hd) = kv
+            .get(&key("attention.key_length_global"))
+            .and_then(GgufMetaValue::as_u32)
+        {
+            (raw_head_dim, Some(glob_hd))
+        } else {
+            (raw_head_dim, None)
+        };
+
         let intermediate_size = kv
             .get(&key("feed_forward_length"))
             .and_then(GgufMetaValue::as_u32)
@@ -445,6 +913,17 @@ impl ModelConfig {
             .get(&key("rope.freq_base"))
             .and_then(GgufMetaValue::as_f32)
             .unwrap_or(10_000.0);
+        let rope_local_theta = kv
+            .get(&key("rope.freq_base_swa"))
+            .or_else(|| kv.get(&key("rope.local_freq_base")))
+            .and_then(GgufMetaValue::as_f32)
+            .or_else(|| {
+                matches!(
+                    arch_str.as_str(),
+                    "gemma3" | "gemma3_text" | "gemma4" | "gemma4_text"
+                )
+                .then_some(10_000.0)
+            });
         let max_seq_len = kv
             .get(&key("context_length"))
             .and_then(GgufMetaValue::as_u32)
@@ -509,6 +988,10 @@ impl ModelConfig {
         let sliding_window = kv
             .get(&key("attention.sliding_window"))
             .and_then(GgufMetaValue::as_u32);
+        let sliding_pattern = kv
+            .get(&key("attention.sliding_window_pattern"))
+            .or_else(|| kv.get(&key("sliding_window_pattern")))
+            .and_then(GgufMetaValue::as_u32);
         let mut layer_kinds = Vec::with_capacity(num_layers as usize);
         for l in 0..num_layers {
             if let (Some(interval), Some(gdn)) = (gdn_interval, gdn_defaults)
@@ -521,11 +1004,29 @@ impl ModelConfig {
                     state_dim: gdn.state_dim,
                     conv_width: gdn.conv_width,
                 });
+            } else if let Some(pat) = sliding_pattern
+                && pat > 1
+            {
+                if (l + 1) % pat == 0 {
+                    layer_kinds.push(LayerKind::FullAttention);
+                } else {
+                    layer_kinds.push(LayerKind::SlidingWindowAttention {
+                        window: sliding_window.unwrap_or(512),
+                    });
+                }
             } else if let Some(w) = sliding_window
                 && w > 0
-                && l % 2 == 1
             {
-                layer_kinds.push(LayerKind::SlidingWindowAttention { window: w });
+                let is_sliding = match arch_str.as_str() {
+                    "gemma2" => l % 2 == 0,
+                    "mistral" | "mixtral" | "mistral3" => true,
+                    _ => l % 2 == 1,
+                };
+                if is_sliding {
+                    layer_kinds.push(LayerKind::SlidingWindowAttention { window: w });
+                } else {
+                    layer_kinds.push(LayerKind::FullAttention);
+                }
             } else {
                 layer_kinds.push(LayerKind::FullAttention);
             }
@@ -549,12 +1050,128 @@ impl ModelConfig {
         let rope_neox = kv
             .get(&key("rope.neox"))
             .and_then(GgufMetaValue::as_bool)
-            .unwrap_or_else(|| {
-                !matches!(
-                    arch_str.as_str(),
-                    "llama" | "mistral" | "baichuan" | "internlm2"
-                )
-            });
+            .unwrap_or(!matches!(
+                arch_str.as_str(),
+                "llama" | "mistral" | "baichuan" | "internlm2"
+            ));
+
+        let is_gemma4 = matches!(arch_str.as_str(), "gemma4" | "gemma4_text");
+        let is_any_gemma = arch_str.starts_with("gemma");
+        let activation = match kv
+            .get(&key("feed_forward.activation"))
+            .and_then(GgufMetaValue::as_str)
+        {
+            Some("gelu_pytorch_tanh" | "gelu_new") => ActivationKind::GeLuTanh,
+            Some("gelu") => ActivationKind::GeLu,
+            Some("silu" | "swiglu") => ActivationKind::SiLu,
+            _ if is_any_gemma => ActivationKind::GeLuTanh,
+            _ => ActivationKind::SiLu,
+        };
+        let rms_norm_add_one = false;
+        let has_post_attn_norm = matches!(
+            arch_str.as_str(),
+            "gemma2" | "gemma3" | "gemma3_text" | "gemma4" | "gemma4_text"
+        );
+        let has_post_ffn_norm = has_post_attn_norm;
+        let has_qkv_bias = kv
+            .get(&key("attention.bias"))
+            .and_then(GgufMetaValue::as_bool)
+            .unwrap_or(matches!(arch_str.as_str(), "qwen2" | "qwen2moe"));
+        let has_qk_norm = kv
+            .get(&key("attention.qk_norm"))
+            .and_then(GgufMetaValue::as_bool)
+            .unwrap_or(matches!(
+                arch_str.as_str(),
+                "qwen3"
+                    | "qwen3moe"
+                    | "qwen3next"
+                    | "gemma3"
+                    | "gemma3_text"
+                    | "gemma4"
+                    | "gemma4_text"
+                    | "olmoe"
+            ));
+        let has_v_norm = is_gemma4;
+        let embed_scale = is_any_gemma.then(|| (hidden_size as f32).sqrt());
+        let query_pre_attn_scalar = kv
+            .get(&key("attention.scale"))
+            .and_then(GgufMetaValue::as_f32)
+            .filter(|s| *s > 0.0)
+            .map(|s| 1.0 / (s * s))
+            .or_else(|| is_gemma4.then_some(1.0));
+        let attn_logit_softcapping = kv
+            .get(&key("attn_logit_softcapping"))
+            .or_else(|| kv.get(&key("attention.logit_softcap")))
+            .and_then(GgufMetaValue::as_f32)
+            .filter(|v| *v > 0.0);
+        let final_logit_softcapping = kv
+            .get(&key("final_logit_softcapping"))
+            .and_then(GgufMetaValue::as_f32)
+            .filter(|v| *v > 0.0);
+        let global_k_eq_v = kv
+            .get(&key("attention.k_eq_v"))
+            .and_then(GgufMetaValue::as_bool)
+            .unwrap_or(is_gemma4 && global_head_dim.is_some());
+
+        let eff_global_hd = global_head_dim.unwrap_or(head_dim).max(1);
+        let global_partial_rotary_factor = kv
+            .get(&key("rope.dimension_count"))
+            .and_then(GgufMetaValue::as_u32)
+            .filter(|rd| *rd > 0 && *rd < eff_global_hd)
+            .map(|rd| rd as f32 / eff_global_hd as f32);
+
+        let scale_factor = kv
+            .get(&key("rope.scaling.factor"))
+            .and_then(GgufMetaValue::as_f32)
+            .unwrap_or(1.0);
+        let orig_ctx = kv
+            .get(&key("rope.scaling.original_context_length"))
+            .and_then(GgufMetaValue::as_u32)
+            .unwrap_or(max_seq_len);
+        let rope_scaling = match kv
+            .get(&key("rope.scaling.type"))
+            .and_then(GgufMetaValue::as_str)
+        {
+            Some("linear") => RopeScaling::Linear {
+                factor: scale_factor,
+            },
+            Some("llama3") => RopeScaling::Llama3 {
+                factor: scale_factor,
+                low_freq_factor: kv
+                    .get(&key("rope.scaling.low_freq_factor"))
+                    .and_then(GgufMetaValue::as_f32)
+                    .unwrap_or(1.0),
+                high_freq_factor: kv
+                    .get(&key("rope.scaling.high_freq_factor"))
+                    .and_then(GgufMetaValue::as_f32)
+                    .unwrap_or(4.0),
+                original_max_position_embeddings: orig_ctx,
+            },
+            Some("yarn") => RopeScaling::Yarn {
+                factor: scale_factor,
+                beta_fast: kv
+                    .get(&key("rope.scaling.yarn_beta_fast"))
+                    .and_then(GgufMetaValue::as_f32)
+                    .unwrap_or(32.0),
+                beta_slow: kv
+                    .get(&key("rope.scaling.yarn_beta_slow"))
+                    .and_then(GgufMetaValue::as_f32)
+                    .unwrap_or(1.0),
+                original_max_position_embeddings: orig_ctx,
+                mscale: kv
+                    .get(&key("rope.scaling.yarn_log_multiplier"))
+                    .and_then(GgufMetaValue::as_f32)
+                    .unwrap_or(1.0),
+                mscale_all_dim: 0.0,
+            },
+            Some("proportional") => RopeScaling::Proportional {
+                partial_rotary_factor: global_partial_rotary_factor.unwrap_or(1.0),
+            },
+            _ if is_gemma4 && global_partial_rotary_factor.is_some() => RopeScaling::Proportional {
+                partial_rotary_factor: global_partial_rotary_factor.unwrap_or(1.0),
+            },
+            _ => RopeScaling::None,
+        };
 
         Ok(Self {
             arch,
@@ -579,6 +1196,23 @@ impl ModelConfig {
             qwen4_hc: None,
             qsa: None,
             ple: None,
+            activation,
+            rms_norm_add_one,
+            has_post_attn_norm,
+            has_post_ffn_norm,
+            has_qkv_bias,
+            has_qk_norm,
+            has_v_norm,
+            embed_scale,
+            query_pre_attn_scalar,
+            attn_logit_softcapping,
+            final_logit_softcapping,
+            rope_local_theta,
+            rope_scaling,
+            global_head_dim,
+            num_global_kv_heads,
+            global_k_eq_v,
+            global_partial_rotary_factor,
         })
     }
 
@@ -606,6 +1240,7 @@ impl ModelConfig {
             qwen4_hc: None,
             qsa: None,
             ple: None,
+            ..Self::default()
         }
     }
 
@@ -639,6 +1274,104 @@ impl ModelConfig {
             qwen4_hc: None,
             qsa: None,
             ple: None,
+            ..Self::default()
+        }
+    }
+
+    pub fn tiny_qwen3() -> Self {
+        Self {
+            model_type: "qwen3".into(),
+            num_layers: 2,
+            layer_kinds: vec![LayerKind::FullAttention, LayerKind::FullAttention],
+            has_qk_norm: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn tiny_mistral() -> Self {
+        Self {
+            model_type: "mistral".into(),
+            num_layers: 2,
+            rope_neox: true,
+            layer_kinds: vec![
+                LayerKind::SlidingWindowAttention { window: 32 },
+                LayerKind::SlidingWindowAttention { window: 32 },
+            ],
+            ..Self::default()
+        }
+    }
+
+    pub fn tiny_gemma2() -> Self {
+        Self {
+            model_type: "gemma2".into(),
+            num_layers: 2,
+            layer_kinds: vec![
+                LayerKind::SlidingWindowAttention { window: 32 },
+                LayerKind::FullAttention,
+            ],
+            activation: ActivationKind::GeLuTanh,
+            rms_norm_add_one: true,
+            has_post_attn_norm: true,
+            has_post_ffn_norm: true,
+            embed_scale: Some(8.0),
+            query_pre_attn_scalar: Some(16.0),
+            attn_logit_softcapping: Some(50.0),
+            final_logit_softcapping: Some(30.0),
+            tie_word_embeddings: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn tiny_gemma3() -> Self {
+        Self {
+            model_type: "gemma3_text".into(),
+            num_layers: 2,
+            layer_kinds: vec![
+                LayerKind::SlidingWindowAttention { window: 32 },
+                LayerKind::FullAttention,
+            ],
+            activation: ActivationKind::GeLuTanh,
+            rms_norm_add_one: true,
+            has_post_attn_norm: true,
+            has_post_ffn_norm: true,
+            has_qk_norm: true,
+            embed_scale: Some(8.0),
+            query_pre_attn_scalar: Some(16.0),
+            rope_theta: 1_000_000.0,
+            rope_local_theta: Some(10_000.0),
+            tie_word_embeddings: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn tiny_gemma4() -> Self {
+        Self {
+            model_type: "gemma4_text".into(),
+            num_layers: 2,
+            layer_kinds: vec![
+                LayerKind::SlidingWindowAttention { window: 32 },
+                LayerKind::FullAttention,
+            ],
+            activation: ActivationKind::GeLuTanh,
+            rms_norm_add_one: false,
+            has_post_attn_norm: true,
+            has_post_ffn_norm: true,
+            has_qk_norm: true,
+            has_v_norm: true,
+            embed_scale: Some(8.0),
+            query_pre_attn_scalar: Some(1.0),
+            final_logit_softcapping: Some(30.0),
+            rope_theta: 1_000_000.0,
+            rope_local_theta: Some(10_000.0),
+            rope_scaling: RopeScaling::Proportional {
+                partial_rotary_factor: 0.25,
+            },
+            global_head_dim: Some(32),
+            num_global_kv_heads: Some(1),
+            global_k_eq_v: true,
+            global_partial_rotary_factor: Some(0.25),
+            tie_word_embeddings: true,
+            ..Self::default()
         }
     }
 
@@ -680,6 +1413,7 @@ impl ModelConfig {
             qwen4_hc: None,
             qsa: None,
             ple: None,
+            ..Self::default()
         }
     }
 
@@ -751,6 +1485,8 @@ impl ModelConfig {
                 conv_dilation: 3,
                 embed_dim: 2048,
             }),
+            has_qk_norm: true,
+            ..Self::default()
         }
     }
 }
@@ -822,8 +1558,66 @@ fn kv_u32(kv: &HashMap<String, GgufMetaValue>, key: &str) -> Result<u32, IrError
         .ok_or_else(|| IrError::InvalidConfig(format!("missing GGUF key {key}")))
 }
 
+fn parse_hf_rope_scaling(obj: Option<&Value>) -> RopeScaling {
+    let Some(rs) = obj else {
+        return RopeScaling::None;
+    };
+    let rtype = rs
+        .get("rope_type")
+        .or_else(|| rs.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    let factor = rs.get("factor").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+    match rtype {
+        "linear" => RopeScaling::Linear { factor },
+        "llama3" => RopeScaling::Llama3 {
+            factor,
+            low_freq_factor: rs
+                .get("low_freq_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0) as f32,
+            high_freq_factor: rs
+                .get("high_freq_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(4.0) as f32,
+            original_max_position_embeddings: rs
+                .get("original_max_position_embeddings")
+                .and_then(Value::as_u64)
+                .unwrap_or(8192) as u32,
+        },
+        "yarn" => RopeScaling::Yarn {
+            factor,
+            beta_fast: rs
+                .get("beta_fast")
+                .and_then(Value::as_f64)
+                .unwrap_or(32.0) as f32,
+            beta_slow: rs
+                .get("beta_slow")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0) as f32,
+            original_max_position_embeddings: rs
+                .get("original_max_position_embeddings")
+                .and_then(Value::as_u64)
+                .unwrap_or(32_768) as u32,
+            mscale: rs.get("mscale").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+            mscale_all_dim: rs
+                .get("mscale_all_dim")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32,
+        },
+        "proportional" => RopeScaling::Proportional {
+            partial_rotary_factor: rs
+                .get("partial_rotary_factor")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0) as f32,
+        },
+        _ => RopeScaling::None,
+    }
+}
+
 fn build_layer_kinds(
     text: &Value,
+    arch_norm: &str,
     num_layers: u32,
     sliding_window: Option<u32>,
     gdn_defaults: Option<GdnDefaults>,
@@ -852,7 +1646,7 @@ fn build_layer_kinds(
                     conv_width: gdn.conv_width,
                 },
                 "sliding_attention" => LayerKind::SlidingWindowAttention {
-                    window: sliding_window.unwrap_or(128),
+                    window: sliding_window.unwrap_or(512),
                 },
                 _ => LayerKind::FullAttention,
             };
@@ -863,6 +1657,11 @@ fn build_layer_kinds(
 
     let full_interval = text
         .get("full_attention_interval")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
+    let sliding_pattern = text
+        .get("sliding_window_pattern")
+        .or_else(|| text.get("_sliding_window_pattern"))
         .and_then(Value::as_u64)
         .map(|v| v as u32);
     let mut out = Vec::with_capacity(num_layers as usize);
@@ -877,11 +1676,29 @@ fn build_layer_kinds(
                 state_dim: gdn.state_dim,
                 conv_width: gdn.conv_width,
             });
+        } else if let Some(pat) = sliding_pattern
+            && pat > 1
+        {
+            if (l + 1) % pat == 0 {
+                out.push(LayerKind::FullAttention);
+            } else {
+                out.push(LayerKind::SlidingWindowAttention {
+                    window: sliding_window.unwrap_or(512),
+                });
+            }
         } else if let Some(w) = sliding_window
             && w > 0
-            && l % 2 == 1
         {
-            out.push(LayerKind::SlidingWindowAttention { window: w });
+            let is_sliding = match arch_norm {
+                "gemma2" => l % 2 == 0,
+                "mistral" | "mixtral" | "mistral3" => true,
+                _ => l % 2 == 1,
+            };
+            if is_sliding {
+                out.push(LayerKind::SlidingWindowAttention { window: w });
+            } else {
+                out.push(LayerKind::FullAttention);
+            }
         } else {
             out.push(LayerKind::FullAttention);
         }

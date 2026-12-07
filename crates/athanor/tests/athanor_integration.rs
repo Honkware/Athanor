@@ -3,19 +3,24 @@ use athanor::config::{
     resolve_config_layered,
 };
 use athanor::lifecycle::{
-    CountedBody, LifecycleError, ModelSupervisor, ModelTarget, SupervisorState, SwitchStage,
-    SyntheticTestLoader,
+    CountedBody, EngineSlot, LifecycleError, LiveModelLoader, ModelSupervisor, ModelTarget,
+    SupervisorState, SwitchStage, SyntheticTestLoader,
 };
 use athanor::pull::{
-    PullError, PullOptions, download_file, hf_resolve_url, part_path_for, bitmap_path_for,
-    safe_join_rel, sha256_file_hex,
+    PullError, PullOptions, ResolveHfOptions, bitmap_path_for, download_file, hf_resolve_url,
+    part_path_for, safe_join_rel, sha256_file_hex,
 };
 use athanor::qwen4_cli::{DEFAULT_L2_CAP_MB, Qwen4CliArgs, is_qwen4_model_dir, stats_to_json};
 use athanor::server::{AppState, ServerConfig, build_router};
 use athanor::tool_stream::{STOPS, ToolStreamEmitter, ToolStreamEvent};
-use athanor_ir::model::ArchitectureKind;
+use athanor_ir::model::{ArchitectureKind, GgufMetaValue, ModelConfig};
 use athanor_ir::vram::{CardClass, HardwareProbe, SyntheticHardwareProbe};
+use athanor_quant::checkpoint::{
+    GgmlType, GgufArchive, TensorSource, write_gguf_file_with_arrays,
+};
+use athanor_runtime::engine::build_synthetic_gguf_bytes;
 use athanor_runtime::qwen4::{Qwen4RunStats, Qwen4SamplingParams};
+use athanor_runtime::{BackendPreference, LoadedModel, UnifiedOptions};
 use clap::Parser;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
@@ -885,6 +890,7 @@ fn qwen4_cli_sampling_detection_and_stats_contract() {
             top_p: 0.85,
             repetition_penalty: 1.15,
             seed: 12345,
+            ..Qwen4SamplingParams::default()
         }
     );
 
@@ -1239,3 +1245,722 @@ async fn server_sampling_sse_schema_and_stop_truncation() {
 
     srv_handle.abort();
 }
+
+fn build_gguf_bytes_with_template(
+    cfg: &ModelConfig,
+    seed: u64,
+    chat_template: Option<&str>,
+    tag: &str,
+) -> Vec<u8> {
+    let base = build_synthetic_gguf_bytes(cfg, seed).expect("build synthetic gguf");
+    let Some(tmpl) = chat_template else {
+        return base;
+    };
+    let arch = GgufArchive::from_bytes(base).expect("parse synthetic gguf");
+    let mut kv: Vec<(String, GgufMetaValue)> = arch
+        .kv_metadata()
+        .iter()
+        .filter(|(k, _)| arch.kv_string_array(k).is_none())
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    kv.push((
+        "tokenizer.chat_template".to_string(),
+        GgufMetaValue::String(tmpl.to_string()),
+    ));
+    let kv_refs: Vec<(&str, GgufMetaValue)> =
+        kv.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+
+    let tok_arr = arch
+        .kv_string_array("tokenizer.ggml.tokens")
+        .map(|arr| arr.iter().map(String::as_str).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let str_arrays: Vec<(&str, &[&str])> = if tok_arr.is_empty() {
+        Vec::new()
+    } else {
+        vec![("tokenizer.ggml.tokens", tok_arr.as_slice())]
+    };
+
+    let names = arch.tensor_names();
+    let mut tensor_storage: Vec<(&str, GgmlType, &[u64], &[u8])> = Vec::with_capacity(names.len());
+    for name in names {
+        let meta = arch.tensor_meta(name).expect("tensor meta");
+        let gtype = meta.ggml_type.unwrap_or(GgmlType::F32);
+        let bytes = arch.tensor_bytes(name).expect("tensor bytes");
+        tensor_storage.push((name, gtype, meta.shape.as_slice(), bytes));
+    }
+
+    let tmp_dir = temp_test_dir(tag);
+    let gguf_path = tmp_dir.join("out.gguf");
+    write_gguf_file_with_arrays(&gguf_path, &kv_refs, &str_arrays, &tensor_storage)
+        .expect("write gguf with chat_template");
+    let bytes = fs::read(&gguf_path).expect("read gguf bytes");
+    let _ = fs::remove_dir_all(&tmp_dir); // ignore: temp test dir cleanup.
+    bytes
+}
+
+fn parse_metric_value(metrics_body: &str, name: &str) -> Option<f64> {
+    for line in metrics_body.lines() {
+        if let Some(rest) = line.strip_prefix(name)
+            && rest.starts_with(' ')
+        {
+            return rest.trim().parse::<f64>().ok();
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn server_auth_cors_metrics_and_tool_choice() {
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+    let loader = Arc::new(SyntheticTestLoader::new());
+    let supervisor = ModelSupervisor::start_with(
+        loader,
+        hw,
+        "synthetic-dense".into(),
+        ModelTarget::Synthetic(ArchitectureKind::DenseTransformer),
+    )
+    .await
+    .expect("start supervisor");
+
+    let srv_cfg = ServerConfig {
+        api_key: Some("sk-test-secret".into()),
+        cors_enabled: true,
+        cors_origins: vec!["https://ui.example".into()],
+        default_loop_guard: true,
+        ..ServerConfig::default()
+    };
+    let state = AppState::new(supervisor, srv_cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await; // ignore: test server terminates on abort.
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // /health stays open without API key and returns CORS headers for allowed Origin.
+    let health = client
+        .get(format!("{base}/health"))
+        .header("Origin", "https://ui.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        health
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://ui.example")
+    );
+
+    // OPTIONS preflight succeeds without API key.
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/v1/chat/completions"))
+        .header("Origin", "https://ui.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://ui.example")
+    );
+
+    // Unauthenticated /v1/* and /metrics return 401.
+    let unauth_models = client.get(format!("{base}/v1/models")).send().await.unwrap();
+    assert_eq!(unauth_models.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let unauth_metrics = client.get(format!("{base}/metrics")).send().await.unwrap();
+    assert_eq!(unauth_metrics.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let unauth_anth = client
+        .post(format!("{base}/v1/messages"))
+        .json(&json!({ "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_anth.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let unauth_anth_json: Value = unauth_anth.json().await.unwrap();
+    assert_eq!(unauth_anth_json["type"], "error");
+
+    // Both x-api-key and Bearer auth work.
+    let auth_xkey = client
+        .get(format!("{base}/v1/models"))
+        .header("x-api-key", "sk-test-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_xkey.status(), reqwest::StatusCode::OK);
+
+    let weather_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": { "ok": { "type": "boolean" } },
+                "required": ["ok"],
+                "additionalProperties": false
+            }
+        }
+    });
+
+    // tool_choice: "none" must not return tool_calls.
+    let tc_none: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-test-secret")
+        .json(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [weather_tool],
+            "tool_choice": "none",
+            "max_tokens": 12
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(tc_none["choices"][0]["finish_reason"], "tool_calls");
+    assert!(tc_none["choices"][0]["message"]["tool_calls"].is_null());
+
+    // tool_choice named function forces schema-constrained tool call.
+    let tc_named: Value = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-test-secret")
+        .json(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [weather_tool],
+            "tool_choice": { "type": "function", "function": { "name": "get_weather" } },
+            "max_tokens": 256,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        tc_named["choices"][0]["finish_reason"],
+        "tool_calls",
+        "tc_named body: {tc_named}"
+    );
+    let call0 = &tc_named["choices"][0]["message"]["tool_calls"][0];
+    assert_eq!(call0["function"]["name"], "get_weather");
+    let parsed_args: Value =
+        serde_json::from_str(call0["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert!(parsed_args["ok"].is_boolean());
+
+    // tool_choice: "required" in SSE stream emits tool_calls delta + finish_reason tool_calls.
+    let tc_sse = client
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-test-secret")
+        .json(&json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [weather_tool],
+            "tool_choice": "required",
+            "max_tokens": 256,
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(tc_sse.contains("\"tool_calls\""));
+    assert!(tc_sse.contains("\"finish_reason\":\"tool_calls\""));
+
+    // Anthropic tool_choice {"type": "tool", "name": "get_weather"} emits tool_use block.
+    let anth_tool = json!({
+        "name": "get_weather",
+        "input_schema": {
+            "type": "object",
+            "properties": { "ok": { "type": "boolean" } },
+            "required": ["ok"],
+            "additionalProperties": false
+        }
+    });
+    let anth_tc: Value = client
+        .post(format!("{base}/v1/messages"))
+        .header("x-api-key", "sk-test-secret")
+        .json(&json!({
+            "max_tokens": 256,
+            "tools": [anth_tool],
+            "tool_choice": { "type": "tool", "name": "get_weather" },
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(anth_tc["stop_reason"], "tool_use");
+    let blocks = anth_tc["content"].as_array().unwrap();
+    assert!(blocks.iter().any(|b| b["type"] == "tool_use" && b["name"] == "get_weather"));
+
+    // Prometheus /metrics reflects completed requests, token counts, and zero active requests.
+    let metrics_text = client
+        .get(format!("{base}/metrics"))
+        .bearer_auth("sk-test-secret")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(parse_metric_value(&metrics_text, "athanor_requests_total").unwrap() >= 4.0);
+    assert!(parse_metric_value(&metrics_text, "athanor_prompt_tokens_total").unwrap() > 0.0);
+    assert!(parse_metric_value(&metrics_text, "athanor_completion_tokens_total").unwrap() > 0.0);
+    assert!(parse_metric_value(&metrics_text, "athanor_ttft_ms_count").unwrap() >= 4.0);
+    assert_eq!(parse_metric_value(&metrics_text, "athanor_active_requests"), Some(0.0));
+    assert_eq!(parse_metric_value(&metrics_text, "athanor_model_loaded"), Some(1.0));
+
+    srv_handle.abort();
+}
+
+#[tokio::test]
+async fn server_gguf_dir_template_thinking_budget_and_speculative_switch() {
+    let root = temp_test_dir("spec_switch");
+    let target_dir = root.join("target_gguf");
+    let draft_dir = root.join("draft_gguf");
+    let bad_draft_dir = root.join("bad_draft_gguf");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&draft_dir).unwrap();
+    fs::create_dir_all(&bad_draft_dir).unwrap();
+
+    let think_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}{% if add_generation_prompt %}assistant:\n{% if enable_thinking is not defined or enable_thinking %}<think>\n{% endif %}{% endif %}";
+    let cfg = ModelConfig::tiny_dense();
+    let target_bytes = build_gguf_bytes_with_template(&cfg, 0x1111, Some(think_template), "gguf_t");
+    let draft_bytes = build_synthetic_gguf_bytes(&cfg, 0x2222).unwrap();
+    let mut bad_cfg = ModelConfig::tiny_dense();
+    bad_cfg.vocab_size = 512;
+    let bad_draft_bytes = build_synthetic_gguf_bytes(&bad_cfg, 0x3333).unwrap();
+
+    fs::write(target_dir.join("model.gguf"), &target_bytes).unwrap();
+    fs::write(draft_dir.join("draft.gguf"), &draft_bytes).unwrap();
+    fs::write(bad_draft_dir.join("bad_draft.gguf"), &bad_draft_bytes).unwrap();
+
+    let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+
+    // Opening a directory containing .gguf extracts tokenizer.chat_template automatically.
+    let loaded = LoadedModel::open_path_with_options(
+        &target_dir,
+        &hw,
+        BackendPreference::Cpu,
+        UnifiedOptions::default(),
+    )
+    .expect("open gguf directory");
+    assert_eq!(loaded.gguf_chat_template(), Some(think_template));
+    drop(loaded);
+
+    let loader = Arc::new(LiveModelLoader {
+        backend: BackendPreference::Cpu,
+        ..LiveModelLoader::default()
+    });
+    let supervisor = ModelSupervisor::start_with(
+        loader,
+        hw,
+        "target-gguf".into(),
+        ModelTarget::Path(target_dir.clone()),
+    )
+    .await
+    .expect("start target");
+
+    let state = AppState::new(supervisor, ServerConfig::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let router = build_router(state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await; // ignore: test server terminates on abort.
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Incompatible draft must fail 400 in prepare while preserving active model.
+    let bad_sw = client
+        .post(format!("{base}/v1/models/switch"))
+        .json(&json!({
+            "model": target_dir.display().to_string(),
+            "draft": bad_draft_dir.display().to_string(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sw.status(), reqwest::StatusCode::BAD_REQUEST);
+    let health_after_bad: Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health_after_bad["state"], "serving");
+    assert_eq!(health_after_bad["model"], "target-gguf");
+
+    // Compatible standalone draft switch succeeds and activates speculative serving.
+    let ok_sw = client
+        .post(format!("{base}/v1/models/switch"))
+        .json(&json!({
+            "model": target_dir.display().to_string(),
+            "draft": draft_dir.display().to_string(),
+            "id": "spec-live"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_sw.status(), reqwest::StatusCode::OK);
+    let sw_json: Value = ok_sw.json().await.unwrap();
+    assert_eq!(sw_json["model"], "spec-live");
+    assert!(sw_json["draft"].is_string());
+
+    // thinking_budget: 0 on a template that opens <think> triggers ThinkingBudgetReached header & metric.
+    let chat_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "messages": [{"role": "user", "content": "hello"}],
+            "enable_thinking": true,
+            "thinking_budget": 0,
+            "max_tokens": 12,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        chat_resp
+            .headers()
+            .get("x-athanor-loop-event")
+            .and_then(|v| v.to_str().ok()),
+        Some("thinking_budget_reached")
+    );
+    let _chat_body: Value = chat_resp.json().await.unwrap();
+
+    // Think-first deferred tool_choice: thinking_budget=0 closes </think> before schema constrains tool JSON.
+    let ping_tool = json!({
+        "type": "function",
+        "function": {
+            "name": "ping",
+            "parameters": {
+                "type": "object",
+                "properties": { "ok": { "type": "boolean" } },
+                "required": ["ok"],
+                "additionalProperties": false
+            }
+        }
+    });
+    let think_tc_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "messages": [{"role": "user", "content": "ping"}],
+            "tools": [ping_tool],
+            "tool_choice": "required",
+            "enable_thinking": true,
+            "thinking_budget": 0,
+            "max_tokens": 256,
+            "temperature": 0.0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        think_tc_resp
+            .headers()
+            .get("x-athanor-loop-event")
+            .and_then(|v| v.to_str().ok()),
+        Some("thinking_budget_reached")
+    );
+    let think_tc_body: Value = think_tc_resp.json().await.unwrap();
+    assert_eq!(
+        think_tc_body["choices"][0]["finish_reason"],
+        "tool_calls",
+        "think_tc_body: {think_tc_body}"
+    );
+    assert_eq!(
+        think_tc_body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "ping"
+    );
+
+    let metrics_text = client
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(parse_metric_value(&metrics_text, "athanor_loop_thinking_budget_total").unwrap() >= 2.0);
+    assert!(parse_metric_value(&metrics_text, "athanor_speculative_drafted_total").unwrap() > 0.0);
+
+    srv_handle.abort();
+    let _ = fs::remove_dir_all(&root); // ignore: temporary test directory cleanup.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_loader_hf_mock_cache_offline_and_metadata_preflight() {
+    let root = temp_test_dir("hf_loader");
+    let cache_dir = root.join("hf_cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let cfg = ModelConfig::tiny_dense();
+    let target_gguf = Arc::new(build_synthetic_gguf_bytes(&cfg, 0x4444).unwrap());
+
+    let bad_draft_cfg = Arc::new(
+        json!({
+            "model_type": "llama",
+            "vocab_size": 512,
+            "hidden_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 4
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let tight_draft_cfg = Arc::new(
+        json!({
+            "model_type": "llama",
+            "vocab_size": 256,
+            "hidden_size": 8192,
+            "num_hidden_layers": 32,
+            "num_attention_heads": 64,
+            "num_key_value_heads": 8,
+            "intermediate_size": 28672
+        })
+        .to_string()
+        .into_bytes(),
+    );
+    let dummy_weights = Arc::new(vec![0u8; 256]);
+    let bad_weight_hits = Arc::new(AtomicUsize::new(0));
+    let tight_weight_hits = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let tg_c = Arc::clone(&target_gguf);
+    let bd_cfg_c = Arc::clone(&bad_draft_cfg);
+    let td_cfg_c = Arc::clone(&tight_draft_cfg);
+    let dw_c = Arc::clone(&dummy_weights);
+    let bad_hits_srv = Arc::clone(&bad_weight_hits);
+    let tight_hits_srv = Arc::clone(&tight_weight_hits);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let tg = Arc::clone(&tg_c);
+            let bd_cfg = Arc::clone(&bd_cfg_c);
+            let td_cfg = Arc::clone(&td_cfg_c);
+            let dw = Arc::clone(&dw_c);
+            let bad_hits = Arc::clone(&bad_hits_srv);
+            let tight_hits = Arc::clone(&tight_hits_srv);
+
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&buf);
+                let mut parts = req_str.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let req_path = parts.next().unwrap_or("/");
+                let req_path = req_path.split('?').next().unwrap_or(req_path);
+
+                let range_hdr = req_str.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("range").then(|| v.trim().to_string())
+                });
+
+                let (ctype, body_bytes): (&str, Vec<u8>) = match req_path {
+                    "/api/models/org/target/tree/main" => (
+                        "application/json",
+                        json!([{ "type": "file", "path": "model.gguf", "size": tg.len() }])
+                            .to_string()
+                            .into_bytes(),
+                    ),
+                    "/org/target/resolve/main/model.gguf" => ("application/octet-stream", (*tg).clone()),
+                    "/api/models/org/bad-draft/tree/main" => (
+                        "application/json",
+                        json!([
+                            { "type": "file", "path": "config.json", "size": bd_cfg.len() },
+                            { "type": "file", "path": "model.safetensors", "size": dw.len() }
+                        ])
+                        .to_string()
+                        .into_bytes(),
+                    ),
+                    "/org/bad-draft/resolve/main/config.json" => ("application/json", (*bd_cfg).clone()),
+                    "/org/bad-draft/resolve/main/model.safetensors" => {
+                        bad_hits.fetch_add(1, Ordering::SeqCst);
+                        ("application/octet-stream", (*dw).clone())
+                    }
+                    "/api/models/org/tight-draft/tree/main" => (
+                        "application/json",
+                        json!([
+                            { "type": "file", "path": "config.json", "size": td_cfg.len() },
+                            { "type": "file", "path": "model.safetensors", "size": dw.len() }
+                        ])
+                        .to_string()
+                        .into_bytes(),
+                    ),
+                    "/org/tight-draft/resolve/main/config.json" => ("application/json", (*td_cfg).clone()),
+                    "/org/tight-draft/resolve/main/model.safetensors" => {
+                        tight_hits.fetch_add(1, Ordering::SeqCst);
+                        ("application/octet-stream", (*dw).clone())
+                    }
+                    _ => {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await; // ignore: loopback 404 response.
+                        return;
+                    }
+                };
+
+                if method == "HEAD" {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        body_bytes.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await; // ignore: loopback HEAD response.
+                    return;
+                }
+
+                if let Some(rval) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(str::to_string))
+                    && let Some((a, b)) = rval.split_once('-')
+                {
+                    let start: usize = a.parse().unwrap_or(0);
+                    let end: usize = b
+                        .parse::<usize>()
+                        .unwrap_or(body_bytes.len().saturating_sub(1))
+                        .min(body_bytes.len().saturating_sub(1));
+                    let slice = &body_bytes[start..=end];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{end}/{}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        slice.len(),
+                        body_bytes.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                        let _ = sock.write_all(slice).await; // ignore: loopback range body.
+                    }
+                    return;
+                }
+
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    body_bytes.len()
+                );
+                if sock.write_all(hdr.as_bytes()).await.is_ok() {
+                    let _ = sock.write_all(&body_bytes).await; // ignore: loopback body.
+                }
+            });
+        }
+    });
+
+    let base_url = format!("http://{addr}");
+    let pull_opts = PullOptions {
+        base_url: base_url.clone(),
+        concurrency: 2,
+        segment_bytes: 64 * 1024,
+        max_retries: 2,
+        base_backoff_ms: 5,
+        bearer_token: None,
+    };
+    let hw_cpu = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+        .probe()
+        .unwrap();
+
+    // 1. Metadata-only preflight rejects incompatible draft BEFORE downloading draft weights.
+    let loader = LiveModelLoader {
+        backend: BackendPreference::Cpu,
+        resolve_opts: ResolveHfOptions {
+            pull: pull_opts.clone(),
+            cache_dir: cache_dir.clone(),
+            offline: false,
+            refresh: false,
+        },
+        strict_vram: false,
+        ..LiveModelLoader::default()
+    };
+    let bad_target = ModelTarget::parse_with_draft("hf://org/target", Some("org/bad-draft"), false);
+    let bad_err = match loader.prepare("hf-bad", &bad_target, &hw_cpu) {
+        Err(e) => e,
+        Ok(_) => panic!("expected vocab mismatch failure"),
+    };
+    assert!(matches!(bad_err, LifecycleError::PrepareFailed { .. }));
+    assert!(bad_err.to_string().contains("vocab_size"));
+    assert_eq!(
+        bad_weight_hits.load(Ordering::SeqCst),
+        0,
+        "incompatible draft weights must not be downloaded"
+    );
+
+    // 2. strict_vram rejects tight/exceeded VRAM draft BEFORE downloading draft weights.
+    let hw_1gb = SyntheticHardwareProbe::with_single_card(1, 16, (8, 9))
+        .probe()
+        .unwrap();
+    let strict_loader = LiveModelLoader {
+        strict_vram: true,
+        ..loader.clone()
+    };
+    let tight_target =
+        ModelTarget::parse_with_draft("hf://org/target", Some("org/tight-draft"), false);
+    let strict_err = match strict_loader.prepare("hf-strict", &tight_target, &hw_1gb) {
+        Err(e) => e,
+        Ok(_) => panic!("expected strict_vram rejection"),
+    };
+    assert!(strict_err.to_string().contains("strict_vram"));
+    assert_eq!(
+        tight_weight_hits.load(Ordering::SeqCst),
+        0,
+        "strict_vram-rejected draft weights must not be downloaded"
+    );
+
+    // 3. Offline mode loads already-cached target without hitting server, and rejects uncached repo.
+    srv.abort();
+    let offline_loader = LiveModelLoader {
+        backend: BackendPreference::Cpu,
+        resolve_opts: ResolveHfOptions {
+            pull: pull_opts,
+            cache_dir: cache_dir.clone(),
+            offline: true,
+            refresh: false,
+        },
+        ..LiveModelLoader::default()
+    };
+    let cached_target = ModelTarget::parse("hf://org/target", false);
+    let prepared = offline_loader
+        .prepare("hf-cached", &cached_target, &hw_cpu)
+        .expect("offline cache hit succeeds");
+    let active = offline_loader
+        .load(prepared, &hw_cpu)
+        .expect("load cached target");
+    assert_eq!(active.config.vocab_size, cfg.vocab_size);
+
+    let uncached = ModelTarget::parse("hf://org/uncached", false);
+    assert!(offline_loader.prepare("hf-miss", &uncached, &hw_cpu).is_err());
+
+    let _ = fs::remove_dir_all(&root); // ignore: temp test dir cleanup.
+}
+

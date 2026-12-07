@@ -494,6 +494,11 @@ pub(crate) fn launch_linear(
                 LinearEpilogue::GrScatterAdd => &kernels.linear_fp8_gr_scatter,
                 LinearEpilogue::SharedScaleAdd => &kernels.linear_fp8_shared_add,
                 LinearEpilogue::SwiGluPair => &kernels.linear_fp8_swiglu,
+                LinearEpilogue::GeGluPair => {
+                    return Err(RuntimeError::InvalidArgument(
+                        "GeGluPair epilogue is only valid on unified PTX engine".into(),
+                    ));
+                }
             };
             let mut t_reg = t_u;
             let gx = n_u.div_ceil(16);
@@ -538,6 +543,11 @@ pub(crate) fn launch_linear(
                 LinearEpilogue::GrScatterAdd => &kernels.linear_nvfp4_gr_scatter,
                 LinearEpilogue::SharedScaleAdd => &kernels.linear_nvfp4_shared_add,
                 LinearEpilogue::SwiGluPair => &kernels.linear_nvfp4_swiglu,
+                LinearEpilogue::GeGluPair => {
+                    return Err(RuntimeError::InvalidArgument(
+                        "GeGluPair epilogue is only valid on unified PTX engine".into(),
+                    ));
+                }
             };
             let mut t_reg = t_u;
             let gx = n_u.div_ceil(16);

@@ -1,6 +1,6 @@
-use crate::backend::{
-    BackendPreference, CpuReferenceBackend, DecodeBackend, GpuDenseModel, StepArgs,
-};
+use crate::backend::{BackendPreference, CpuReferenceBackend, DecodeBackend, StepArgs};
+use crate::loop_guard::{GuardAction, LoopEvent, LoopGuard};
+use crate::sampling::{SamplingParams, sample_logits_with_bias};
 use crate::trace::TraceRecorder;
 use athanor_ir::model::{ArchitectureKind, DType, GgufMetaValue, LayerKind, ModelConfig};
 use athanor_ir::plan::{ContextBucket, DecodePlan, build_decode_plan};
@@ -9,20 +9,21 @@ use athanor_quant::checkpoint::{
     DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GgmlType, GgufArchive, SafetensorsArchive, TensorSource,
     write_gguf_file_with_arrays, write_safetensors_file,
 };
-use athanor_quant::pack_abi::probe_cuda_device;
+use athanor_quant::probe_cuda_device;
 use athanor_quant::tokenizer::Tokenizer;
 use athanor_sched::radix::{
     KV_PAGE_TOKENS, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
 };
-use athanor_verify::automaton::JsonSchemaAutomaton;
+use athanor_sched::spec::SplitMix64;
+use athanor_verify::automaton::{JsonSchemaAutomaton, LockstepAutomaton, MaskResult, TokenBitmask};
 use athanor_verify::parity::LayerTap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -68,11 +69,17 @@ pub struct StepResult {
     pub timings: StepTimingsNs,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamGuardReport {
+    pub events: Vec<LoopEvent>,
+    pub repetition_stopped: bool,
+}
+
 #[allow(clippy::large_enum_variant)]
 enum ExecutionBackend {
     Cpu(CpuReferenceBackend),
-    Cuda(GpuDenseModel),
     Qwen4(Box<crate::qwen4::Qwen4Engine>),
+    Ptx(Box<crate::unified::UnifiedEngine>),
 }
 
 pub struct LoadedModel {
@@ -84,6 +91,7 @@ pub struct LoadedModel {
     radix_pool: PhysicalPagePool,
     radix: RadixState,
     trace: TraceRecorder,
+    gguf_chat_template: Option<String>,
 }
 
 impl LoadedModel {
@@ -109,6 +117,24 @@ impl LoadedModel {
         hw: &HostHardwareProfile,
         pref: BackendPreference,
     ) -> Result<Self, RuntimeError> {
+        Self::load_from_source_with_options(
+            source,
+            config,
+            tokenizer,
+            hw,
+            pref,
+            crate::unified::UnifiedOptions::default(),
+        )
+    }
+
+    pub fn load_from_source_with_options(
+        source: &dyn TensorSource,
+        config: Option<ModelConfig>,
+        tokenizer: Option<Tokenizer>,
+        hw: &HostHardwareProfile,
+        pref: BackendPreference,
+        unified_opts: crate::unified::UnifiedOptions,
+    ) -> Result<Self, RuntimeError> {
         let cfg = config
             .or_else(|| source.model_config().cloned())
             .ok_or_else(|| {
@@ -119,73 +145,68 @@ impl LoadedModel {
         let tok = tokenizer
             .unwrap_or_else(|| Tokenizer::byte_fallback_default(cfg.vocab_size as usize));
         let mut vram_plan = plan_vram(&cfg, hw, None)?;
-        let requested_slots = vram_plan.max_concurrent_slots.clamp(1, 32) as usize;
+        let requested_slots = if unified_opts.max_slots > 0 {
+            unified_opts.max_slots.clamp(1, 32)
+        } else {
+            vram_plan.max_concurrent_slots.clamp(1, 32) as usize
+        };
+        vram_plan.max_concurrent_slots = requested_slots as u32;
         let page_size = KV_PAGE_TOKENS as usize;
-        let max_seq_cap = (cfg.max_seq_len as usize).min(8192);
+        let max_seq_cap = (cfg.max_seq_len as usize).min(unified_opts.max_seq_len.max(64));
         let pages_per_slot = max_seq_cap.div_ceil(page_size).max(2);
 
-        let gpu_eligible = cfg.arch == ArchitectureKind::DenseTransformer
-            && cfg.head_dim > 0
-            && cfg.head_dim <= 256
-            && cfg.head_dim.is_multiple_of(2)
-            && cfg.num_kv_heads > 0
-            && cfg.num_heads.is_multiple_of(cfg.num_kv_heads);
-        let want_cuda = match pref {
+        if pref == BackendPreference::Cuda && probe_cuda_device(unified_opts.device_ordinal).is_none()
+        {
+            return Err(RuntimeError::CudaUnavailable(
+                "no CUDA device available for PTX backend".into(),
+            ));
+        }
+
+        let want_ptx = match pref {
             BackendPreference::Cpu => false,
             BackendPreference::Cuda => true,
             BackendPreference::Auto => {
                 hw.cards.iter().any(|c| c.total_vram_bytes > 0)
-                    && probe_cuda_device(0).is_some()
-                    && gpu_eligible
-                    && vram_plan.fits_in_vram
+                    && probe_cuda_device(unified_opts.device_ordinal).is_some()
             }
-        };
+        } && cfg.gdn_layer_count() == 0
+            && !cfg.is_qwen4_moe();
 
-        let mut decode_plan =
+        if want_ptx {
+            let mut opts = unified_opts;
+            opts.max_slots = requested_slots;
+            let engine = crate::unified::UnifiedEngine::open_from_source(source, cfg.clone(), opts)?;
+            let decode_plan =
+                build_decode_plan(&cfg, 1, requested_slots as u32, pages_per_slot as u32);
+            let total_pages = (pages_per_slot * requested_slots).max(16);
+            let radix_pool = PhysicalPagePool::new(total_pages);
+            let radix = RadixState::new((total_pages * 2).max(16), false)?;
+            return Ok(Self {
+                config: cfg,
+                tokenizer: tok,
+                vram_plan,
+                decode_plan,
+                backend: ExecutionBackend::Ptx(Box::new(engine)),
+                radix_pool,
+                radix,
+                trace: TraceRecorder::new(),
+                gguf_chat_template: None,
+            });
+        }
+
+        let decode_plan =
             build_decode_plan(&cfg, 1, requested_slots as u32, pages_per_slot as u32);
-        let mut total_pages = (pages_per_slot * requested_slots).max(16);
+        let total_pages = (pages_per_slot * requested_slots).max(16);
 
-        let backend = if want_cuda {
-            match GpuDenseModel::from_tensor_source(source, cfg.clone(), requested_slots) {
-                Ok(gpu) => {
-                    let actual_slots = gpu.max_slots().clamp(1, 32);
-                    vram_plan.max_concurrent_slots = actual_slots as u32;
-                    decode_plan = build_decode_plan(
-                        &cfg,
-                        1,
-                        actual_slots as u32,
-                        pages_per_slot as u32,
-                    );
-                    total_pages = (pages_per_slot * actual_slots).max(16);
-                    ExecutionBackend::Cuda(gpu)
-                }
-                Err(err) => {
-                    if pref == BackendPreference::Cuda {
-                        return Err(err);
-                    }
-                    // ignore: Auto backend falls back to CpuReferenceBackend if CUDA upload fails.
-                    let mut cpu = CpuReferenceBackend::from_tensor_source(
-                        source,
-                        cfg.clone(),
-                        requested_slots,
-                        page_size,
-                        total_pages,
-                    )?;
-                    cpu.prepare_plan(&decode_plan)?;
-                    ExecutionBackend::Cpu(cpu)
-                }
-            }
-        } else {
-            let mut cpu = CpuReferenceBackend::from_tensor_source(
-                source,
-                cfg.clone(),
-                requested_slots,
-                page_size,
-                total_pages,
-            )?;
-            cpu.prepare_plan(&decode_plan)?;
-            ExecutionBackend::Cpu(cpu)
-        };
+        let mut cpu = CpuReferenceBackend::from_tensor_source(
+            source,
+            cfg.clone(),
+            requested_slots,
+            page_size,
+            total_pages,
+        )?;
+        cpu.prepare_plan(&decode_plan)?;
+        let backend = ExecutionBackend::Cpu(cpu);
 
         let is_hybrid = cfg.gdn_layer_count() > 0;
         let radix_pool = PhysicalPagePool::new(total_pages);
@@ -200,6 +221,7 @@ impl LoadedModel {
             radix_pool,
             radix,
             trace: TraceRecorder::new(),
+            gguf_chat_template: None,
         })
     }
 
@@ -234,6 +256,7 @@ impl LoadedModel {
             radix_pool,
             radix,
             trace: TraceRecorder::new(),
+            gguf_chat_template: None,
         })
     }
 
@@ -249,32 +272,59 @@ impl LoadedModel {
         hw: &HostHardwareProfile,
         pref: BackendPreference,
     ) -> Result<Self, RuntimeError> {
+        Self::open_path_with_options(
+            path,
+            hw,
+            pref,
+            crate::unified::UnifiedOptions::default(),
+        )
+    }
+
+    pub fn open_path_with_options(
+        path: impl AsRef<Path>,
+        hw: &HostHardwareProfile,
+        pref: BackendPreference,
+        unified_opts: crate::unified::UnifiedOptions,
+    ) -> Result<Self, RuntimeError> {
         let path = path.as_ref();
-        let is_gguf = if path.is_file() {
+        let gguf_file = if path.is_file() {
             let ext_is_gguf = path
                 .extension()
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
             if ext_is_gguf {
-                true
+                Some(path.to_path_buf())
             } else {
                 let mut magic = [0u8; 4];
                 let mut f = File::open(path)?;
-                f.read_exact(&mut magic).is_ok()
-                    && u32::from_le_bytes(magic) == GGUF_MAGIC
+                if f.read_exact(&mut magic).is_ok() && u32::from_le_bytes(magic) == GGUF_MAGIC {
+                    Some(path.to_path_buf())
+                } else {
+                    None
+                }
             }
+        } else if path.is_dir() && !dir_has_safetensors(path) {
+            find_gguf_in_dir(path)
         } else {
-            false
+            None
         };
 
-        if is_gguf {
-            let gguf = GgufArchive::open(path)?;
-            let parent = path.parent().unwrap_or_else(|| Path::new("."));
-            let tok = Tokenizer::from_gguf(&gguf).ok().or_else(|| {
-                let tj = parent.join("tokenizer.json");
-                tj.is_file().then(|| Tokenizer::from_hf_file(&tj).ok()).flatten()
-            });
-            return Self::load_from_source_with_backend(&gguf, None, tok, hw, pref);
+        if let Some(gguf_path) = gguf_file {
+            let gguf = GgufArchive::open(&gguf_path)?;
+            let chat_tmpl = extract_gguf_chat_template(&gguf);
+            let parent = gguf_path.parent().unwrap_or_else(|| Path::new("."));
+            let tok = Tokenizer::from_gguf(&gguf)
+                .ok()
+                .or_else(|| Tokenizer::open_model_dir(parent).ok().flatten())
+                .or_else(|| {
+                    path.is_dir()
+                        .then(|| Tokenizer::open_model_dir(path).ok().flatten())
+                        .flatten()
+                });
+            let mut model =
+                Self::load_from_source_with_options(&gguf, None, tok, hw, pref, unified_opts)?;
+            model.gguf_chat_template = chat_tmpl;
+            return Ok(model);
         }
 
         let base_dir = if path.is_dir() {
@@ -288,7 +338,7 @@ impl LoadedModel {
                 BackendPreference::Cuda => true,
                 BackendPreference::Auto => {
                     hw.cards.iter().any(|c| c.total_vram_bytes > 0)
-                        && probe_cuda_device(0).is_some()
+                        && probe_cuda_device(unified_opts.device_ordinal).is_some()
                 }
             };
             if want_cuda
@@ -301,7 +351,7 @@ impl LoadedModel {
 
         let st = SafetensorsArchive::open(path)?;
         let tok = Tokenizer::open_model_dir(base_dir)?;
-        Self::load_from_source_with_backend(&st, None, tok, hw, pref)
+        Self::load_from_source_with_options(&st, None, tok, hw, pref, unified_opts)
     }
 
     pub fn synthetic_tiny(
@@ -334,6 +384,10 @@ impl LoadedModel {
         &self.tokenizer
     }
 
+    pub fn gguf_chat_template(&self) -> Option<&str> {
+        self.gguf_chat_template.as_deref()
+    }
+
     pub fn vram_plan(&self) -> &VramPlan {
         &self.vram_plan
     }
@@ -344,6 +398,158 @@ impl LoadedModel {
 
     pub fn is_qwen4(&self) -> bool {
         matches!(self.backend, ExecutionBackend::Qwen4(_))
+    }
+
+    pub fn is_ptx(&self) -> bool {
+        matches!(self.backend, ExecutionBackend::Ptx(_))
+    }
+
+    pub fn max_slots(&self) -> usize {
+        match &self.backend {
+            ExecutionBackend::Qwen4(_) => 1,
+            ExecutionBackend::Ptx(eng) => eng.max_slots(),
+            ExecutionBackend::Cpu(_) => self.vram_plan.max_concurrent_slots.clamp(1, 32) as usize,
+        }
+    }
+
+    pub fn supports_gpu_stream(&self) -> bool {
+        matches!(
+            self.backend,
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_)
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_generate_stream<F>(
+        &mut self,
+        slot: u32,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        sampling: &crate::sampling::SamplingParams,
+        automaton: Option<&mut JsonSchemaAutomaton>,
+        cancel: Option<&AtomicBool>,
+        on_token: F,
+    ) -> Result<Option<(Vec<u32>, crate::qwen4::Qwen4RunStats)>, RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        match &mut self.backend {
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                Ok(Some(q.generate_stream(
+                    prompt_ids,
+                    max_new_tokens,
+                    stop_on_eos,
+                    sampling,
+                    automaton,
+                    cancel,
+                    on_token,
+                )?))
+            }
+            ExecutionBackend::Ptx(eng) => Ok(Some(eng.generate_stream(
+                slot as usize,
+                prompt_ids,
+                max_new_tokens,
+                stop_on_eos,
+                sampling,
+                automaton,
+                cancel,
+                on_token,
+            )?)),
+            ExecutionBackend::Cpu(_) => Ok(None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_generate_stream_with_guard<F>(
+        &mut self,
+        slot: u32,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        stop_on_eos: bool,
+        sampling: &SamplingParams,
+        automaton: Option<&mut JsonSchemaAutomaton>,
+        defer_schema_until_answer: bool,
+        mut guard: Option<&mut LoopGuard>,
+        cancel: Option<&AtomicBool>,
+        on_token: F,
+    ) -> Result<Option<(Vec<u32>, crate::qwen4::Qwen4RunStats, StreamGuardReport)>, RuntimeError>
+    where
+        F: FnMut(u32) -> bool,
+    {
+        match &mut self.backend {
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let use_fast_qwen4 = guard.is_none()
+                    && !defer_schema_until_answer
+                    && !sampling.has_token_penalties()
+                    && !sampling.has_dry()
+                    && (!sampling.min_p.is_finite() || sampling.min_p <= 0.0);
+                if use_fast_qwen4 {
+                    let (toks, stats) = q.generate_stream(
+                        prompt_ids,
+                        max_new_tokens,
+                        stop_on_eos,
+                        sampling,
+                        automaton,
+                        cancel,
+                        on_token,
+                    )?;
+                    return Ok(Some((toks, stats, StreamGuardReport::default())));
+                }
+                let res = run_qwen4_with_guard(
+                    q,
+                    &self.tokenizer,
+                    prompt_ids,
+                    max_new_tokens,
+                    stop_on_eos,
+                    sampling,
+                    automaton,
+                    defer_schema_until_answer,
+                    guard,
+                    cancel,
+                    on_token,
+                )?;
+                Ok(Some(res))
+            }
+            ExecutionBackend::Ptx(eng) => {
+                let (toks, stats, repetition_stopped) = eng.generate_stream_with_guard(
+                    slot as usize,
+                    prompt_ids,
+                    max_new_tokens,
+                    stop_on_eos,
+                    sampling,
+                    automaton,
+                    defer_schema_until_answer,
+                    guard.as_deref_mut(),
+                    Some(&self.tokenizer),
+                    cancel,
+                    on_token,
+                )?;
+                let events = guard
+                    .as_deref()
+                    .map(|g| g.events().to_vec())
+                    .unwrap_or_default();
+                Ok(Some((
+                    toks,
+                    stats,
+                    StreamGuardReport {
+                        events,
+                        repetition_stopped,
+                    },
+                )))
+            }
+            ExecutionBackend::Cpu(_) => Ok(None),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -360,46 +566,44 @@ impl LoadedModel {
     where
         F: FnMut(u32) -> bool,
     {
-        match &mut self.backend {
-            ExecutionBackend::Qwen4(q) => Ok(Some(q.generate_stream(
-                prompt_ids,
-                max_new_tokens,
-                stop_on_eos,
-                sampling,
-                automaton,
-                cancel,
-                on_token,
-            )?)),
-            ExecutionBackend::Cpu(_) | ExecutionBackend::Cuda(_) => Ok(None),
-        }
+        self.try_generate_stream(
+            0,
+            prompt_ids,
+            max_new_tokens,
+            stop_on_eos,
+            sampling,
+            automaton,
+            cancel,
+            on_token,
+        )
     }
 
     pub fn backend_name(&self) -> &'static str {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.backend_name(),
-            ExecutionBackend::Cuda(gpu) => gpu.backend_name(),
             ExecutionBackend::Qwen4(_) => "cuda-qwen4",
+            ExecutionBackend::Ptx(_) => "cuda-ptx",
         }
     }
 
     pub fn is_cuda(&self) -> bool {
         matches!(
             self.backend,
-            ExecutionBackend::Cuda(_) | ExecutionBackend::Qwen4(_)
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_)
         )
     }
 
     pub fn cpu_backend(&self) -> Option<&CpuReferenceBackend> {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => Some(cpu),
-            ExecutionBackend::Cuda(_) | ExecutionBackend::Qwen4(_) => None,
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) => None,
         }
     }
 
     pub fn cpu_backend_mut(&mut self) -> Option<&mut CpuReferenceBackend> {
         match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => Some(cpu),
-            ExecutionBackend::Cuda(_) | ExecutionBackend::Qwen4(_) => None,
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) => None,
         }
     }
 
@@ -412,7 +616,6 @@ impl LoadedModel {
     pub fn sequence_len(&self, slot: u32) -> Result<usize, RuntimeError> {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.slot_seq_len(slot as usize),
-            ExecutionBackend::Cuda(gpu) => gpu.slot_seq_len(slot as usize),
             ExecutionBackend::Qwen4(q) => {
                 if slot != 0 {
                     return Err(RuntimeError::InvalidArgument(format!(
@@ -421,13 +624,13 @@ impl LoadedModel {
                 }
                 Ok(q.seq_pos)
             }
+            ExecutionBackend::Ptx(eng) => eng.slot_seq_len(slot as usize),
         }
     }
 
     pub fn reset_sequence(&mut self, slot: u32) -> Result<(), RuntimeError> {
         match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.reset_slot(slot as usize),
-            ExecutionBackend::Cuda(gpu) => gpu.reset_slot(slot as usize),
             ExecutionBackend::Qwen4(q) => {
                 if slot != 0 {
                     return Err(RuntimeError::InvalidArgument(format!(
@@ -435,6 +638,51 @@ impl LoadedModel {
                     )));
                 }
                 q.reset()
+            }
+            ExecutionBackend::Ptx(eng) => eng.reset_slot(slot as usize),
+        }
+    }
+
+    pub fn rewind_slot(&mut self, slot: u32, new_len: usize) -> Result<(), RuntimeError> {
+        match &mut self.backend {
+            ExecutionBackend::Cpu(cpu) => cpu.rewind_slot(slot as usize, new_len),
+            ExecutionBackend::Ptx(eng) => eng.rewind_slot(slot as usize, new_len),
+            ExecutionBackend::Qwen4(_) => Err(RuntimeError::StateError(
+                "cannot rewind slot on Qwen4 hybrid GatedDeltaNet backend".into(),
+            )),
+        }
+    }
+
+    pub fn verify_tokens_with_logits(
+        &mut self,
+        slot: u32,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, RuntimeError> {
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &mut self.backend {
+            ExecutionBackend::Ptx(eng) => eng.verify_tokens_with_logits(slot as usize, tokens),
+            ExecutionBackend::Cpu(_) => {
+                let mut out = Vec::with_capacity(tokens.len());
+                for &tok in tokens {
+                    let step = self.decode_step(slot, tok)?;
+                    out.push(step.logits);
+                }
+                Ok(out)
+            }
+            ExecutionBackend::Qwen4(q) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let mut out = Vec::with_capacity(tokens.len());
+                for &tok in tokens {
+                    let (_, logits) = q.decode_step_with_logits(tok)?;
+                    out.push(logits);
+                }
+                Ok(out)
             }
         }
     }
@@ -454,11 +702,10 @@ impl LoadedModel {
     pub fn hidden_states(&self, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.hidden_states(tokens),
-            ExecutionBackend::Cuda(gpu) => gpu.hidden_states(tokens),
-            ExecutionBackend::Qwen4(_) => {
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) => {
                 let _ = tokens;
                 Err(RuntimeError::InvalidArgument(
-                    "hidden_states extraction is not supported on cuda-qwen4".into(),
+                    "hidden_states extraction is not supported on GPU backends".into(),
                 ))
             }
         }
@@ -474,7 +721,7 @@ impl LoadedModel {
         let vocab = self.config.vocab_size as usize;
         let mut total_submit = 0u64;
         let mut total_compute = 0u64;
-        let mut total_gpu_ns: Option<u64> = None;
+        let total_gpu_ns: Option<u64> = None;
         let (next_token, logits) = match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => {
                 cpu.reset_slot(slot as usize)?;
@@ -500,23 +747,6 @@ impl LoadedModel {
                 let logits = cpu.arena_logits_slice(&self.decode_plan)?[..vocab].to_vec();
                 (out_tok[0] as u32, logits)
             }
-            ExecutionBackend::Cuda(gpu) => {
-                gpu.reset_slot(slot as usize)?;
-                let n = tokens.len();
-                let mut gpu_ns_acc = 0u64;
-                for &tok in &tokens[..n - 1] {
-                    let (_, t) = gpu.step_into(slot as usize, tok, true, None)?;
-                    total_compute = total_compute.saturating_add(t.compute_ns);
-                    gpu_ns_acc = gpu_ns_acc.saturating_add(t.gpu_compute_ns.unwrap_or(0));
-                }
-                let mut logits = vec![0.0f32; vocab];
-                let (next_tok, t) =
-                    gpu.step_into(slot as usize, tokens[n - 1], true, Some(&mut logits))?;
-                total_compute = total_compute.saturating_add(t.compute_ns);
-                gpu_ns_acc = gpu_ns_acc.saturating_add(t.gpu_compute_ns.unwrap_or(0));
-                total_gpu_ns = Some(gpu_ns_acc);
-                (next_tok, logits)
-            }
             ExecutionBackend::Qwen4(q) => {
                 if slot != 0 {
                     return Err(RuntimeError::InvalidArgument(format!(
@@ -525,6 +755,12 @@ impl LoadedModel {
                 }
                 let t0 = Instant::now();
                 let (next_tok, logits) = q.prefill_with_logits(tokens)?;
+                total_compute = t0.elapsed().as_nanos() as u64;
+                (next_tok, logits)
+            }
+            ExecutionBackend::Ptx(eng) => {
+                let t0 = Instant::now();
+                let (next_tok, logits) = eng.prefill_with_logits(slot as usize, tokens)?;
                 total_compute = t0.elapsed().as_nanos() as u64;
                 (next_tok, logits)
             }
@@ -599,9 +835,6 @@ impl LoadedModel {
                 out_logits[..vocab].copy_from_slice(&src_logits[..vocab]);
                 Ok((out_tok[0] as u32, timings))
             }
-            ExecutionBackend::Cuda(gpu) => {
-                gpu.step_into(slot as usize, token, true, Some(&mut out_logits[..vocab]))
-            }
             ExecutionBackend::Qwen4(q) => {
                 if slot != 0 {
                     return Err(RuntimeError::InvalidArgument(format!(
@@ -611,6 +844,19 @@ impl LoadedModel {
                 let t0 = Instant::now();
                 let (next_tok, logits) = q.decode_step_with_logits(token)?;
                 out_logits[..vocab].copy_from_slice(&logits[..vocab]);
+                let compute_ns = t0.elapsed().as_nanos() as u64;
+                Ok((
+                    next_tok,
+                    StepTimingsNs {
+                        host_submit_ns: 0,
+                        compute_ns,
+                        gpu_compute_ns: None,
+                    },
+                ))
+            }
+            ExecutionBackend::Ptx(eng) => {
+                let t0 = Instant::now();
+                let next_tok = eng.decode_step_into(slot as usize, token, out_logits)?;
                 let compute_ns = t0.elapsed().as_nanos() as u64;
                 Ok((
                     next_tok,
@@ -658,7 +904,6 @@ impl LoadedModel {
                 let timings = cpu.step(&self.decode_plan, &args, &mut out_tok)?;
                 Ok((out_tok[0] as u32, timings))
             }
-            ExecutionBackend::Cuda(gpu) => gpu.step_into(slot as usize, token, true, None),
             ExecutionBackend::Qwen4(q) => {
                 if slot != 0 {
                     return Err(RuntimeError::InvalidArgument(format!(
@@ -667,6 +912,19 @@ impl LoadedModel {
                 }
                 let t0 = Instant::now();
                 let next_tok = q.decode_step_greedy(token)?;
+                let compute_ns = t0.elapsed().as_nanos() as u64;
+                Ok((
+                    next_tok,
+                    StepTimingsNs {
+                        host_submit_ns: 0,
+                        compute_ns,
+                        gpu_compute_ns: None,
+                    },
+                ))
+            }
+            ExecutionBackend::Ptx(eng) => {
+                let t0 = Instant::now();
+                let next_tok = eng.decode_step_greedy(slot as usize, token)?;
                 let compute_ns = t0.elapsed().as_nanos() as u64;
                 Ok((
                     next_tok,
@@ -688,10 +946,7 @@ impl LoadedModel {
         use_graph: bool,
     ) -> Result<(Vec<u32>, f64), RuntimeError> {
         match &mut self.backend {
-            ExecutionBackend::Cuda(gpu) => {
-                gpu.decode_greedy_loop(slot as usize, first_token, steps, use_graph)
-            }
-            ExecutionBackend::Cpu(_) | ExecutionBackend::Qwen4(_) => {
+            ExecutionBackend::Cpu(_) | ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) => {
                 let _ = use_graph;
                 let t0 = Instant::now();
                 let mut toks = Vec::with_capacity(steps as usize);
@@ -729,6 +984,313 @@ impl LoadedModel {
     pub fn export_trace(&self, path: &Path) -> Result<(), RuntimeError> {
         self.trace.write_perfetto_json(path)
     }
+}
+
+fn extract_gguf_chat_template(gguf: &GgufArchive) -> Option<String> {
+    let meta = gguf.kv_metadata();
+    meta.get("tokenizer.chat_template")
+        .or_else(|| meta.get("tokenizer.chat_template.default"))
+        .and_then(GgufMetaValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn dir_has_safetensors(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let s = name.to_string_lossy();
+        if s.ends_with(".safetensors") || s.ends_with(".safetensors.index.json") {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_gguf_in_dir(dir: &Path) -> Option<PathBuf> {
+    let mut ggufs = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let lower = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if lower.ends_with(".gguf") {
+                ggufs.push(p);
+            }
+        }
+    }
+    ggufs.sort();
+    ggufs
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains("-00001-of-"))
+        })
+        .or_else(|| ggufs.first())
+        .cloned()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen4_with_guard<F>(
+    q: &mut crate::qwen4::Qwen4Engine,
+    tokenizer: &Tokenizer,
+    prompt_ids: &[u32],
+    max_new_tokens: usize,
+    stop_on_eos: bool,
+    sampling: &SamplingParams,
+    mut automaton: Option<&mut JsonSchemaAutomaton>,
+    defer_schema_until_answer: bool,
+    mut guard: Option<&mut LoopGuard>,
+    cancel: Option<&AtomicBool>,
+    mut on_token: F,
+) -> Result<(Vec<u32>, crate::qwen4::Qwen4RunStats, StreamGuardReport), RuntimeError>
+where
+    F: FnMut(u32) -> bool,
+{
+    let t0 = Instant::now();
+    let (mut greedy_pred, mut logits) = q.prefill_with_logits(prompt_ids)?;
+    let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let eos = q.dims.eos_token_id;
+    let vocab = q.dims.vocab_size;
+    let mut bitmask = automaton.as_ref().map(|_| TokenBitmask::new(vocab));
+    let mut rng = SplitMix64(sampling.seed);
+    let track_history = sampling.has_token_penalties() || sampling.has_dry() || guard.is_some();
+    let mut history = if track_history {
+        let mut v = Vec::with_capacity(prompt_ids.len() + max_new_tokens);
+        v.extend_from_slice(prompt_ids);
+        v
+    } else {
+        Vec::new()
+    };
+
+    let mut generated = Vec::with_capacity(max_new_tokens);
+    let mut repetition_stopped = false;
+    let decode_start = Instant::now();
+    let mut acc_rounds = 0usize;
+
+    for step in 0..max_new_tokens {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
+        let guard_action = guard.as_deref().map(LoopGuard::next_action);
+        if guard_action == Some(GuardAction::StopRepetition) {
+            repetition_stopped = true;
+            break;
+        }
+        let schema_active = automaton.is_some()
+            && (!defer_schema_until_answer
+                || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
+
+        let mut active_bias = None;
+        if let Some(action) = guard_action {
+            match action {
+                GuardAction::BiasToken { token, bias } => active_bias = Some((token, bias)),
+                GuardAction::ForceToken(_) | GuardAction::Continue | GuardAction::StopRepetition => {}
+            }
+        }
+        let need_full = schema_active
+            || sampling.needs_full_logits(&history, active_bias)
+            || (sampling.temperature.is_finite() && sampling.temperature > 0.0);
+
+        if step > 0 {
+            if q.seq_pos + 1 >= q.opts.max_seq_len {
+                break;
+            }
+            let prev = *generated.last().expect("step > 0 implies generated");
+            if need_full {
+                let (p, next_logits) = q.decode_step_with_logits(prev)?;
+                greedy_pred = p;
+                logits = next_logits;
+            } else {
+                greedy_pred = q.decode_step_greedy(prev)?;
+            }
+            acc_rounds += 1;
+        }
+
+        let (tok, is_forced_schema) = if let Some(GuardAction::ForceToken(ftok)) = guard_action {
+            if schema_active && let Some(aut) = automaton.as_deref_mut() {
+                if !aut
+                    .try_accept_token(ftok)
+                    .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
+                {
+                    break;
+                }
+            }
+            (ftok, false)
+        } else if schema_active && let Some(aut) = automaton.as_deref_mut() {
+            let bm = bitmask.as_mut().expect("bitmask allocated");
+            match aut
+                .compute_mask_into(bm)
+                .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
+            {
+                MaskResult::Terminated => break,
+                MaskResult::ForcedTokens(ff) => {
+                    let Some(&ftok) = ff.first() else {
+                        break;
+                    };
+                    if !aut
+                        .try_accept_token(ftok)
+                        .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
+                    {
+                        break;
+                    }
+                    (ftok, true)
+                }
+                MaskResult::AllAllowed => {
+                    let Some(chosen) = sample_logits_with_bias(
+                        &logits,
+                        None,
+                        None,
+                        &history,
+                        sampling,
+                        active_bias,
+                        &mut rng,
+                    ) else {
+                        break;
+                    };
+                    if !aut
+                        .try_accept_token(chosen)
+                        .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
+                    {
+                        break;
+                    }
+                    (chosen, false)
+                }
+                MaskResult::Bitmask(_) => {
+                    let Some(chosen) = sample_logits_with_bias(
+                        &logits,
+                        Some(bm),
+                        None,
+                        &history,
+                        sampling,
+                        active_bias,
+                        &mut rng,
+                    ) else {
+                        break;
+                    };
+                    if !aut
+                        .try_accept_token(chosen)
+                        .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
+                    {
+                        break;
+                    }
+                    (chosen, false)
+                }
+            }
+        } else if !need_full && (!sampling.temperature.is_finite() || sampling.temperature <= 0.0) {
+            (greedy_pred, false)
+        } else {
+            let Some(chosen) = sample_logits_with_bias(
+                &logits,
+                None,
+                None,
+                &history,
+                sampling,
+                active_bias,
+                &mut rng,
+            ) else {
+                break;
+            };
+            (chosen, false)
+        };
+
+        let is_eos = stop_on_eos && (tok == eos || tokenizer.eos_id() == Some(tok));
+        generated.push(tok);
+        if track_history {
+            history.push(tok);
+        }
+        if !on_token(tok) || is_eos {
+            break;
+        }
+        if let Some(g) = guard.as_deref_mut() {
+            let piece_owned = tokenizer
+                .token_bytes(tok)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            if g.observe_token(tok, &piece_owned, is_forced_schema) == GuardAction::StopRepetition {
+                repetition_stopped = true;
+                break;
+            }
+        }
+        if schema_active
+            && let Some(aut) = automaton.as_deref()
+            && aut.is_accepting()
+            && matches!(
+                aut.accepted_bytes()
+                    .iter()
+                    .rev()
+                    .find(|b| !b.is_ascii_whitespace()),
+                Some(b'}' | b']')
+            )
+        {
+            break;
+        }
+    }
+
+    let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+    let gen_dec = generated.len().saturating_sub(1);
+    let decode_tps = if decode_ms > 0.0 && gen_dec > 0 {
+        (gen_dec as f64) / (decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let active_bpt = q.weights.active_bytes_per_token(&q.dims, &q.opts);
+    let effective_bw = decode_tps * (active_bpt as f64) / 1e9;
+    let (free_vram, total_vram) = q
+        .ctx
+        .mem_free_total()
+        .unwrap_or((0, q.weights.total_vram_bytes));
+    let stats = crate::qwen4::Qwen4RunStats {
+        prompt_tokens: prompt_ids.len(),
+        generated_tokens: generated.len(),
+        ttft_ms,
+        decode_ms,
+        decode_tps,
+        active_bytes_per_token: active_bpt,
+        effective_bw_gb_s: effective_bw,
+        vram_used_bytes: total_vram.saturating_sub(free_vram),
+        vram_total_bytes: total_vram,
+        device_name: q.ctx.info.name.clone(),
+        sm_count: q.ctx.info.sm_count,
+        measured_d2d_gb_s: q.measured_d2d_gb_s,
+        theoretical_bw_gb_s: q.ctx.info.theoretical_bw_gb_s(),
+        mean_accept_len: 1.0,
+        decode_rounds: acc_rounds.max(1),
+        true_round_ms: if acc_rounds > 0 {
+            decode_ms / (acc_rounds as f64)
+        } else {
+            0.0
+        },
+        profile: None,
+    };
+    let events = guard
+        .as_deref()
+        .map(|g| g.events().to_vec())
+        .unwrap_or_default();
+    Ok((
+        generated,
+        stats,
+        StreamGuardReport {
+            events,
+            repetition_stopped,
+        },
+    ))
 }
 
 struct SyntheticTensor {
@@ -788,11 +1350,18 @@ fn push_1d_tensor(
     });
 }
 
-fn generate_synthetic_tensors(cfg: &ModelConfig, seed: u64) -> Vec<SyntheticTensor> {
+fn generate_synthetic_tensors(
+    cfg: &ModelConfig,
+    seed: u64,
+    for_gguf: bool,
+) -> Vec<SyntheticTensor> {
     let h = cfg.hidden_size as u64;
     let v = cfg.vocab_size as u64;
-    let q_dim = (cfg.num_heads * cfg.head_dim) as u64;
-    let kv_dim = (cfg.num_kv_heads * cfg.head_dim) as u64;
+    let norm_bias = if !for_gguf && cfg.rms_norm_add_one {
+        0.0
+    } else {
+        1.0
+    };
     let mut list = Vec::new();
     let mut s = seed ^ 0x517C_C1B7_2722_0A95;
     let next_seed = |st: &mut u64| -> u64 {
@@ -817,11 +1386,15 @@ fn generate_synthetic_tensors(cfg: &ModelConfig, seed: u64) -> Vec<SyntheticTens
             h,
             next_seed(&mut s),
             0.05,
-            1.0,
+            norm_bias,
         );
 
         match kind {
             LayerKind::FullAttention | LayerKind::SlidingWindowAttention { .. } => {
+                let spec = cfg.layer_attn_spec(l);
+                let q_dim = (spec.num_heads * spec.head_dim) as u64;
+                let kv_dim = (spec.num_kv_heads * spec.head_dim) as u64;
+                let hd = spec.head_dim as u64;
                 push_2d_tensor(
                     &mut list,
                     format!("blk.{l}.attn_q.weight"),
@@ -838,14 +1411,16 @@ fn generate_synthetic_tensors(cfg: &ModelConfig, seed: u64) -> Vec<SyntheticTens
                     h,
                     next_seed(&mut s),
                 );
-                push_2d_tensor(
-                    &mut list,
-                    format!("blk.{l}.attn_v.weight"),
-                    format!("model.layers.{l}.self_attn.v_proj.weight"),
-                    kv_dim,
-                    h,
-                    next_seed(&mut s),
-                );
+                if !spec.k_eq_v {
+                    push_2d_tensor(
+                        &mut list,
+                        format!("blk.{l}.attn_v.weight"),
+                        format!("model.layers.{l}.self_attn.v_proj.weight"),
+                        kv_dim,
+                        h,
+                        next_seed(&mut s),
+                    );
+                }
                 push_2d_tensor(
                     &mut list,
                     format!("blk.{l}.attn_output.weight"),
@@ -854,6 +1429,57 @@ fn generate_synthetic_tensors(cfg: &ModelConfig, seed: u64) -> Vec<SyntheticTens
                     q_dim,
                     next_seed(&mut s),
                 );
+                if cfg.has_qkv_bias {
+                    push_1d_tensor(
+                        &mut list,
+                        format!("blk.{l}.attn_q.bias"),
+                        format!("model.layers.{l}.self_attn.q_proj.bias"),
+                        q_dim,
+                        next_seed(&mut s),
+                        0.02,
+                        0.0,
+                    );
+                    push_1d_tensor(
+                        &mut list,
+                        format!("blk.{l}.attn_k.bias"),
+                        format!("model.layers.{l}.self_attn.k_proj.bias"),
+                        kv_dim,
+                        next_seed(&mut s),
+                        0.02,
+                        0.0,
+                    );
+                    if !spec.k_eq_v {
+                        push_1d_tensor(
+                            &mut list,
+                            format!("blk.{l}.attn_v.bias"),
+                            format!("model.layers.{l}.self_attn.v_proj.bias"),
+                            kv_dim,
+                            next_seed(&mut s),
+                            0.02,
+                            0.0,
+                        );
+                    }
+                }
+                if cfg.has_qk_norm {
+                    push_1d_tensor(
+                        &mut list,
+                        format!("blk.{l}.attn_q_norm.weight"),
+                        format!("model.layers.{l}.self_attn.q_norm.weight"),
+                        hd,
+                        next_seed(&mut s),
+                        0.05,
+                        norm_bias,
+                    );
+                    push_1d_tensor(
+                        &mut list,
+                        format!("blk.{l}.attn_k_norm.weight"),
+                        format!("model.layers.{l}.self_attn.k_norm.weight"),
+                        hd,
+                        next_seed(&mut s),
+                        0.05,
+                        norm_bias,
+                    );
+                }
             }
             LayerKind::GatedDeltaNet {
                 qk_heads,
@@ -940,15 +1566,45 @@ fn generate_synthetic_tensors(cfg: &ModelConfig, seed: u64) -> Vec<SyntheticTens
             }
         }
 
-        push_1d_tensor(
-            &mut list,
-            format!("blk.{l}.ffn_norm.weight"),
-            format!("model.layers.{l}.post_attention_layernorm.weight"),
-            h,
-            next_seed(&mut s),
-            0.05,
-            1.0,
-        );
+        if cfg.has_post_attn_norm {
+            push_1d_tensor(
+                &mut list,
+                format!("blk.{l}.post_attention_norm.weight"),
+                format!("model.layers.{l}.post_attention_layernorm.weight"),
+                h,
+                next_seed(&mut s),
+                0.05,
+                norm_bias,
+            );
+            push_1d_tensor(
+                &mut list,
+                format!("blk.{l}.ffn_norm.weight"),
+                format!("model.layers.{l}.pre_feedforward_layernorm.weight"),
+                h,
+                next_seed(&mut s),
+                0.05,
+                norm_bias,
+            );
+            push_1d_tensor(
+                &mut list,
+                format!("blk.{l}.post_ffw_norm.weight"),
+                format!("model.layers.{l}.post_feedforward_layernorm.weight"),
+                h,
+                next_seed(&mut s),
+                0.05,
+                norm_bias,
+            );
+        } else {
+            push_1d_tensor(
+                &mut list,
+                format!("blk.{l}.ffn_norm.weight"),
+                format!("model.layers.{l}.post_attention_layernorm.weight"),
+                h,
+                next_seed(&mut s),
+                0.05,
+                norm_bias,
+            );
+        }
 
         if let Some(moe) = &cfg.moe {
             let ne = moe.num_experts as u64;
@@ -1058,16 +1714,18 @@ fn generate_synthetic_tensors(cfg: &ModelConfig, seed: u64) -> Vec<SyntheticTens
         h,
         next_seed(&mut s),
         0.05,
-        1.0,
+        norm_bias,
     );
-    push_2d_tensor(
-        &mut list,
-        "output.weight".into(),
-        "lm_head.weight".into(),
-        v,
-        h,
-        next_seed(&mut s),
-    );
+    if !cfg.tie_word_embeddings {
+        push_2d_tensor(
+            &mut list,
+            "output.weight".into(),
+            "lm_head.weight".into(),
+            v,
+            h,
+            next_seed(&mut s),
+        );
+    }
     list
 }
 
@@ -1078,8 +1736,6 @@ fn synthetic_gguf_kv(cfg: &ModelConfig) -> Vec<(String, GgufMetaValue)> {
         (format!("{arch}.embedding_length"), GgufMetaValue::U32(cfg.hidden_size)),
         (format!("{arch}.block_count"), GgufMetaValue::U32(cfg.num_layers)),
         (format!("{arch}.attention.head_count"), GgufMetaValue::U32(cfg.num_heads)),
-        (format!("{arch}.attention.head_count_kv"), GgufMetaValue::U32(cfg.num_kv_heads)),
-        (format!("{arch}.attention.key_length"), GgufMetaValue::U32(cfg.head_dim)),
         (format!("{arch}.feed_forward_length"), GgufMetaValue::U32(cfg.intermediate_size)),
         (format!("{arch}.vocab_size"), GgufMetaValue::U32(cfg.vocab_size)),
         (
@@ -1094,6 +1750,128 @@ fn synthetic_gguf_kv(cfg: &ModelConfig) -> Vec<(String, GgufMetaValue)> {
             GgufMetaValue::Bool(cfg.tie_word_embeddings),
         ),
     ];
+    if let Some(gkv) = cfg.num_global_kv_heads {
+        kv.push((format!("{arch}.attention.head_count_kv"), GgufMetaValue::U32(gkv)));
+        kv.push((
+            format!("{arch}.attention.head_count_kv_swa"),
+            GgufMetaValue::U32(cfg.num_kv_heads),
+        ));
+    } else {
+        kv.push((
+            format!("{arch}.attention.head_count_kv"),
+            GgufMetaValue::U32(cfg.num_kv_heads),
+        ));
+    }
+    if let Some(ghd) = cfg.global_head_dim {
+        kv.push((format!("{arch}.attention.key_length"), GgufMetaValue::U32(ghd)));
+        kv.push((
+            format!("{arch}.attention.key_length_swa"),
+            GgufMetaValue::U32(cfg.head_dim),
+        ));
+    } else {
+        kv.push((format!("{arch}.attention.key_length"), GgufMetaValue::U32(cfg.head_dim)));
+    }
+    if cfg.has_qkv_bias {
+        kv.push((format!("{arch}.attention.bias"), GgufMetaValue::Bool(true)));
+    }
+    if cfg.has_qk_norm {
+        kv.push((format!("{arch}.attention.qk_norm"), GgufMetaValue::Bool(true)));
+    }
+    if cfg.global_k_eq_v {
+        kv.push((format!("{arch}.attention.k_eq_v"), GgufMetaValue::Bool(true)));
+    }
+    if let Some(scalar) = cfg.query_pre_attn_scalar {
+        kv.push((
+            format!("{arch}.attention.scale"),
+            GgufMetaValue::F32(1.0 / scalar.sqrt()),
+        ));
+    }
+    if let Some(cap) = cfg.attn_logit_softcapping {
+        kv.push((format!("{arch}.attn_logit_softcapping"), GgufMetaValue::F32(cap)));
+    }
+    if let Some(cap) = cfg.final_logit_softcapping {
+        kv.push((format!("{arch}.final_logit_softcapping"), GgufMetaValue::F32(cap)));
+    }
+    if let Some(lt) = cfg.rope_local_theta {
+        kv.push((format!("{arch}.rope.freq_base_swa"), GgufMetaValue::F32(lt)));
+    }
+    if let Some(prf) = cfg.global_partial_rotary_factor {
+        let eff_hd = cfg.global_head_dim.unwrap_or(cfg.head_dim);
+        let rdim = ((eff_hd as f32 * prf).round() as u32).max(2);
+        kv.push((format!("{arch}.rope.dimension_count"), GgufMetaValue::U32(rdim)));
+    }
+    if let Some(win) = cfg.layer_kinds.iter().find_map(|k| match *k {
+        LayerKind::SlidingWindowAttention { window } => Some(window),
+        _ => None,
+    }) {
+        kv.push((format!("{arch}.attention.sliding_window"), GgufMetaValue::U32(win)));
+        if cfg.layer_kinds.len() > 1
+            && matches!(cfg.layer_kinds.last(), Some(LayerKind::FullAttention))
+            && cfg.layer_kinds[..cfg.layer_kinds.len() - 1]
+                .iter()
+                .all(|k| matches!(k, LayerKind::SlidingWindowAttention { .. }))
+        {
+            kv.push((
+                format!("{arch}.attention.sliding_window_pattern"),
+                GgufMetaValue::U32(cfg.num_layers),
+            ));
+        }
+    }
+    match cfg.rope_scaling {
+        athanor_ir::model::RopeScaling::Linear { factor } => {
+            kv.push((format!("{arch}.rope.scaling.type"), GgufMetaValue::String("linear".into())));
+            kv.push((format!("{arch}.rope.scaling.factor"), GgufMetaValue::F32(factor)));
+        }
+        athanor_ir::model::RopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        } => {
+            kv.push((format!("{arch}.rope.scaling.type"), GgufMetaValue::String("llama3".into())));
+            kv.push((format!("{arch}.rope.scaling.factor"), GgufMetaValue::F32(factor)));
+            kv.push((
+                format!("{arch}.rope.scaling.low_freq_factor"),
+                GgufMetaValue::F32(low_freq_factor),
+            ));
+            kv.push((
+                format!("{arch}.rope.scaling.high_freq_factor"),
+                GgufMetaValue::F32(high_freq_factor),
+            ));
+            kv.push((
+                format!("{arch}.rope.scaling.original_context_length"),
+                GgufMetaValue::U32(original_max_position_embeddings),
+            ));
+        }
+        athanor_ir::model::RopeScaling::Yarn {
+            factor,
+            beta_fast,
+            beta_slow,
+            original_max_position_embeddings,
+            mscale,
+            ..
+        } => {
+            kv.push((format!("{arch}.rope.scaling.type"), GgufMetaValue::String("yarn".into())));
+            kv.push((format!("{arch}.rope.scaling.factor"), GgufMetaValue::F32(factor)));
+            kv.push((format!("{arch}.rope.scaling.yarn_beta_fast"), GgufMetaValue::F32(beta_fast)));
+            kv.push((format!("{arch}.rope.scaling.yarn_beta_slow"), GgufMetaValue::F32(beta_slow)));
+            kv.push((
+                format!("{arch}.rope.scaling.yarn_log_multiplier"),
+                GgufMetaValue::F32(mscale),
+            ));
+            kv.push((
+                format!("{arch}.rope.scaling.original_context_length"),
+                GgufMetaValue::U32(original_max_position_embeddings),
+            ));
+        }
+        athanor_ir::model::RopeScaling::Proportional { .. } => {
+            kv.push((
+                format!("{arch}.rope.scaling.type"),
+                GgufMetaValue::String("proportional".into()),
+            ));
+        }
+        athanor_ir::model::RopeScaling::None => {}
+    }
     if let Some(bos) = cfg.bos_token_id {
         kv.push(("tokenizer.ggml.bos_token_id".into(), GgufMetaValue::U32(bos)));
     }
@@ -1135,7 +1913,7 @@ fn synthetic_gguf_kv(cfg: &ModelConfig) -> Vec<(String, GgufMetaValue)> {
 
 pub fn build_synthetic_gguf_bytes(cfg: &ModelConfig, seed: u64) -> Result<Vec<u8>, RuntimeError> {
     let kv = synthetic_gguf_kv(cfg);
-    let tensors = generate_synthetic_tensors(cfg, seed);
+    let tensors = generate_synthetic_tensors(cfg, seed, true);
     let alignment = DEFAULT_GGUF_ALIGNMENT;
     let mut buf = Vec::with_capacity(65_536);
 
@@ -1228,7 +2006,7 @@ pub fn write_synthetic_gguf(
         .iter()
         .map(|(k, v)| (k.as_str(), v.clone()))
         .collect();
-    let tensors = generate_synthetic_tensors(cfg, seed);
+    let tensors = generate_synthetic_tensors(cfg, seed, true);
     let raw_bytes: Vec<Vec<u8>> = tensors
         .iter()
         .map(|t| {
@@ -1277,6 +2055,103 @@ pub fn write_synthetic_safetensors_dir(
     cfg_obj.insert("max_position_embeddings".into(), json!(cfg.max_seq_len));
     cfg_obj.insert("tie_word_embeddings".into(), json!(cfg.tie_word_embeddings));
     cfg_obj.insert("layer_types".into(), json!(layer_types));
+    match cfg.activation {
+        athanor_ir::model::ActivationKind::SiLu => {}
+        athanor_ir::model::ActivationKind::GeLuTanh => {
+            cfg_obj.insert("hidden_activation".into(), json!("gelu_pytorch_tanh"));
+        }
+        athanor_ir::model::ActivationKind::GeLu => {
+            cfg_obj.insert("hidden_activation".into(), json!("gelu"));
+        }
+    }
+    if cfg.has_qkv_bias {
+        cfg_obj.insert("attention_bias".into(), json!(true));
+    }
+    if cfg.has_qk_norm {
+        cfg_obj.insert("qk_norm".into(), json!(true));
+    }
+    if let Some(s) = cfg.query_pre_attn_scalar {
+        cfg_obj.insert("query_pre_attn_scalar".into(), json!(s));
+    }
+    if let Some(c) = cfg.attn_logit_softcapping {
+        cfg_obj.insert("attn_logit_softcapping".into(), json!(c));
+    }
+    if let Some(c) = cfg.final_logit_softcapping {
+        cfg_obj.insert("final_logit_softcapping".into(), json!(c));
+    }
+    if let Some(lt) = cfg.rope_local_theta {
+        cfg_obj.insert("rope_local_base_freq".into(), json!(lt));
+    }
+    if let Some(ghd) = cfg.global_head_dim {
+        cfg_obj.insert("global_head_dim".into(), json!(ghd));
+    }
+    if let Some(gkv) = cfg.num_global_kv_heads {
+        cfg_obj.insert("num_global_key_value_heads".into(), json!(gkv));
+    }
+    if cfg.global_k_eq_v {
+        cfg_obj.insert("attention_k_eq_v".into(), json!(true));
+    }
+    if let Some(prf) = cfg.global_partial_rotary_factor {
+        cfg_obj.insert("partial_rotary_factor".into(), json!(prf));
+    }
+    if let Some(win) = cfg.layer_kinds.iter().find_map(|k| match *k {
+        LayerKind::SlidingWindowAttention { window } => Some(window),
+        _ => None,
+    }) {
+        cfg_obj.insert("sliding_window".into(), json!(win));
+    }
+    match cfg.rope_scaling {
+        athanor_ir::model::RopeScaling::Proportional {
+            partial_rotary_factor,
+        } => {
+            cfg_obj.insert(
+                "rope_scaling".into(),
+                json!({ "rope_type": "proportional", "partial_rotary_factor": partial_rotary_factor }),
+            );
+        }
+        athanor_ir::model::RopeScaling::Linear { factor } => {
+            cfg_obj.insert("rope_scaling".into(), json!({ "rope_type": "linear", "factor": factor }));
+        }
+        athanor_ir::model::RopeScaling::Llama3 {
+            factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_max_position_embeddings,
+        } => {
+            cfg_obj.insert(
+                "rope_scaling".into(),
+                json!({
+                    "rope_type": "llama3",
+                    "factor": factor,
+                    "low_freq_factor": low_freq_factor,
+                    "high_freq_factor": high_freq_factor,
+                    "original_max_position_embeddings": original_max_position_embeddings
+                }),
+            );
+        }
+        athanor_ir::model::RopeScaling::Yarn {
+            factor,
+            beta_fast,
+            beta_slow,
+            original_max_position_embeddings,
+            mscale,
+            mscale_all_dim,
+        } => {
+            cfg_obj.insert(
+                "rope_scaling".into(),
+                json!({
+                    "rope_type": "yarn",
+                    "factor": factor,
+                    "beta_fast": beta_fast,
+                    "beta_slow": beta_slow,
+                    "original_max_position_embeddings": original_max_position_embeddings,
+                    "mscale": mscale,
+                    "mscale_all_dim": mscale_all_dim
+                }),
+            );
+        }
+        athanor_ir::model::RopeScaling::None => {}
+    }
     if let Some(bos) = cfg.bos_token_id {
         cfg_obj.insert("bos_token_id".into(), json!(bos));
     }
@@ -1303,7 +2178,7 @@ pub fn write_synthetic_safetensors_dir(
         serde_json::to_string_pretty(&Value::Object(cfg_obj))?,
     )?;
 
-    let tensors = generate_synthetic_tensors(cfg, seed);
+    let tensors = generate_synthetic_tensors(cfg, seed, false);
     let raw_bytes: Vec<Vec<u8>> = tensors
         .iter()
         .map(|t| {

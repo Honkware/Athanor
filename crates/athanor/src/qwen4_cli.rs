@@ -154,6 +154,28 @@ pub struct Qwen4CliArgs {
     pub top_p: f32,
     #[arg(long, default_value_t = 1.0)]
     pub repetition_penalty: f32,
+    #[arg(long)]
+    pub presence_penalty: Option<f32>,
+    #[arg(long)]
+    pub frequency_penalty: Option<f32>,
+    #[arg(long)]
+    pub min_p: Option<f32>,
+    #[arg(long)]
+    pub dry_multiplier: Option<f32>,
+    #[arg(long)]
+    pub dry_base: Option<f32>,
+    #[arg(long)]
+    pub dry_allowed_length: Option<usize>,
+    #[arg(long)]
+    pub dry_count_multiplier: Option<f32>,
+    #[arg(long)]
+    pub dry_count_base: Option<f32>,
+    #[arg(long)]
+    pub dry_count_allowed: Option<usize>,
+    #[arg(long)]
+    pub dry_count_min_match: Option<usize>,
+    #[arg(long)]
+    pub dry_penalty_last_n: Option<usize>,
     #[arg(long, default_value_t = 0x4154_484E_4F52_0001)]
     pub seed: u64,
 }
@@ -173,6 +195,7 @@ impl Qwen4CliArgs {
             use_graphs: !self.no_graphs,
             use_pdl: !self.no_pdl,
             spec_mode: self.spec.into(),
+            dflash_dir: None,
             dflash_block_size: self.dflash_block_size.max(2),
             dflash_tap_scale: self.dflash_tap_scale,
             ple_host: !self.ple_gpu,
@@ -185,14 +208,57 @@ impl Qwen4CliArgs {
         }
     }
 
-    pub fn to_sampling_params(&self, temperature: f32) -> Qwen4SamplingParams {
-        Qwen4SamplingParams {
-            temperature,
-            top_k: self.top_k,
-            top_p: self.top_p,
-            repetition_penalty: self.repetition_penalty,
-            seed: self.seed,
+    fn apply_sampling_overrides(&self, base: &mut Qwen4SamplingParams, temperature: f32) {
+        base.temperature = temperature;
+        base.top_k = self.top_k;
+        base.top_p = self.top_p;
+        base.repetition_penalty = self.repetition_penalty;
+        base.seed = self.seed;
+        if let Some(v) = self.presence_penalty {
+            base.presence_penalty = v;
         }
+        if let Some(v) = self.frequency_penalty {
+            base.frequency_penalty = v;
+        }
+        if let Some(v) = self.min_p {
+            base.min_p = v;
+        }
+        if let Some(v) = self.dry_multiplier {
+            base.dry_multiplier = v;
+        }
+        if let Some(v) = self.dry_base {
+            base.dry_base = v;
+        }
+        if let Some(v) = self.dry_allowed_length {
+            base.dry_allowed_length = v;
+        }
+        if let Some(v) = self.dry_count_multiplier {
+            base.dry_count_multiplier = v;
+        }
+        if let Some(v) = self.dry_count_base {
+            base.dry_count_base = v;
+        }
+        if let Some(v) = self.dry_count_allowed {
+            base.dry_count_allowed = v;
+        }
+        if let Some(v) = self.dry_count_min_match {
+            base.dry_count_min_match = v;
+        }
+        if let Some(v) = self.dry_penalty_last_n {
+            base.dry_penalty_last_n = v;
+        }
+    }
+
+    pub fn to_sampling_params(&self, temperature: f32) -> Qwen4SamplingParams {
+        let mut p = Qwen4SamplingParams::default();
+        self.apply_sampling_overrides(&mut p, temperature);
+        p
+    }
+
+    pub fn to_interactive_sampling_params(&self, temperature: f32) -> Qwen4SamplingParams {
+        let mut p = Qwen4SamplingParams::interactive_default();
+        self.apply_sampling_overrides(&mut p, temperature);
+        p
     }
 }
 
@@ -266,7 +332,31 @@ pub fn run_qwen4(
     schema_arg: Option<&str>,
     qwen4: &Qwen4CliArgs,
 ) -> Result<()> {
-    let mut engine = Qwen4Engine::open(model_path, qwen4.to_options())
+    run_qwen4_with_dflash(
+        model_path,
+        prompt,
+        max_tokens,
+        temperature,
+        schema_arg,
+        qwen4,
+        None,
+    )
+}
+
+pub fn run_qwen4_with_dflash(
+    model_path: &Path,
+    prompt: &str,
+    max_tokens: u32,
+    temperature: f32,
+    schema_arg: Option<&str>,
+    qwen4: &Qwen4CliArgs,
+    dflash_dir: Option<&Path>,
+) -> Result<()> {
+    let mut opts = qwen4.to_options();
+    if let Some(dir) = dflash_dir {
+        opts.dflash_dir = Some(dir.to_path_buf());
+    }
+    let mut engine = Qwen4Engine::open(model_path, opts)
         .with_context(|| format!("open Qwen4 engine from {}", model_path.display()))?;
     let eos_id = engine.dims().eos_token_id;
     let eos_ids = engine.config().eos_token_ids.clone();
@@ -285,7 +375,7 @@ pub fn run_qwen4(
     };
 
     let prompt_ids = encode_qwen4_prompt(&engine, prompt);
-    let sampling = qwen4.to_sampling_params(temperature);
+    let sampling = qwen4.to_interactive_sampling_params(temperature);
     let mut utf8 = Utf8ChunkDecoder::default();
     let mut schema_buf = automaton.as_ref().map(|_| String::new());
     let mut out = std::io::stdout().lock();
@@ -364,9 +454,24 @@ pub fn bench_qwen4(
     out_csv: Option<&Path>,
     qwen4: &Qwen4CliArgs,
 ) -> Result<()> {
+    bench_qwen4_with_dflash(model_path, reps, out_json, out_csv, qwen4, None)
+}
+
+pub fn bench_qwen4_with_dflash(
+    model_path: &Path,
+    reps: usize,
+    out_json: Option<&Path>,
+    out_csv: Option<&Path>,
+    qwen4: &Qwen4CliArgs,
+    dflash_dir: Option<&Path>,
+) -> Result<()> {
     let reps = reps.max(1);
     let t_open = std::time::Instant::now();
-    let mut engine = Qwen4Engine::open(model_path, qwen4.to_options())
+    let mut opts = qwen4.to_options();
+    if let Some(dir) = dflash_dir {
+        opts.dflash_dir = Some(dir.to_path_buf());
+    }
+    let mut engine = Qwen4Engine::open(model_path, opts)
         .with_context(|| format!("open Qwen4 engine from {}", model_path.display()))?;
     let cold_start_ms = t_open.elapsed().as_secs_f64() * 1000.0;
 
@@ -492,7 +597,18 @@ pub fn bench_qwen4(
 }
 
 pub fn parity_qwen4(model_path: &Path, qwen4: &Qwen4CliArgs) -> Result<()> {
+    parity_qwen4_with_dflash(model_path, qwen4, None)
+}
+
+pub fn parity_qwen4_with_dflash(
+    model_path: &Path,
+    qwen4: &Qwen4CliArgs,
+    dflash_dir: Option<&Path>,
+) -> Result<()> {
     let mut base_opts = qwen4.to_options();
+    if let Some(dir) = dflash_dir {
+        base_opts.dflash_dir = Some(dir.to_path_buf());
+    }
     base_opts.use_graphs = false;
     base_opts.use_pdl = false;
     base_opts.lm_head_mode = LmHeadMode::Full;

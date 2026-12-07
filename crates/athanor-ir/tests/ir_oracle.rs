@@ -1,11 +1,14 @@
 use athanor_ir::arena::{ARENA_ALIGN, LayoutBuilder};
-use athanor_ir::model::{ArchitectureKind, DType, LayerKind, ModelConfig};
+use athanor_ir::model::{
+    ActivationKind, ArchitectureKind, DType, GgufMetaValue, LayerKind, ModelConfig, RopeScaling,
+};
 use athanor_ir::plan::{BatchLadder, ContextBucket, build_decode_plan};
 use athanor_ir::quant::{PrecisionClass, WeightFormat, classify_tensor_name};
 use athanor_ir::vram::{
     CardClass, HardwareProbe, LayerTopology, LinuxSysfsProbe, MoeResidencyMode,
     SyntheticHardwareProbe, TopologyPlan, plan_vram,
 };
+use std::collections::HashMap;
 
 #[test]
 fn oracle_arena_alignment_determinism() {
@@ -221,4 +224,232 @@ fn oracle_qwen4_hf_config_and_vram_fit() {
     assert_eq!(plan.weight_format, WeightFormat::Nvfp4Sm120Swizzled);
     assert_eq!(plan.moe_residency, MoeResidencyMode::AllVram);
     assert!(plan.max_kv_tokens >= 16_384);
+}
+
+#[test]
+fn oracle_hf_llama3_mistral_qwen2_qwen3_parsing() {
+    let llama3_json = r#"{
+        "model_type": "llama",
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "vocab_size": 128256,
+        "rope_theta": 500000.0,
+        "rope_scaling": {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "low_freq_factor": 1.0,
+            "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 8192
+        }
+    }"#;
+    let l3 = ModelConfig::from_hf_config_json(llama3_json).unwrap();
+    assert_eq!(l3.activation, ActivationKind::SiLu);
+    assert!(!l3.has_qkv_bias);
+    assert!(!l3.has_qk_norm);
+    assert!(matches!(
+        l3.rope_scaling,
+        RopeScaling::Llama3 {
+            factor,
+            original_max_position_embeddings: 8192,
+            ..
+        } if (factor - 8.0).abs() < 1e-6
+    ));
+    let l3_inv = l3.compute_rope_inv_freq(0);
+    assert_eq!(l3_inv.len(), 64);
+    assert!(l3_inv[0] > l3_inv[63]);
+
+    let mistral_json = r#"{
+        "model_type": "mistral",
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "vocab_size": 32000,
+        "sliding_window": 4096
+    }"#;
+    let mis = ModelConfig::from_hf_config_json(mistral_json).unwrap();
+    assert!(
+        mis.layer_kinds
+            .iter()
+            .all(|k| matches!(k, LayerKind::SlidingWindowAttention { window: 4096 }))
+    );
+
+    let qwen2_json = r#"{
+        "model_type": "qwen2",
+        "hidden_size": 3584,
+        "intermediate_size": 18944,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 28,
+        "num_key_value_heads": 4,
+        "vocab_size": 152064
+    }"#;
+    let q2 = ModelConfig::from_hf_config_json(qwen2_json).unwrap();
+    assert!(q2.has_qkv_bias);
+    assert!(!q2.has_qk_norm);
+
+    let qwen3_json = r#"{
+        "model_type": "qwen3",
+        "hidden_size": 2048,
+        "intermediate_size": 6144,
+        "num_hidden_layers": 28,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "vocab_size": 151936
+    }"#;
+    let q3 = ModelConfig::from_hf_config_json(qwen3_json).unwrap();
+    assert!(!q3.has_qkv_bias);
+    assert!(q3.has_qk_norm);
+}
+
+#[test]
+fn oracle_hf_and_gguf_gemma2_gemma3_gemma4_and_proportional_rope() {
+    let gemma2_json = r#"{
+        "model_type": "gemma2",
+        "hidden_size": 2304,
+        "intermediate_size": 9216,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "vocab_size": 256000,
+        "sliding_window": 4096,
+        "query_pre_attn_scalar": 256,
+        "attn_logit_softcapping": 50.0,
+        "final_logit_softcapping": 30.0
+    }"#;
+    let g2 = ModelConfig::from_hf_config_json(gemma2_json).unwrap();
+    assert!(g2.rms_norm_add_one);
+    assert!(g2.has_post_attn_norm);
+    assert!(g2.has_post_ffn_norm);
+    assert_eq!(g2.activation, ActivationKind::GeLuTanh);
+    assert_eq!(g2.attn_logit_softcapping, Some(50.0));
+    assert_eq!(g2.final_logit_softcapping, Some(30.0));
+    assert!((g2.attn_scale(0) - 1.0 / 16.0).abs() < 1e-6);
+    assert!(matches!(
+        g2.layer_kinds[0],
+        LayerKind::SlidingWindowAttention { window: 4096 }
+    ));
+    assert!(matches!(g2.layer_kinds[1], LayerKind::FullAttention));
+
+    let gemma4_json = r#"{
+        "model_type": "gemma4",
+        "tie_word_embeddings": true,
+        "text_config": {
+            "model_type": "gemma4_text",
+            "hidden_size": 2816,
+            "intermediate_size": 2112,
+            "num_hidden_layers": 6,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 8,
+            "num_global_key_value_heads": 2,
+            "head_dim": 256,
+            "global_head_dim": 512,
+            "attention_k_eq_v": true,
+            "vocab_size": 262144,
+            "sliding_window": 1024,
+            "num_experts": 128,
+            "top_k_experts": 8,
+            "moe_intermediate_size": 704,
+            "final_logit_softcapping": 30.0,
+            "layer_types": [
+                "sliding_attention", "sliding_attention", "sliding_attention",
+                "sliding_attention", "sliding_attention", "full_attention"
+            ],
+            "rope_parameters": {
+                "sliding_attention": { "rope_theta": 10000.0 },
+                "full_attention": {
+                    "rope_theta": 1000000.0,
+                    "rope_type": "proportional",
+                    "partial_rotary_factor": 0.25
+                }
+            }
+        }
+    }"#;
+    let g4 = ModelConfig::from_hf_config_json(gemma4_json).unwrap();
+    assert!(!g4.rms_norm_add_one);
+    assert!(g4.has_post_attn_norm);
+    assert!(g4.has_post_ffn_norm);
+    assert!(g4.has_qk_norm);
+    assert!(g4.has_v_norm);
+    assert!(g4.global_k_eq_v);
+    assert_eq!(g4.attn_logit_softcapping, None);
+    assert_eq!(g4.final_logit_softcapping, Some(30.0));
+    assert!((g4.attn_scale(0) - 1.0).abs() < 1e-6);
+    assert!((g4.attn_scale(5) - 1.0).abs() < 1e-6);
+    assert_eq!(g4.moe.as_ref().unwrap().num_experts_per_tok, 8);
+
+    let local_spec = g4.layer_attn_spec(0);
+    assert_eq!(local_spec.num_kv_heads, 8);
+    assert_eq!(local_spec.head_dim, 256);
+    assert!(!local_spec.k_eq_v);
+    assert_eq!(local_spec.rope_theta, 10_000.0);
+
+    let global_spec = g4.layer_attn_spec(5);
+    assert_eq!(global_spec.num_kv_heads, 2);
+    assert_eq!(global_spec.head_dim, 512);
+    assert!(global_spec.k_eq_v);
+    assert!(global_spec.proportional_rope);
+    assert_eq!(global_spec.rope_theta, 1_000_000.0);
+
+    let g4_global_inv = g4.compute_rope_inv_freq(5);
+    assert_eq!(g4_global_inv.len(), 256);
+    // Proportional RoPE: denominator is full head_dim=512, only first 64 pairs rotate.
+    assert!((g4_global_inv[0] - 1.0).abs() < 1e-6);
+    let expected_pair1 = 1.0 / 1_000_000.0_f32.powf(2.0 / 512.0);
+    assert!((g4_global_inv[1] - expected_pair1).abs() < 1e-6);
+    assert_eq!(g4_global_inv[64], 0.0);
+    assert_eq!(g4_global_inv[255], 0.0);
+
+    let mut kv = HashMap::new();
+    kv.insert("general.architecture".into(), GgufMetaValue::String("gemma4".into()));
+    kv.insert("gemma4.embedding_length".into(), GgufMetaValue::U32(2816));
+    kv.insert("gemma4.block_count".into(), GgufMetaValue::U32(6));
+    kv.insert("gemma4.attention.head_count".into(), GgufMetaValue::U32(16));
+    kv.insert("gemma4.attention.head_count_kv".into(), GgufMetaValue::U32(2));
+    kv.insert("gemma4.attention.head_count_kv_swa".into(), GgufMetaValue::U32(8));
+    kv.insert("gemma4.attention.key_length".into(), GgufMetaValue::U32(512));
+    kv.insert("gemma4.attention.key_length_swa".into(), GgufMetaValue::U32(256));
+    kv.insert("gemma4.attention.sliding_window".into(), GgufMetaValue::U32(1024));
+    kv.insert("gemma4.attention.sliding_window_pattern".into(), GgufMetaValue::U32(6));
+    kv.insert("gemma4.attention.k_eq_v".into(), GgufMetaValue::Bool(true));
+    kv.insert("gemma4.rope.freq_base".into(), GgufMetaValue::F32(1_000_000.0));
+    kv.insert("gemma4.rope.dimension_count".into(), GgufMetaValue::U32(128));
+    kv.insert("gemma4.final_logit_softcapping".into(), GgufMetaValue::F32(30.0));
+    kv.insert("gemma4.vocab_size".into(), GgufMetaValue::U32(262144));
+    let g4_gguf = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert!(!g4_gguf.rms_norm_add_one);
+    assert!(g4_gguf.has_v_norm);
+    assert_eq!(g4_gguf.layer_attn_spec(0).head_dim, 256);
+    assert_eq!(g4_gguf.layer_attn_spec(5).head_dim, 512);
+    assert_eq!(g4_gguf.layer_attn_spec(5).num_kv_heads, 2);
+    assert!(g4_gguf.layer_attn_spec(5).proportional_rope);
+    assert!((g4_gguf.compute_rope_inv_freq(5)[1] - expected_pair1).abs() < 1e-6);
+
+    let hw_5090 = SyntheticHardwareProbe::with_single_card(32, 64, (12, 0))
+        .probe()
+        .unwrap();
+    let plan = plan_vram(&g4, &hw_5090, None).unwrap();
+    assert!(plan.max_kv_tokens > 0);
+}
+
+#[test]
+fn oracle_yarn_and_linear_rope_scaling() {
+    let mut cfg = ModelConfig::tiny_dense();
+    cfg.rope_scaling = RopeScaling::Yarn {
+        factor: 4.0,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        original_max_position_embeddings: 32_768,
+        mscale: 1.0,
+        mscale_all_dim: 0.0,
+    };
+    assert!(cfg.yarn_attention_factor(0) > 1.0);
+    let inv = cfg.compute_rope_inv_freq(0);
+    assert_eq!(inv.len(), 8);
+    assert!(inv.iter().all(|v| v.is_finite() && *v > 0.0));
 }

@@ -999,6 +999,93 @@ impl PtxKernel {
         res
     }
 
+    pub fn tanh_f32(&mut self, x: PtxReg) -> PtxReg {
+        let x2 = self.reg(PtxType::F32);
+        let clamped = self.reg(PtxType::F32);
+        let res = self.reg(PtxType::F32);
+        self.emit(format!("mul.f32 {x2}, {x}, 0f40000000;")); // 2.0 * x
+        self.emit(format!("min.f32 {clamped}, {x2}, 0f41a00000;")); // min(..., 20.0)
+        self.emit(format!("max.f32 {clamped}, {clamped}, 0fc1a00000;")); // max(..., -20.0)
+        let sig = self.sigmoid_f32(clamped);
+        self.emit(format!("fma.rn.f32 {res}, {sig}, 0f40000000, 0fbf800000;")); // 2*sig - 1
+        res
+    }
+
+    pub fn gelu_tanh_f32(&mut self, x: PtxReg) -> PtxReg {
+        let x2 = self.reg(PtxType::F32);
+        let x3 = self.reg(PtxType::F32);
+        let poly = self.reg(PtxType::F32);
+        let inner = self.reg(PtxType::F32);
+        let one_t = self.reg(PtxType::F32);
+        let half_x = self.reg(PtxType::F32);
+        let res = self.reg(PtxType::F32);
+        let c_cubic = format!("0f{:08x}", 0.044715_f32.to_bits());
+        let c_k = format!("0f{:08x}", 0.79788456_f32.to_bits());
+        self.emit(format!("mul.f32 {x2}, {x}, {x};"));
+        self.emit(format!("mul.f32 {x3}, {x2}, {x};"));
+        self.emit(format!("fma.rn.f32 {poly}, {x3}, {c_cubic}, {x};"));
+        self.emit(format!("mul.f32 {inner}, {poly}, {c_k};"));
+        let th = self.tanh_f32(inner);
+        self.emit(format!("add.f32 {one_t}, 0f3f800000, {th};"));
+        self.emit(format!("mul.f32 {half_x}, {x}, 0f3f000000;"));
+        self.emit(format!("mul.f32 {res}, {half_x}, {one_t};"));
+        res
+    }
+
+    pub fn gelu_exact_f32(&mut self, x: PtxReg) -> PtxReg {
+        let z = self.reg(PtxType::F32);
+        let az = self.reg(PtxType::F32);
+        let denom = self.reg(PtxType::F32);
+        let t = self.reg(PtxType::F32);
+        let p = self.reg(PtxType::F32);
+        let z2 = self.reg(PtxType::F32);
+        let nz2 = self.reg(PtxType::F32);
+        let erf_abs = self.reg(PtxType::F32);
+        let neg_erf = self.reg(PtxType::F32);
+        let erf = self.reg(PtxType::F32);
+        let p_neg = self.reg(PtxType::Pred);
+        let one_erf = self.reg(PtxType::F32);
+        let half_x = self.reg(PtxType::F32);
+        let res = self.reg(PtxType::F32);
+        let inv_s2 = format!("0f{:08x}", std::f32::consts::FRAC_1_SQRT_2.to_bits());
+        let c_p = format!("0f{:08x}", 0.3275911_f32.to_bits());
+        let a5 = format!("0f{:08x}", 1.0614054_f32.to_bits());
+        let a4 = format!("0f{:08x}", (-1.453152_f32).to_bits());
+        let a3 = format!("0f{:08x}", 1.4214137_f32.to_bits());
+        let a2 = format!("0f{:08x}", (-0.28449674_f32).to_bits());
+        let a1 = format!("0f{:08x}", 0.2548296_f32.to_bits());
+        self.emit(format!("mul.f32 {z}, {x}, {inv_s2};"));
+        self.emit(format!("abs.f32 {az}, {z};"));
+        self.emit(format!("fma.rn.f32 {denom}, {az}, {c_p}, 0f3f800000;"));
+        self.emit(format!("div.rn.f32 {t}, 0f3f800000, {denom};"));
+        self.emit(format!("fma.rn.f32 {p}, {t}, {a5}, {a4};"));
+        self.emit(format!("fma.rn.f32 {p}, {p}, {t}, {a3};"));
+        self.emit(format!("fma.rn.f32 {p}, {p}, {t}, {a2};"));
+        self.emit(format!("fma.rn.f32 {p}, {p}, {t}, {a1};"));
+        self.emit(format!("mul.f32 {p}, {p}, {t};"));
+        self.emit(format!("mul.f32 {z2}, {az}, {az};"));
+        self.emit(format!("neg.f32 {nz2}, {z2};"));
+        let ez = self.exp_f32(nz2);
+        let prod = self.reg(PtxType::F32);
+        self.emit(format!("mul.f32 {prod}, {p}, {ez};"));
+        self.emit(format!("sub.f32 {erf_abs}, 0f3f800000, {prod};"));
+        self.emit(format!("neg.f32 {neg_erf}, {erf_abs};"));
+        self.emit(format!("setp.lt.f32 {p_neg}, {z}, 0f00000000;"));
+        self.emit(format!("selp.f32 {erf}, {neg_erf}, {erf_abs}, {p_neg};"));
+        self.emit(format!("add.f32 {one_erf}, 0f3f800000, {erf};"));
+        self.emit(format!("mul.f32 {half_x}, {x}, 0f3f000000;"));
+        self.emit(format!("mul.f32 {res}, {half_x}, {one_erf};"));
+        res
+    }
+
+    pub fn sin_cos_f32(&mut self, angle: PtxReg) -> (PtxReg, PtxReg) {
+        let s = self.reg(PtxType::F32);
+        let c = self.reg(PtxType::F32);
+        self.emit(format!("sin.approx.ftz.f32 {s}, {angle};"));
+        self.emit(format!("cos.approx.ftz.f32 {c}, {angle};"));
+        (s, c)
+    }
+
     /// In-place length-16 orthonormal Walsh-Hadamard transform (scaled by 0.25 = 1/sqrt(16)).
     pub fn hadamard16_f32(&mut self, v: &mut [PtxReg; 16]) {
         for stride in [1usize, 2, 4, 8] {

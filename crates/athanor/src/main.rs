@@ -1,28 +1,38 @@
 use anyhow::Result;
 use athanor::commands::{
-    CliBackend, bench_cmd, doctor_cmd, kernel_check_cmd, parity_cmd, probe_hardware, run_once,
+    CliBackend, CliModelOptions, CliUnifiedQuant, bench_cmd, cache_list_cmd, cache_rm_cmd,
+    chat_cmd, doctor_cmd, kernel_check_cmd, parity_cmd, probe_hardware, pull_cmd, run_once,
     tune_cmd,
 };
 use athanor::config::{ServeOverrides, load_and_resolve_config};
 use athanor::lifecycle::{LiveModelLoader, ModelSupervisor, ModelTarget};
-use athanor::pull::{PullOptions, pull_hf_files, validate_rel_path};
+use athanor::pull::ResolveHfOptions;
 use athanor::qwen4_cli::Qwen4CliArgs;
 use athanor::server::{AppState, ServerConfig, serve_listener};
 use athanor_ir::model::ArchitectureKind;
+use athanor_runtime::{BackendPreference, UnifiedOptions};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 #[derive(Parser)]
 #[command(name = "athanor", version, about = "Athanor local LLM inference engine")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    Rm {
+        target: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -38,9 +48,58 @@ enum Command {
         #[arg(long)]
         schema: Option<String>,
         #[arg(long)]
+        draft: Option<String>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        strict_vram: bool,
+        #[arg(long)]
+        no_loop_guard: bool,
+        #[arg(long)]
+        thinking_budget: Option<usize>,
+        #[arg(long)]
         synthetic: bool,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
+        #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
+        quant: CliUnifiedQuant,
+        #[arg(long, default_value_t = 4)]
+        max_slots: usize,
+        #[command(flatten)]
+        qwen4: Qwen4CliArgs,
+    },
+    Chat {
+        model: String,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long, default_value_t = 512)]
+        max_tokens: u32,
+        #[arg(long, default_value_t = 0.6)]
+        temperature: f32,
+        #[arg(long)]
+        no_thinking: bool,
+        #[arg(long)]
+        draft: Option<String>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        strict_vram: bool,
+        #[arg(long)]
+        no_loop_guard: bool,
+        #[arg(long)]
+        thinking_budget: Option<usize>,
+        #[arg(long)]
+        synthetic: bool,
+        #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
+        backend: CliBackend,
+        #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
+        quant: CliUnifiedQuant,
+        #[arg(long, default_value_t = 4)]
+        max_slots: usize,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
     },
@@ -55,22 +114,58 @@ enum Command {
         #[arg(long, env = "ATHANOR_CONFIG")]
         config: Option<PathBuf>,
         #[arg(long)]
+        draft: Option<String>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        refresh: bool,
+        #[arg(long)]
+        strict_vram: bool,
+        #[arg(long)]
+        no_loop_guard: bool,
+        #[arg(long)]
+        thinking_budget: Option<usize>,
+        #[arg(long, env = "ATHANOR_API_KEY")]
+        api_key: Option<String>,
+        #[arg(long)]
+        cors: bool,
+        #[arg(long = "cors-origin")]
+        cors_origin: Vec<String>,
+        #[arg(long)]
         synthetic: bool,
+        #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
+        quant: CliUnifiedQuant,
+        #[arg(long, default_value_t = 4)]
+        max_slots: usize,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
     },
     Pull {
-        repo_id: String,
-        #[arg(long, default_value = "main")]
-        revision: String,
+        spec: String,
+        #[arg(long)]
+        revision: Option<String>,
         #[arg(long = "file")]
         files: Vec<String>,
         #[arg(long)]
         out_dir: Option<PathBuf>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        refresh: bool,
+    },
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommand,
     },
     Bench {
         #[arg(long)]
-        model: Option<PathBuf>,
+        model: Option<String>,
+        #[arg(long)]
+        draft: Option<String>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        refresh: bool,
         #[arg(long)]
         synthetic: bool,
         #[arg(long, default_value_t = 3)]
@@ -83,12 +178,22 @@ enum Command {
         trace_dir: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = CliBackend::Auto)]
         backend: CliBackend,
+        #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
+        quant: CliUnifiedQuant,
+        #[arg(long, default_value_t = 4)]
+        max_slots: usize,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
     },
     Parity {
         #[arg(long)]
-        model: Option<PathBuf>,
+        model: Option<String>,
+        #[arg(long)]
+        draft: Option<String>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        refresh: bool,
         #[arg(long)]
         synthetic: bool,
         #[arg(long)]
@@ -101,6 +206,10 @@ enum Command {
         backend: CliBackend,
         #[arg(long)]
         compare_cpu_gpu: bool,
+        #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
+        quant: CliUnifiedQuant,
+        #[arg(long, default_value_t = 4)]
+        max_slots: usize,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
     },
@@ -133,8 +242,16 @@ async fn main() -> Result<()> {
             max_tokens,
             temperature,
             schema,
+            draft,
+            offline,
+            refresh,
+            strict_vram,
+            no_loop_guard,
+            thinking_budget,
             synthetic,
             backend,
+            quant,
+            max_slots,
             qwen4,
         } => run_once(
             &model,
@@ -144,7 +261,54 @@ async fn main() -> Result<()> {
             schema.as_deref(),
             synthetic,
             backend,
+            quant,
+            max_slots,
             &qwen4,
+            &CliModelOptions {
+                draft,
+                offline,
+                refresh,
+                strict_vram,
+                no_loop_guard,
+                thinking_budget,
+            },
+        ),
+        Command::Chat {
+            model,
+            system,
+            max_tokens,
+            temperature,
+            no_thinking,
+            draft,
+            offline,
+            refresh,
+            strict_vram,
+            no_loop_guard,
+            thinking_budget,
+            synthetic,
+            backend,
+            quant,
+            max_slots,
+            qwen4,
+        } => chat_cmd(
+            &model,
+            system,
+            max_tokens,
+            temperature,
+            !no_thinking,
+            synthetic,
+            backend,
+            quant,
+            max_slots,
+            &qwen4,
+            &CliModelOptions {
+                draft,
+                offline,
+                refresh,
+                strict_vram,
+                no_loop_guard,
+                thinking_budget,
+            },
         ),
         Command::Serve {
             model,
@@ -152,7 +316,18 @@ async fn main() -> Result<()> {
             port,
             idle_unload_sec,
             config,
+            draft,
+            offline,
+            refresh,
+            strict_vram,
+            no_loop_guard,
+            thinking_budget,
+            api_key,
+            cors,
+            cors_origin,
             synthetic,
+            quant,
+            max_slots,
             qwen4,
         } => {
             let hw = probe_hardware(synthetic);
@@ -162,11 +337,43 @@ async fn main() -> Result<()> {
                 port,
                 idle_unload_sec,
                 synthetic: synthetic.then_some(true),
+                draft,
+                offline: offline.then_some(true),
+                refresh: refresh.then_some(true),
+                strict_vram: strict_vram.then_some(true),
+                no_loop_guard: no_loop_guard.then_some(true),
+                thinking_budget,
+                api_key,
+                cors: cors.then_some(true),
+                cors_origins: (!cors_origin.is_empty()).then_some(cors_origin),
             };
             let resolved = load_and_resolve_config(config.as_deref(), &cli_layer, &hw)?;
-            let loader = Arc::new(LiveModelLoader::with_qwen4_options(qwen4.to_options()));
+            let unified_opts = UnifiedOptions {
+                device_ordinal: 0,
+                max_seq_len: qwen4.max_seq,
+                max_slots: max_slots.clamp(1, 32),
+                quant: quant.to_pref(),
+                use_graphs: !qwen4.no_graphs,
+                use_pdl: !qwen4.no_pdl,
+            };
+            let resolve_opts = ResolveHfOptions {
+                offline: resolved.offline,
+                refresh: resolved.refresh,
+                ..ResolveHfOptions::default()
+            };
+            let loader = Arc::new(LiveModelLoader {
+                qwen4_opts: qwen4.to_options(),
+                unified_opts,
+                backend: BackendPreference::Auto,
+                resolve_opts,
+                strict_vram: resolved.strict_vram,
+            });
             let supervisor = if let Some(spec) = &resolved.model {
-                let target = ModelTarget::parse(spec, resolved.synthetic);
+                let target = ModelTarget::parse_with_draft(
+                    spec,
+                    resolved.draft.as_deref(),
+                    resolved.synthetic,
+                );
                 ModelSupervisor::start_with(loader, hw, target.display_id(), target).await?
             } else if resolved.synthetic {
                 let target = ModelTarget::Synthetic(ArchitectureKind::DenseTransformer);
@@ -178,6 +385,11 @@ async fn main() -> Result<()> {
             let srv_cfg = ServerConfig {
                 ws_idle_timeout: Duration::from_secs(resolved.ws_idle_timeout_sec),
                 idle_unload_after: Duration::from_secs(resolved.idle_unload_sec),
+                api_key: resolved.api_key,
+                cors_enabled: resolved.cors,
+                cors_origins: resolved.cors_origins,
+                default_loop_guard: !resolved.no_loop_guard,
+                default_thinking_budget: resolved.thinking_budget,
                 ..ServerConfig::default()
             };
             let state = AppState::new(supervisor, srv_cfg);
@@ -192,42 +404,40 @@ async fn main() -> Result<()> {
             serve_listener(listener, state).await
         }
         Command::Pull {
-            repo_id,
+            spec,
             revision,
             files,
             out_dir,
+            offline,
+            refresh,
         } => {
-            validate_rel_path(&repo_id)?;
-            let dir = out_dir.unwrap_or_else(|| {
-                let sanitized = repo_id.replace('/', "--");
-                PathBuf::from("models").join(sanitized)
-            });
-            let outcomes =
-                pull_hf_files(&repo_id, &revision, &files, &dir, &PullOptions::default()).await?;
-            let summary: Vec<serde_json::Value> = outcomes
-                .iter()
-                .map(|o| {
-                    serde_json::json!({
-                        "path": o.dest_path.display().to_string(),
-                        "total_bytes": o.total_bytes,
-                        "bytes_downloaded": o.bytes_downloaded,
-                        "segments_total": o.segments_total,
-                        "segments_resumed": o.segments_resumed,
-                        "sha256": o.sha256_hex,
-                    })
-                })
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&summary)?);
-            Ok(())
+            pull_cmd(
+                &spec,
+                revision.as_deref(),
+                &files,
+                out_dir.as_deref(),
+                offline,
+                refresh,
+            )
+            .await
         }
+        Command::Cache { action } => match action {
+            CacheCommand::List { json } => cache_list_cmd(json),
+            CacheCommand::Rm { target } => cache_rm_cmd(&target),
+        },
         Command::Bench {
             model,
+            draft,
+            offline,
+            refresh,
             synthetic,
             reps,
             out,
             csv,
             trace_dir,
             backend,
+            quant,
+            max_slots,
             qwen4,
         } => bench_cmd(
             model.as_deref(),
@@ -237,16 +447,29 @@ async fn main() -> Result<()> {
             csv.as_deref(),
             trace_dir.as_deref(),
             backend,
+            quant,
+            max_slots,
             &qwen4,
+            &CliModelOptions {
+                draft,
+                offline,
+                refresh,
+                ..CliModelOptions::default()
+            },
         ),
         Command::Parity {
             model,
+            draft,
+            offline,
+            refresh,
             synthetic,
             reference_dir,
             dump_layers,
             geometry,
             backend,
             compare_cpu_gpu,
+            quant,
+            max_slots,
             qwen4,
         } => parity_cmd(
             model.as_deref(),
@@ -256,7 +479,15 @@ async fn main() -> Result<()> {
             geometry.as_deref(),
             backend,
             compare_cpu_gpu,
+            quant,
+            max_slots,
             &qwen4,
+            &CliModelOptions {
+                draft,
+                offline,
+                refresh,
+                ..CliModelOptions::default()
+            },
         ),
         Command::KernelCheck {
             fast,

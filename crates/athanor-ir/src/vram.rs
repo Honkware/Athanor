@@ -368,11 +368,18 @@ pub fn plan_vram(
 
     let kv_pool_cap = ((raw_vram.max(budget_bytes) as f64) * KV_POOL_SHARE_CAP) as u64;
     let kv_pool_bytes = remaining.min(kv_pool_cap);
-    let kv_layers = cfg.kv_layer_count().max(1) as u64;
-    let per_token_kv_bytes = kv_layers
-        * cfg.num_kv_heads as u64
-        * kv_codec.bytes_per_head_token(cfg.head_dim) as u64;
-    let max_kv_tokens = kv_pool_bytes / per_token_kv_bytes.max(1);
+    let per_token_kv_bytes: u64 = cfg
+        .layer_kinds
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| !matches!(k, LayerKind::GatedDeltaNet { .. }))
+        .map(|(l, _)| {
+            let spec = cfg.layer_attn_spec(l);
+            spec.num_kv_heads as u64 * kv_codec.bytes_per_head_token(spec.head_dim) as u64
+        })
+        .sum::<u64>()
+        .max(1);
+    let max_kv_tokens = kv_pool_bytes / per_token_kv_bytes;
 
     let slot_denom = gdn_bytes_per_slot.max(256 << 20);
     let max_concurrent_slots = if raw_vram == 0 {
@@ -476,11 +483,8 @@ fn estimate_param_elements(cfg: &ModelConfig) -> (u64, u64) {
 
     let mut dense = emb;
     let mut moe = 0u64;
-    let q_proj = h * (cfg.num_heads as u64 * cfg.head_dim as u64);
-    let kv_proj = 2 * h * (cfg.num_kv_heads as u64 * cfg.head_dim as u64);
-    let o_proj = (cfg.num_heads as u64 * cfg.head_dim as u64) * h;
 
-    for kind in &cfg.layer_kinds {
+    for (layer_idx, kind) in cfg.layer_kinds.iter().enumerate() {
         match *kind {
             LayerKind::GatedDeltaNet {
                 qk_heads,
@@ -491,6 +495,11 @@ fn estimate_param_elements(cfg: &ModelConfig) -> (u64, u64) {
                 dense += h * (2 * qk_heads as u64 * state_dim as u64 + value_heads as u64 * state_dim as u64 * 2);
             }
             LayerKind::FullAttention | LayerKind::SlidingWindowAttention { .. } => {
+                let spec = cfg.layer_attn_spec(layer_idx);
+                let q_proj = h * (spec.num_heads as u64 * spec.head_dim as u64);
+                let kv_mult = if spec.k_eq_v { 1 } else { 2 };
+                let kv_proj = kv_mult * h * (spec.num_kv_heads as u64 * spec.head_dim as u64);
+                let o_proj = (spec.num_heads as u64 * spec.head_dim as u64) * h;
                 dense += q_proj + kv_proj + o_proj;
             }
         }

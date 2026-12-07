@@ -1,12 +1,23 @@
+use crate::chat_template::{
+    ChatTemplateFamily, ResolvedChatTemplate, detect_template_family, resolve_chat_template,
+};
+use crate::draft_compat::{DrafterKind, validate_draft_compatibility};
+use crate::pull::{
+    ResolveHfOptions, fetch_hf_metadata_only, parse_hf_spec, resolve_and_pull_hf,
+};
 use athanor_ir::model::{ArchitectureKind, ModelConfig};
-use athanor_ir::vram::{HostHardwareProfile, VramPlan, load_config_from_dir};
+use athanor_ir::vram::{HostHardwareProfile, VramPlan, load_config_from_dir, plan_vram};
 use athanor_quant::Tokenizer;
-use athanor_runtime::{LoadedModel, RuntimeError};
+use athanor_quant::checkpoint::{GgufArchive, TensorSource};
+use athanor_runtime::{
+    BackendPreference, LoadedModel, RuntimeError, ThinkingTags, UnifiedOptions,
+    detect_thinking_tags,
+};
 use athanor_verify::automaton::TokTrie;
 use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
@@ -39,18 +50,36 @@ pub enum SwitchStage {
 pub enum ModelTarget {
     Path(PathBuf),
     Synthetic(ArchitectureKind),
+    Hf(String),
+    WithDraft {
+        target: Box<ModelTarget>,
+        draft: String,
+    },
 }
 
 impl ModelTarget {
     pub fn parse(spec: &str, force_synthetic: bool) -> Self {
-        match spec.trim() {
+        let trimmed = spec.trim();
+        match trimmed {
             "synthetic" | "synthetic:dense" => Self::Synthetic(ArchitectureKind::DenseTransformer),
             "synthetic:moe" => Self::Synthetic(ArchitectureKind::MixtureOfExperts),
             "synthetic:hybrid" | "synthetic:gdn" => {
                 Self::Synthetic(ArchitectureKind::HybridAttentionGdn)
             }
             _ if force_synthetic => Self::Synthetic(ArchitectureKind::DenseTransformer),
+            other if parse_hf_spec(other).is_some() => Self::Hf(other.to_string()),
             other => Self::Path(PathBuf::from(other)),
+        }
+    }
+
+    pub fn parse_with_draft(spec: &str, draft: Option<&str>, force_synthetic: bool) -> Self {
+        let base = Self::parse(spec, force_synthetic);
+        match draft.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(d) => Self::WithDraft {
+                target: Box::new(base),
+                draft: d.to_string(),
+            },
+            None => base,
         }
     }
 
@@ -65,6 +94,10 @@ impl ModelTarget {
             Self::Synthetic(ArchitectureKind::DenseTransformer) => "synthetic-dense".into(),
             Self::Synthetic(ArchitectureKind::MixtureOfExperts) => "synthetic-moe".into(),
             Self::Synthetic(ArchitectureKind::HybridAttentionGdn) => "synthetic-hybrid-gdn".into(),
+            Self::Hf(raw) => parse_hf_spec(raw)
+                .map(|s| s.repo_id)
+                .unwrap_or_else(|| raw.clone()),
+            Self::WithDraft { target, .. } => target.display_id(),
         }
     }
 }
@@ -135,34 +168,109 @@ pub struct ActiveModel {
     pub id: String,
     pub target: ModelTarget,
     pub model: Mutex<LoadedModel>,
+    pub draft_model: Option<Mutex<LoadedModel>>,
+    pub draft_id: Option<String>,
     pub config: ModelConfig,
     pub vram_plan: VramPlan,
     pub trie: Arc<TokTrie>,
+    pub template_family: ChatTemplateFamily,
+    pub chat_template: ResolvedChatTemplate,
+    pub thinking_tags: ThinkingTags,
+    pub max_slots: usize,
     slot_pool: Mutex<Vec<u32>>,
     slot_cv: Condvar,
 }
 
+fn read_template_files(base_dir: Option<&Path>) -> (Option<String>, Option<String>) {
+    let Some(dir) = base_dir else {
+        return (None, None);
+    };
+    let search_dir = if dir.is_dir() {
+        dir
+    } else {
+        dir.parent().unwrap_or_else(|| Path::new("."))
+    };
+    let tok_cfg = std::fs::read_to_string(search_dir.join("tokenizer_config.json")).ok();
+    let jinja = std::fs::read_to_string(search_dir.join("chat_template.jinja")).ok();
+    (tok_cfg, jinja)
+}
+
 impl ActiveModel {
-    pub fn from_loaded(id: String, target: ModelTarget, loaded: LoadedModel) -> Result<Self, LifecycleError> {
+    pub fn from_loaded(
+        id: String,
+        target: ModelTarget,
+        loaded: LoadedModel,
+    ) -> Result<Self, LifecycleError> {
+        let base_dir = match &target {
+            ModelTarget::Path(p) => Some(p.clone()),
+            ModelTarget::WithDraft { target: inner, .. } => match inner.as_ref() {
+                ModelTarget::Path(p) => Some(p.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        Self::from_loaded_with_parts(id, target, loaded, base_dir.as_deref(), None)
+    }
+
+    pub fn from_loaded_with_parts(
+        id: String,
+        target: ModelTarget,
+        loaded: LoadedModel,
+        resolved_path: Option<&Path>,
+        draft_loaded: Option<(String, LoadedModel)>,
+    ) -> Result<Self, LifecycleError> {
         let config = loaded.config().clone();
         let vram_plan = loaded.vram_plan().clone();
         let trie = build_tok_trie(loaded.tokenizer(), &config.eos_token_ids)?;
-        let max_slots = if loaded.is_qwen4() {
-            1
+        let (tok_cfg, standalone_jinja) = read_template_files(resolved_path);
+        let chat_template = resolve_chat_template(
+            &config,
+            tok_cfg.as_deref(),
+            loaded.gguf_chat_template(),
+            standalone_jinja.as_deref(),
+        );
+        let template_family = if chat_template.jinja_source.is_some() {
+            chat_template.family
         } else {
-            vram_plan.max_concurrent_slots.clamp(1, 32)
+            detect_template_family(&config, tok_cfg.as_deref())
         };
-        let free_slots: Vec<u32> = (0..max_slots).rev().collect();
+        let thinking_tags = detect_thinking_tags(
+            loaded.tokenizer(),
+            chat_template.jinja_source.as_deref(),
+            None,
+            None,
+        );
+        let max_slots = loaded.max_slots().clamp(1, 32);
+        let free_slots: Vec<u32> = (0..max_slots as u32).rev().collect();
+        let (draft_id, draft_model) = match draft_loaded {
+            Some((d_id, d_model)) => (Some(d_id), Some(Mutex::new(d_model))),
+            None => (None, None),
+        };
         Ok(Self {
             id,
             target,
             model: Mutex::new(loaded),
+            draft_model,
+            draft_id,
             config,
             vram_plan,
             trie,
+            template_family,
+            chat_template,
+            thinking_tags,
+            max_slots,
             slot_pool: Mutex::new(free_slots),
             slot_cv: Condvar::new(),
         })
+    }
+
+    pub fn slot_counts(&self) -> (usize, usize) {
+        let free = self
+            .slot_pool
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len();
+        (self.max_slots.saturating_sub(free), self.max_slots)
     }
 
     pub fn checkout_slot(&self) -> u32 {
@@ -206,6 +314,8 @@ pub fn build_tok_trie(tok: &Tokenizer, eos_ids: &[u32]) -> Result<Arc<TokTrie>, 
 pub struct PreparedModel {
     pub id: String,
     pub target: ModelTarget,
+    pub resolved_target: Option<PathBuf>,
+    pub resolved_draft: Option<(String, PathBuf, DrafterKind)>,
 }
 
 pub trait EngineSlot: Send + Sync {
@@ -223,15 +333,123 @@ pub trait EngineSlot: Send + Sync {
     ) -> Result<ActiveModel, LifecycleError>;
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct LiveModelLoader {
     pub qwen4_opts: athanor_runtime::qwen4::Qwen4Options,
+    pub unified_opts: UnifiedOptions,
+    pub backend: BackendPreference,
+    pub resolve_opts: ResolveHfOptions,
+    pub strict_vram: bool,
+}
+
+impl Default for LiveModelLoader {
+    fn default() -> Self {
+        Self {
+            qwen4_opts: athanor_runtime::qwen4::Qwen4Options::default(),
+            unified_opts: UnifiedOptions::default(),
+            backend: BackendPreference::Auto,
+            resolve_opts: ResolveHfOptions::default(),
+            strict_vram: false,
+        }
+    }
 }
 
 impl LiveModelLoader {
     pub fn with_qwen4_options(qwen4_opts: athanor_runtime::qwen4::Qwen4Options) -> Self {
-        Self { qwen4_opts }
+        Self {
+            qwen4_opts,
+            ..Self::default()
+        }
     }
+
+    pub fn with_options(
+        qwen4_opts: athanor_runtime::qwen4::Qwen4Options,
+        unified_opts: UnifiedOptions,
+    ) -> Self {
+        Self {
+            qwen4_opts,
+            unified_opts,
+            ..Self::default()
+        }
+    }
+}
+
+pub fn block_on_async<F>(fut: F) -> Result<F::Output, LifecycleError>
+where
+    F: std::future::Future + Send,
+    F::Output: Send,
+{
+    if tokio::runtime::Handle::try_current().is_ok() {
+        // Run inside a scoped thread so current_thread tests and spawn_blocking workers never panic or deadlock.
+        std::thread::scope(|s| {
+            s.spawn(move || -> Result<F::Output, LifecycleError> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| LifecycleError::Join(e.to_string()))?;
+                Ok(rt.block_on(fut))
+            })
+            .join()
+            .map_err(|_| LifecycleError::Join("async bridge thread panicked".into()))?
+        })
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| LifecycleError::Join(e.to_string()))?;
+        Ok(rt.block_on(fut))
+    }
+}
+
+fn find_gguf_for_config(dir: &Path) -> Option<PathBuf> {
+    let mut ggufs = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            {
+                ggufs.push(p);
+            }
+        }
+    }
+    ggufs.sort();
+    ggufs
+        .iter()
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains("-00001-of-"))
+        })
+        .or_else(|| ggufs.first())
+        .cloned()
+}
+
+fn inspect_target_config(path: &Path) -> Result<Option<ModelConfig>, String> {
+    if path.is_file() {
+        let gguf = GgufArchive::open(path).map_err(|e| e.to_string())?;
+        return Ok(gguf.model_config().cloned());
+    }
+    if path.is_dir() {
+        if path.join("config.json").is_file() {
+            let cfg = load_config_from_dir(path).map_err(|e| e.to_string())?;
+            return Ok(Some(cfg));
+        }
+        if let Some(gguf_path) = find_gguf_for_config(path) {
+            let gguf = GgufArchive::open(&gguf_path).map_err(|e| e.to_string())?;
+            return Ok(gguf.model_config().cloned());
+        }
+    }
+    Ok(None)
 }
 
 impl EngineSlot for LiveModelLoader {
@@ -239,25 +457,149 @@ impl EngineSlot for LiveModelLoader {
         &self,
         id: &str,
         target: &ModelTarget,
-        _hw: &HostHardwareProfile,
+        hw: &HostHardwareProfile,
     ) -> Result<PreparedModel, LifecycleError> {
-        if let ModelTarget::Path(path) = target {
-            if !path.exists() {
+        let (base_target, draft_opt) = match target {
+            ModelTarget::WithDraft { target, draft } => (target.as_ref(), Some(draft.as_str())),
+            other => (other, None),
+        };
+
+        let resolved_target = match base_target {
+            ModelTarget::Synthetic(_) => {
+                if draft_opt.is_some() {
+                    return Err(LifecycleError::PrepareFailed {
+                        id: id.to_string(),
+                        detail: "draft model cannot be paired with synthetic target".into(),
+                    });
+                }
+                None
+            }
+            ModelTarget::Path(path) => {
+                if !path.exists() {
+                    return Err(LifecycleError::PrepareFailed {
+                        id: id.to_string(),
+                        detail: format!("model path does not exist: {}", path.display()),
+                    });
+                }
+                if path.is_dir() && path.join("config.json").exists() {
+                    load_config_from_dir(path).map_err(|e| LifecycleError::PrepareFailed {
+                        id: id.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                }
+                Some(path.clone())
+            }
+            ModelTarget::Hf(raw) => {
+                let spec = parse_hf_spec(raw).ok_or_else(|| LifecycleError::PrepareFailed {
+                    id: id.to_string(),
+                    detail: format!("invalid HF model spec {raw:?}"),
+                })?;
+                let snapshot = block_on_async(resolve_and_pull_hf(&spec, &self.resolve_opts))?
+                    .map_err(|e| LifecycleError::PrepareFailed {
+                        id: id.to_string(),
+                        detail: e.to_string(),
+                    })?;
+                Some(snapshot)
+            }
+            ModelTarget::WithDraft { .. } => {
                 return Err(LifecycleError::PrepareFailed {
                     id: id.to_string(),
-                    detail: format!("model path does not exist: {}", path.display()),
+                    detail: "nested draft model target is unsupported".into(),
                 });
             }
-            if path.is_dir() && path.join("config.json").exists() {
-                load_config_from_dir(path).map_err(|e| LifecycleError::PrepareFailed {
-                    id: id.to_string(),
-                    detail: e.to_string(),
-                })?;
-            }
+        };
+
+        if self.strict_vram
+            && let Some(tp) = resolved_target.as_ref()
+            && hw.cards.iter().any(|c| c.total_vram_bytes > 0)
+            && let Ok(Some(cfg)) = inspect_target_config(tp)
+            && let Ok(plan) = plan_vram(&cfg, hw, None)
+            && !plan.fits_in_vram
+        {
+            return Err(LifecycleError::PrepareFailed {
+                id: id.to_string(),
+                detail: format!("strict_vram rejected target {id}: estimated VRAM exceeds budget"),
+            });
         }
+
+        let resolved_draft = if let Some(draft_raw) = draft_opt {
+            let target_path = resolved_target.as_ref().ok_or_else(|| {
+                LifecycleError::PrepareFailed {
+                    id: id.to_string(),
+                    detail: "draft model requires a resolved target model path".into(),
+                }
+            })?;
+
+            let draft_hf = parse_hf_spec(draft_raw);
+            let draft_meta_path = if let Some(ref dspec) = draft_hf {
+                block_on_async(fetch_hf_metadata_only(dspec, &self.resolve_opts))?.map_err(|e| {
+                    LifecycleError::PrepareFailed {
+                        id: id.to_string(),
+                        detail: format!("fetch draft metadata for {draft_raw}: {e}"),
+                    }
+                })?
+            } else {
+                let p = PathBuf::from(draft_raw);
+                if !p.exists() {
+                    return Err(LifecycleError::PrepareFailed {
+                        id: id.to_string(),
+                        detail: format!("draft path does not exist: {}", p.display()),
+                    });
+                }
+                p
+            };
+
+            // Validate compatibility and VRAM budget BEFORE downloading drafter weights.
+            let report = validate_draft_compatibility(target_path, &draft_meta_path, hw)
+                .map_err(|detail| LifecycleError::PrepareFailed {
+                    id: id.to_string(),
+                    detail,
+                })?;
+            if !report.is_ok() {
+                return Err(LifecycleError::PrepareFailed {
+                    id: id.to_string(),
+                    detail: report.errors.join("; "),
+                });
+            }
+            for warn in &report.warnings {
+                tracing::warn!(target = id, draft = draft_raw, "{warn}");
+            }
+            if self.strict_vram
+                && report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("VRAM") || w.contains("memory"))
+            {
+                return Err(LifecycleError::PrepareFailed {
+                    id: id.to_string(),
+                    detail: format!(
+                        "strict_vram rejected draft {draft_raw}: {}",
+                        report.warnings.join("; ")
+                    ),
+                });
+            }
+
+            let draft_final_path = if let Some(ref dspec) = draft_hf {
+                block_on_async(resolve_and_pull_hf(dspec, &self.resolve_opts))?.map_err(|e| {
+                    LifecycleError::PrepareFailed {
+                        id: id.to_string(),
+                        detail: format!("download draft weights for {draft_raw}: {e}"),
+                    }
+                })?
+            } else {
+                draft_meta_path
+            };
+            let draft_name = draft_hf.map(|s| s.repo_id).unwrap_or_else(|| draft_raw.to_string());
+            Some((draft_name, draft_final_path, report.kind))
+        } else {
+            None
+        };
+
         Ok(PreparedModel {
             id: id.to_string(),
             target: target.clone(),
+            resolved_target,
+            resolved_draft,
         })
     }
 
@@ -266,18 +608,79 @@ impl EngineSlot for LiveModelLoader {
         prepared: PreparedModel,
         hw: &HostHardwareProfile,
     ) -> Result<ActiveModel, LifecycleError> {
-        let loaded = match &prepared.target {
-            ModelTarget::Path(path) if crate::qwen4_cli::is_qwen4_model_dir(path) => {
-                LoadedModel::open_qwen4(path, self.qwen4_opts.clone(), hw)
+        let base_target = match &prepared.target {
+            ModelTarget::WithDraft { target, .. } => target.as_ref(),
+            other => other,
+        };
+
+        let mut qwen4_opts = self.qwen4_opts.clone();
+        let mut standalone_draft_spec: Option<(String, PathBuf)> = None;
+        if let Some((draft_name, draft_path, kind)) = &prepared.resolved_draft {
+            match kind {
+                DrafterKind::DFlash2 => {
+                    qwen4_opts.dflash_dir = Some(draft_path.clone());
+                }
+                DrafterKind::StandaloneLlm => {
+                    standalone_draft_spec = Some((draft_name.clone(), draft_path.clone()));
+                }
+                DrafterKind::BuiltinMtp | DrafterKind::Eagle3 => {}
             }
-            ModelTarget::Path(path) => LoadedModel::open_path(path, hw),
-            ModelTarget::Synthetic(arch) => LoadedModel::synthetic_tiny(*arch, hw),
+        }
+
+        let loaded = match (base_target, prepared.resolved_target.as_deref()) {
+            (ModelTarget::Synthetic(arch), _) => {
+                LoadedModel::synthetic_tiny_with_backend(*arch, hw, self.backend)
+            }
+            (_, Some(path))
+                if self.backend != BackendPreference::Cpu
+                    && crate::qwen4_cli::is_qwen4_model_dir(path)
+                    && (self.backend == BackendPreference::Cuda
+                        || (hw.cards.iter().any(|c| c.total_vram_bytes > 0)
+                            && athanor_quant::probe_cuda_device(self.unified_opts.device_ordinal)
+                                .is_some())) =>
+            {
+                LoadedModel::open_qwen4(path, qwen4_opts, hw)
+            }
+            (_, Some(path)) => LoadedModel::open_path_with_options(
+                path,
+                hw,
+                self.backend,
+                self.unified_opts.clone(),
+            ),
+            (_, None) => Err(RuntimeError::InvalidArgument(
+                "missing resolved target model path".into(),
+            )),
         }
         .map_err(|e| LifecycleError::LoadFailed {
             id: prepared.id.clone(),
             detail: e.to_string(),
         })?;
-        ActiveModel::from_loaded(prepared.id, prepared.target, loaded)
+
+        let draft_loaded = if let Some((draft_name, draft_path)) = standalone_draft_spec {
+            let mut draft_opts = self.unified_opts.clone();
+            draft_opts.max_slots = 1;
+            let draft_model = LoadedModel::open_path_with_options(
+                &draft_path,
+                hw,
+                self.backend,
+                draft_opts,
+            )
+            .map_err(|e| LifecycleError::LoadFailed {
+                id: prepared.id.clone(),
+                detail: format!("load draft model {draft_name}: {e}"),
+            })?;
+            Some((draft_name, draft_model))
+        } else {
+            None
+        };
+
+        ActiveModel::from_loaded_with_parts(
+            prepared.id,
+            prepared.target,
+            loaded,
+            prepared.resolved_target.as_deref(),
+            draft_loaded,
+        )
     }
 }
 
@@ -343,6 +746,8 @@ impl EngineSlot for SyntheticTestLoader {
         Ok(PreparedModel {
             id: id.to_string(),
             target: target.clone(),
+            resolved_target: None,
+            resolved_draft: None,
         })
     }
 
@@ -365,9 +770,15 @@ impl EngineSlot for SyntheticTestLoader {
                 detail: "injected GPU load failure".into(),
             });
         }
-        let arch = match prepared.target {
-            ModelTarget::Synthetic(a) => a,
-            ModelTarget::Path(_) => ArchitectureKind::DenseTransformer,
+        let base_target = match &prepared.target {
+            ModelTarget::WithDraft { target, .. } => target.as_ref(),
+            other => other,
+        };
+        let arch = match base_target {
+            ModelTarget::Synthetic(a) => *a,
+            ModelTarget::Path(_) | ModelTarget::Hf(_) | ModelTarget::WithDraft { .. } => {
+                ArchitectureKind::DenseTransformer
+            }
         };
         let loaded = LoadedModel::synthetic_tiny(arch, hw).map_err(|e| LifecycleError::LoadFailed {
             id: prepared.id.clone(),
@@ -522,6 +933,17 @@ impl ModelSupervisor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .state
+    }
+
+    pub fn slot_metrics(&self) -> (usize, usize, bool) {
+        let guard = self.inner.core.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.active_model.as_ref() {
+            Some(m) => {
+                let (active_slots, max_slots) = m.slot_counts();
+                (active_slots, max_slots, true)
+            }
+            None => (0, 0, false),
+        }
     }
 
     pub fn active_model_id(&self) -> Option<String> {

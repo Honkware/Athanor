@@ -37,13 +37,20 @@ impl StateSectionTable {
         max_pages_per_slot: u32,
     ) -> Self {
         let mut table = Self::new();
-        let kv_layers = cfg.kv_layer_count();
-        let kv_page_bytes = kv_layers
-            * (page_tokens as usize)
-            * (cfg.num_kv_heads as usize)
-            * (cfg.head_dim as usize)
-            * 2
-            * std::mem::size_of::<f32>();
+        let kv_page_bytes: usize = cfg
+            .layer_kinds
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| !matches!(k, LayerKind::GatedDeltaNet { .. }))
+            .map(|(l, _)| {
+                let spec = cfg.layer_attn_spec(l);
+                (page_tokens as usize)
+                    * (spec.num_kv_heads as usize)
+                    * (spec.head_dim as usize)
+                    * 2
+                    * std::mem::size_of::<f32>()
+            })
+            .sum();
         table.register(
             "kv_pages",
             StateSectionKind::Shareable,
@@ -173,14 +180,15 @@ pub struct HybridStatePool {
     total_pages: usize,
     max_pages_per_slot: usize,
     num_kv_layers: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
+    kv_layer_kv_heads: Vec<usize>,
+    kv_layer_head_dims: Vec<usize>,
+    kv_layer_kv_dims: Vec<usize>,
+    kv_layer_page_offsets: Vec<usize>,
     kv_layer_map: Vec<Option<usize>>,
     gdn_layer_map: Vec<Option<usize>>,
     gdn_shapes: Vec<GdnLayerShape>,
     hidden_size: usize,
-    // Pre-allocated KV page backing: [total_pages, num_kv_layers, page_size, kv_dim]
-    kv_dim: usize,
+    // Pre-allocated KV page backing: [total_pages, sum_layers(page_size * kv_dim_l)]
     page_kv_elems: usize,
     k_pages: Vec<f32>,
     v_pages: Vec<f32>,
@@ -221,6 +229,11 @@ impl HybridStatePool {
         let mut slot_conv_stride = 0usize;
         let mut slot_s_stride = 0usize;
         let mut kv_idx = 0usize;
+        let mut kv_layer_kv_heads = Vec::new();
+        let mut kv_layer_head_dims = Vec::new();
+        let mut kv_layer_kv_dims = Vec::new();
+        let mut kv_layer_page_offsets = Vec::new();
+        let mut page_kv_elems = 0usize;
 
         for (idx, &kind) in cfg.layer_kinds.iter().enumerate() {
             if let Some(shape) = GdnLayerShape::from_layer_kind(idx, kind) {
@@ -233,14 +246,21 @@ impl HybridStatePool {
                 gdn_layer_map.push(Some(g_idx));
                 kv_layer_map.push(None);
             } else {
+                let spec = cfg.layer_attn_spec(idx);
+                let kh = spec.num_kv_heads as usize;
+                let hd = spec.head_dim as usize;
+                let kd = kh * hd;
+                kv_layer_kv_heads.push(kh);
+                kv_layer_head_dims.push(hd);
+                kv_layer_kv_dims.push(kd);
+                kv_layer_page_offsets.push(page_kv_elems);
+                page_kv_elems += page_size * kd;
                 kv_layer_map.push(Some(kv_idx));
                 gdn_layer_map.push(None);
                 kv_idx += 1;
             }
         }
 
-        let kv_dim = (cfg.num_kv_heads as usize) * (cfg.head_dim as usize);
-        let page_kv_elems = kv_idx * page_size * kv_dim;
         let eff_pages = if kv_idx > 0 { total_pages.max(1) } else { 0 };
         let k_pages = vec![0.0f32; eff_pages * page_kv_elems];
         let v_pages = vec![0.0f32; eff_pages * page_kv_elems];
@@ -265,13 +285,14 @@ impl HybridStatePool {
             total_pages: eff_pages,
             max_pages_per_slot,
             num_kv_layers: kv_idx,
-            num_kv_heads: cfg.num_kv_heads as usize,
-            head_dim: cfg.head_dim as usize,
+            kv_layer_kv_heads,
+            kv_layer_head_dims,
+            kv_layer_kv_dims,
+            kv_layer_page_offsets,
             kv_layer_map,
             gdn_layer_map,
             gdn_shapes,
             hidden_size,
-            kv_dim,
             page_kv_elems,
             k_pages,
             v_pages,
@@ -479,6 +500,13 @@ impl HybridStatePool {
         Ok(())
     }
 
+    pub fn kv_layer_dims(&self, kv_layer: usize) -> Option<(usize, usize)> {
+        Some((
+            *self.kv_layer_kv_heads.get(kv_layer)?,
+            *self.kv_layer_head_dims.get(kv_layer)?,
+        ))
+    }
+
     pub fn write_kv(
         &mut self,
         slot: usize,
@@ -492,10 +520,10 @@ impl HybridStatePool {
                 "write_kv invalid slot {slot} or kv_layer {kv_layer}"
             )));
         }
-        if k.len() != self.kv_dim || v.len() != self.kv_dim {
+        let kv_dim = self.kv_layer_kv_dims[kv_layer];
+        if k.len() != kv_dim || v.len() != kv_dim {
             return Err(RuntimeError::InvalidArgument(format!(
-                "write_kv vector len mismatch: expected {}, got ({}, {})",
-                self.kv_dim,
+                "write_kv vector len mismatch: expected {kv_dim}, got ({}, {})",
                 k.len(),
                 v.len()
             )));
@@ -529,10 +557,10 @@ impl HybridStatePool {
         }
 
         let base = (phys_page as usize) * self.page_kv_elems
-            + kv_layer * self.page_size * self.kv_dim
-            + page_off * self.kv_dim;
-        self.k_pages[base..base + self.kv_dim].copy_from_slice(k);
-        self.v_pages[base..base + self.kv_dim].copy_from_slice(v);
+            + self.kv_layer_page_offsets[kv_layer]
+            + page_off * kv_dim;
+        self.k_pages[base..base + kv_dim].copy_from_slice(k);
+        self.v_pages[base..base + kv_dim].copy_from_slice(v);
         Ok(())
     }
 
@@ -552,18 +580,20 @@ impl HybridStatePool {
             .ok_or_else(|| {
                 RuntimeError::StateError(format!("missing KV page for slot {slot} pos {pos}"))
             })? as usize;
-        if kv_layer >= self.num_kv_layers || kv_head >= self.num_kv_heads {
+        if kv_layer >= self.num_kv_layers || kv_head >= self.kv_layer_kv_heads[kv_layer] {
             return Err(RuntimeError::StateError(format!(
                 "kv index out of range: layer {kv_layer}, head {kv_head}"
             )));
         }
+        let kv_dim = self.kv_layer_kv_dims[kv_layer];
+        let head_dim = self.kv_layer_head_dims[kv_layer];
         let head_off = phys_page * self.page_kv_elems
-            + kv_layer * self.page_size * self.kv_dim
-            + page_off * self.kv_dim
-            + kv_head * self.head_dim;
+            + self.kv_layer_page_offsets[kv_layer]
+            + page_off * kv_dim
+            + kv_head * head_dim;
         Ok((
-            &self.k_pages[head_off..head_off + self.head_dim],
-            &self.v_pages[head_off..head_off + self.head_dim],
+            &self.k_pages[head_off..head_off + head_dim],
+            &self.v_pages[head_off..head_off + head_dim],
         ))
     }
 

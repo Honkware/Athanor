@@ -5,7 +5,7 @@ use athanor_quant::{
 };
 use athanor_sched::voi::BayesianVoiArbiter;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub mod dflash;
@@ -102,6 +102,7 @@ pub struct Qwen4Options {
     pub use_graphs: bool,
     pub use_pdl: bool,
     pub spec_mode: SpecMode,
+    pub dflash_dir: Option<PathBuf>,
     pub dflash_block_size: usize,
     pub dflash_tap_scale: f32,
     pub ple_host: bool,
@@ -128,6 +129,7 @@ impl Default for Qwen4Options {
             use_graphs: true,
             use_pdl: true,
             spec_mode: SpecMode::BayesianCascade,
+            dflash_dir: None,
             dflash_block_size: 4,
             dflash_tap_scale: 0.25,
             ple_host: true,

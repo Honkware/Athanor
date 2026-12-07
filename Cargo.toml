@@ -23,7 +23,8 @@ futures-util = "0.3"
 half = { version = "2", features = ["bytemuck", "serde"] }
 libc = "0.2"
 memmap2 = "0.9"
-mimalloc = "0.1"
+minijinja = { version = "3.1", features = ["json"] }
+minijinja-contrib = { version = "3.1", features = ["pycompat"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }

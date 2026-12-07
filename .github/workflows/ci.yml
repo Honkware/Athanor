@@ -29,5 +29,3 @@ jobs:
         run: cargo test -p athanor-quant --test ptx_oracle
       - name: Run Clippy correctness and warning gate
         run: cargo clippy --workspace --all-targets -- -A clippy::all -D clippy::correctness -D warnings
-      - name: Check Colab runner syntax
-        run: python3 -m py_compile scripts/colab_runner.py

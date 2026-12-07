@@ -19,7 +19,6 @@ use athanor_quant::matmul::{
     Avx2Matmul, MatmulScratch, QuantizedMatmul, ScalarMatmul, default_matmul,
     dot_q4k_f32_with_scratch,
 };
-use athanor_quant::pack_abi::{PACK_ABI_VERSION, PACK_MAGIC, builtin_pack_info, kernel_table_v1};
 use athanor_quant::tokenizer::Tokenizer;
 use athanor_quant::vocab_trim::VocabTrimMap;
 use bytemuck::Zeroable;
@@ -870,13 +869,6 @@ fn oracle_vocab_trim_map_and_pack_abi() {
     let base_mask = vec![false, true, true, false, false, true, false, false];
     let proj = map.project_mask(&base_mask).unwrap();
     assert_eq!(proj, vec![true, true, false]);
-
-    let info = builtin_pack_info();
-    assert_eq!(info.magic, PACK_MAGIC);
-    assert_eq!(info.abi_version, PACK_ABI_VERSION);
-    assert_eq!(info.struct_size as usize, std::mem::size_of::<athanor_quant::PackInfo>());
-    let kt = kernel_table_v1();
-    assert_eq!(kt.abi_version, PACK_ABI_VERSION);
 }
 
 #[allow(dead_code)]
