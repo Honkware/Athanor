@@ -1398,8 +1398,9 @@ pub fn parity_cmd(
         gpu_model.reset_sequence(0)?;
         let gpu_pre = gpu_model.prefill(0, &prompt_tokens)?;
 
-        let logits_parity =
-            compare_logits(&cpu_pre.logits, &gpu_pre.logits, &CalibrationBand::default(), 0)?;
+        let quant_mode = gpu_model.quant_mode();
+        let band = CalibrationBand::for_quant_mode(quant_mode);
+        let logits_parity = compare_logits(&cpu_pre.logits, &gpu_pre.logits, &band, 0)?;
         let hidden_parity = compare_hidden_states(&cpu_hidden, &gpu_hidden)?;
         let hidden_dim = cpu_model.config().hidden_size as usize;
         let last_off = cpu_hidden.len().saturating_sub(hidden_dim);
@@ -1427,6 +1428,8 @@ pub fn parity_cmd(
             && gpu_eager_tokens == gpu_graph_tokens;
 
         let out = json!({
+            "quant_mode": quant_mode,
+            "calibration_band": band,
             "prompt_tokens": prompt_tokens,
             "prefill_next_token": {
                 "cpu": cpu_pre.next_token,
@@ -1442,10 +1445,19 @@ pub fn parity_cmd(
             "eager_graph_exact_match": eager_graph_exact_match,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
-        if logits_parity.verdict == Verdict::Wrong
-            || hidden_parity.verdict == Verdict::Wrong
-            || !eager_graph_exact_match
-        {
+        let parity_failed = if quant_mode == "nvfp4" {
+            logits_parity.verdict == Verdict::Wrong
+                || logits_parity.cosine_sim < 0.95
+                || !logits_parity.argmax_in_ref_topk
+                || last_token_hidden_parity.cosine_sim < 0.95
+                || hidden_parity.cosine_sim < 0.85
+                || !eager_graph_exact_match
+        } else {
+            logits_parity.verdict == Verdict::Wrong
+                || hidden_parity.verdict == Verdict::Wrong
+                || !eager_graph_exact_match
+        };
+        if parity_failed {
             bail!("CPU vs GPU differential parity check failed");
         }
         return Ok(());

@@ -871,6 +871,173 @@ fn decode_pred(
     }
 }
 
+struct SpecDepthArbiter {
+    k_max: usize,
+    alpha: [f64; 15],
+    beta: [f64; 15],
+    draft_step_ms: f64,
+    verify_ms: f64,
+    plain_ms: f64,
+    has_draft_obs: bool,
+    has_verify_obs: bool,
+    has_plain_obs: bool,
+    rounds: usize,
+    cooldown_steps: usize,
+    cooldown_budget: usize,
+    probe_due: bool,
+}
+
+impl SpecDepthArbiter {
+    fn new(draft_k: usize) -> Self {
+        Self {
+            k_max: draft_k.clamp(1, 15),
+            alpha: [1.6; 15],
+            beta: [1.4; 15],
+            draft_step_ms: 0.0,
+            verify_ms: 0.0,
+            plain_ms: 0.0,
+            has_draft_obs: false,
+            has_verify_obs: false,
+            has_plain_obs: false,
+            rounds: 0,
+            cooldown_steps: 0,
+            cooldown_budget: 16,
+            probe_due: false,
+        }
+    }
+
+    fn observe_round(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        draft_ms: f64,
+        draft_calls: usize,
+        verify_ms: f64,
+    ) {
+        let decay = 0.90;
+        let cap = 24.0;
+        for i in 0..drafted.min(self.alpha.len()) {
+            let is_accept = i < accepted;
+            if is_accept {
+                self.alpha[i] = self.alpha[i] * decay + 1.0;
+                self.beta[i] *= decay;
+            } else {
+                self.alpha[i] *= decay;
+                self.beta[i] = self.beta[i] * decay + 1.0;
+            }
+            let sum = self.alpha[i] + self.beta[i];
+            if sum > cap {
+                let s = cap / sum;
+                self.alpha[i] *= s;
+                self.beta[i] *= s;
+            }
+            if !is_accept {
+                break;
+            }
+        }
+
+        if draft_calls > 0 && draft_ms.is_finite() && draft_ms > 0.0 {
+            let per_step = draft_ms / (draft_calls as f64);
+            if self.has_draft_obs {
+                self.draft_step_ms = 0.75 * self.draft_step_ms + 0.25 * per_step;
+            } else {
+                self.draft_step_ms = per_step;
+                self.has_draft_obs = true;
+            }
+        }
+
+        if verify_ms.is_finite() && verify_ms > 0.0 {
+            if self.has_verify_obs {
+                self.verify_ms = 0.75 * self.verify_ms + 0.25 * verify_ms;
+            } else {
+                self.verify_ms = verify_ms;
+                self.has_verify_obs = true;
+            }
+        }
+
+        self.rounds += 1;
+    }
+
+    fn observe_plain_step(&mut self, step_ms: f64) {
+        if step_ms.is_finite() && step_ms > 0.0 {
+            if self.has_plain_obs {
+                self.plain_ms = 0.75 * self.plain_ms + 0.25 * step_ms;
+            } else {
+                self.plain_ms = step_ms;
+                self.has_plain_obs = true;
+            }
+        }
+    }
+
+    fn consume_cooldown_step(&mut self) {
+        if self.cooldown_steps > 0 {
+            self.cooldown_steps -= 1;
+            if self.cooldown_steps == 0 {
+                self.probe_due = true;
+            }
+        }
+    }
+
+    fn expected_tokens(&self, k: usize) -> f64 {
+        let mut expected = 1.0;
+        let mut surv = 1.0;
+        for i in 0..k.min(self.alpha.len()) {
+            let denom = (self.alpha[i] + self.beta[i]).max(1e-9);
+            let p_i = self.alpha[i] / denom;
+            surv *= p_i;
+            expected += surv;
+        }
+        expected
+    }
+
+    fn best_nonzero_k(&self, cap: usize) -> (usize, f64) {
+        let mut best_k = 1usize;
+        let mut best_rate = f64::NEG_INFINITY;
+        for k in 1..=cap {
+            let round_ms = ((k as f64) * self.draft_step_ms + self.verify_ms).max(1e-6);
+            let rate = self.expected_tokens(k) / round_ms;
+            if rate > best_rate {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+        (best_k, best_rate)
+    }
+
+    fn choose_k(&mut self, max_allowed: usize) -> usize {
+        let cap = self.k_max.min(max_allowed);
+        if cap == 0 {
+            return 0;
+        }
+        if self.rounds == 0 {
+            return cap.min(4);
+        }
+        if self.cooldown_steps > 0 {
+            return 0;
+        }
+        if !self.has_plain_obs {
+            return 0;
+        }
+        if self.probe_due {
+            self.probe_due = false;
+            return self.best_nonzero_k(cap).0.min(2).max(1);
+        }
+        if !self.has_draft_obs || !self.has_verify_obs {
+            return cap.min(2);
+        }
+        let plain_rate = 1.0 / self.plain_ms.max(1e-6);
+        let (best_k, best_rate) = self.best_nonzero_k(cap);
+        if plain_rate > best_rate {
+            self.cooldown_steps = self.cooldown_budget;
+            self.cooldown_budget = (self.cooldown_budget * 2).min(64);
+            0
+        } else {
+            self.cooldown_budget = 16;
+            best_k
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate_speculative_greedy_fast<F>(
     target: &mut LoadedModel,
@@ -1025,6 +1192,8 @@ where
     draft_init.extend_from_slice(prompt_ids);
     draft_init.push(first_tok);
     let (mut cur_draft_tok, _) = draft.prefill_greedy(draft_slot, &draft_init)?;
+    let mut draft_synced_len = prompt_ids.len() + 1;
+    let mut arbiter = SpecDepthArbiter::new(k_step);
     let decode_start = Instant::now();
     let mut pending_tok = first_tok;
 
@@ -1079,13 +1248,17 @@ where
                     break;
                 }
                 let _ = target.decode_step_greedy(slot, pending_tok)?; // ignore: KV state advanced; forced token already emitted
-                cur_draft_tok = draft.decode_step_greedy(draft_slot, ftok)?.0;
                 pending_tok = ftok;
                 continue;
             }
 
             let need_logits = next_step_needs_logits(sampling, &history, guard.as_deref());
-            let picked = match decode_pred(target, slot, pending_tok, need_logits)? {
+            let t_plain = Instant::now();
+            let pred = decode_pred(target, slot, pending_tok, need_logits)?;
+            if !need_logits {
+                arbiter.observe_plain_step(t_plain.elapsed().as_secs_f64() * 1000.0);
+            }
+            let picked = match pred {
                 StepPred::Greedy(t) => Some(t),
                 StepPred::Logits(logits) => pick_single_step_token(
                     &logits,
@@ -1135,12 +1308,56 @@ where
             {
                 break;
             }
-            cur_draft_tok = draft.decode_step_greedy(draft_slot, tok)?.0;
             pending_tok = tok;
             continue;
         }
 
-        let block_k = k_step.min(remaining_gen - 1).min(remaining_ctx - 1);
+        let max_block = k_step.min(remaining_gen - 1).min(remaining_ctx - 1);
+        let block_k = arbiter.choose_k(max_block);
+        if block_k == 0 {
+            let t_plain = Instant::now();
+            let (tok, _) = target.decode_step_greedy(slot, pending_tok)?;
+            arbiter.observe_plain_step(t_plain.elapsed().as_secs_f64() * 1000.0);
+            arbiter.consume_cooldown_step();
+
+            let is_eos = target.config().eos_token_ids.contains(&tok)
+                || target.tokenizer().eos_id() == Some(tok);
+            generated.push(tok);
+            if track_history {
+                history.push(tok);
+            }
+            let cont = on_token(tok);
+            let guard_stop = if !is_eos
+                && let Some(g) = guard.as_deref_mut()
+            {
+                let piece = utf8.push(tok, target.tokenizer(), &mut piece_buf);
+                g.observe_token(tok, piece, false) == GuardAction::StopRepetition
+            } else {
+                false
+            };
+            if guard_stop {
+                repetition_stopped = true;
+            }
+            if !cont
+                || is_eos
+                || guard_stop
+                || generated.len() >= max_new_tokens
+                || committed_len + 1 >= max_ctx
+            {
+                break;
+            }
+            pending_tok = tok;
+            continue;
+        }
+
+        if draft_synced_len < committed_len {
+            let missed_start = draft_synced_len - prompt_ids.len();
+            let missed = &generated[missed_start..];
+            let catchup = draft.verify_tokens_greedy(draft_slot, missed)?;
+            cur_draft_tok = *catchup.last().expect("missed tokens non-empty");
+        }
+
+        let t_draft = Instant::now();
         let mut draft_tokens = Vec::with_capacity(block_k);
         draft_tokens.push(cur_draft_tok);
         let mut prev_d = cur_draft_tok;
@@ -1149,6 +1366,8 @@ where
             draft_tokens.push(next_d);
             prev_d = next_d;
         }
+        let mut draft_time_ms = t_draft.elapsed().as_secs_f64() * 1000.0;
+        let mut draft_calls = block_k.saturating_sub(1);
         drafted_tokens_total += draft_tokens.len();
 
         let mut verify_batch = Vec::with_capacity(block_k + 1);
@@ -1171,8 +1390,10 @@ where
         };
 
         let mut accepted = Vec::with_capacity(block_k + 1);
-        if !dry_triggers_in_block {
+        let verify_ms = if !dry_triggers_in_block {
+            let t_ver = Instant::now();
             let target_preds = target.verify_tokens_greedy(slot, &verify_batch)?;
+            let elapsed_ms = t_ver.elapsed().as_secs_f64() * 1000.0;
             let mut mismatch = false;
             for i in 0..block_k {
                 let expected = target_preds[i];
@@ -1187,6 +1408,7 @@ where
             if !mismatch && let Some(&bonus) = target_preds.get(block_k) {
                 accepted.push(bonus);
             }
+            elapsed_ms
         } else {
             let verified_rows = target.verify_tokens_with_logits(slot, &verify_batch)?;
             let mut cand_hist = history.clone();
@@ -1227,7 +1449,8 @@ where
             {
                 accepted.push(bonus);
             }
-        }
+            0.0
+        };
 
         if accepted.is_empty() {
             target.rewind_slot(slot, committed_len - 1)?;
@@ -1289,17 +1512,29 @@ where
         }
 
         let new_pending = accepted[commit_count - 1];
+        let t_resync = Instant::now();
         if commit_count <= block_k {
             let draft_keep = committed_len + commit_count - 1;
             if draft.sequence_len(draft_slot)? > draft_keep {
                 draft.rewind_slot(draft_slot, draft_keep)?;
             }
             cur_draft_tok = draft.decode_step_greedy(draft_slot, new_pending)?.0;
+            draft_calls += 1;
         } else {
             let tail_toks = [draft_tokens[block_k - 1], new_pending];
             let tail = draft.verify_tokens_greedy(draft_slot, &tail_toks)?;
             cur_draft_tok = *tail.last().expect("two tail predictions returned");
+            draft_calls += 2;
         }
+        draft_time_ms += t_resync.elapsed().as_secs_f64() * 1000.0;
+        draft_synced_len = committed_len + commit_count;
+        arbiter.observe_round(
+            block_k,
+            matching_draft,
+            draft_time_ms,
+            draft_calls,
+            verify_ms,
+        );
         pending_tok = new_pending;
     }
 
@@ -1588,5 +1823,74 @@ mod tests {
             assert_eq!(spec_diff, expected);
             assert!(stats_diff.drafted_tokens > 0);
         }
+    }
+
+    #[test]
+    fn spec_depth_arbiter_bypasses_slow_low_accept_and_scales_fast_high_accept() {
+        let mut slow_arb = SpecDepthArbiter::new(4);
+        assert_eq!(slow_arb.choose_k(4), 4);
+        slow_arb.observe_plain_step(5.2);
+        slow_arb.observe_round(4, 0, 2.8 * 4.0, 4, 5.5);
+        slow_arb.observe_round(4, 0, 2.8 * 4.0, 4, 5.5);
+        assert_eq!(slow_arb.choose_k(4), 0);
+        for _ in 0..15 {
+            slow_arb.consume_cooldown_step();
+            assert_eq!(slow_arb.choose_k(4), 0);
+        }
+        slow_arb.consume_cooldown_step();
+        let probe_k = slow_arb.choose_k(4);
+        assert!((1..=2).contains(&probe_k));
+
+        let mut fast_arb = SpecDepthArbiter::new(8);
+        fast_arb.observe_plain_step(8.0);
+        for _ in 0..6 {
+            fast_arb.observe_round(6, 6, 6.0, 6, 6.0);
+        }
+        let chosen = fast_arb.choose_k(8);
+        assert!(chosen >= 4, "expected deep draft for fast high-accept pair, got {chosen}");
+    }
+
+    #[test]
+    fn oracle_speculative_adaptive_bypass_and_reprobe_matches_target_only() {
+        let hw = SyntheticHardwareProbe::with_single_card(0, 16, (0, 0))
+            .probe()
+            .unwrap();
+        let cfg = ModelConfig::tiny_dense();
+        let target_bytes = build_synthetic_gguf_bytes(&cfg, 0x2026).unwrap();
+        let diff_bytes = build_synthetic_gguf_bytes(&cfg, 0x7777).unwrap();
+
+        let target_gguf = GgufArchive::from_bytes(target_bytes).unwrap();
+        let diff_gguf = GgufArchive::from_bytes(diff_bytes).unwrap();
+
+        let mut target =
+            LoadedModel::load_from_source(&target_gguf, Some(cfg.clone()), None, &hw).unwrap();
+        let mut diff_draft =
+            LoadedModel::load_from_source(&diff_gguf, Some(cfg), None, &hw).unwrap();
+
+        let prompt = [1u32, 17, 42, 65, 99];
+        let expected = run_target_only_greedy(&mut target, &prompt, 48);
+        assert_eq!(expected.len(), 48);
+
+        let (spec_diff, stats_diff) = generate_speculative_stream(
+            &mut target,
+            &mut diff_draft,
+            0,
+            &prompt,
+            48,
+            4,
+            &SamplingParams::default(),
+            None,
+            None,
+            None,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(spec_diff, expected);
+        assert!(stats_diff.drafted_tokens > 0);
+        assert!(
+            stats_diff.drafted_tokens < 48,
+            "expected arbiter cooldown to keep drafted_tokens bounded, got {}",
+            stats_diff.drafted_tokens
+        );
     }
 }

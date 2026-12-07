@@ -586,6 +586,14 @@ impl LoadedModel {
         }
     }
 
+    pub fn quant_mode(&self) -> &'static str {
+        match &self.backend {
+            ExecutionBackend::Cpu(_) => "f32",
+            ExecutionBackend::Qwen4(_) => "nvfp4",
+            ExecutionBackend::Ptx(eng) => eng.quant_mode(),
+        }
+    }
+
     pub fn is_cuda(&self) -> bool {
         matches!(
             self.backend,

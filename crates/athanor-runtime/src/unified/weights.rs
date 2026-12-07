@@ -538,6 +538,42 @@ fn effective_quant_mode(mode: DenseQuantMode, cols: usize) -> DenseQuantMode {
     }
 }
 
+fn nvfp4_lm_head_mode(
+    mode: DenseQuantMode,
+    num_layers: usize,
+    vocab_size: usize,
+) -> DenseQuantMode {
+    match mode {
+        DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad => {
+            if num_layers >= 8 && vocab_size >= 8192 {
+                DenseQuantMode::Fp8
+            } else {
+                DenseQuantMode::Nvfp4NoHad
+            }
+        }
+        other => other,
+    }
+}
+
+fn nvfp4_layer_modes(
+    mode: DenseQuantMode,
+    num_layers: usize,
+    layer_idx: usize,
+) -> (DenseQuantMode, DenseQuantMode) {
+    match mode {
+        DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad if num_layers >= 8 => {
+            if layer_idx == 0 || layer_idx + 1 == num_layers {
+                (DenseQuantMode::Fp8, DenseQuantMode::Fp8)
+            } else if layer_idx <= 2 {
+                (mode, DenseQuantMode::Fp8)
+            } else {
+                (mode, mode)
+            }
+        }
+        other => (other, other),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upload_quant_linear(
     ctx: &CudaDriverContext,
@@ -1124,10 +1160,8 @@ pub fn load_unified_weights(
     )?;
     let final_norm = upload_slice(ctx, stream, &final_norm_vec)?;
 
-    let lm_mode = match mode {
-        DenseQuantMode::Nvfp4 => DenseQuantMode::Nvfp4NoHad,
-        other => other,
-    };
+    let num_layers = cfg.layer_kinds.len();
+    let lm_mode = nvfp4_lm_head_mode(mode, num_layers, cfg.vocab_size as usize);
     let lm_head = match try_load_matrix_candidates(
         source,
         &[
@@ -1167,6 +1201,7 @@ pub fn load_unified_weights(
                 "Unified PTX backend supports Attention + MoE models; GDN hybrids use Qwen4 or CPU backend".into(),
             ));
         }
+        let (layer_mode, down_mode) = nvfp4_layer_modes(mode, num_layers, l);
         let spec = cfg.layer_attn_spec(l);
         let q_dim = (spec.num_heads * spec.head_dim) as usize;
         let kv_dim = (spec.num_kv_heads * spec.head_dim) as usize;
@@ -1218,8 +1253,8 @@ pub fn load_unified_weights(
             &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
         )?;
 
-        let q_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, q_mat, mode)?;
-        let k_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, k_mat, mode)?;
+        let q_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, q_mat, layer_mode)?;
+        let k_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, k_mat, layer_mode)?;
         let v_proj = match v_mat {
             Some(vm) => Some(upload_quant_linear(
                 ctx,
@@ -1227,11 +1262,11 @@ pub fn load_unified_weights(
                 kernels,
                 &mut scratch,
                 vm,
-                mode,
+                layer_mode,
             )?),
             None => None,
         };
-        let o_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, o_mat, mode)?;
+        let o_proj = upload_quant_linear(ctx, stream, kernels, &mut scratch, o_mat, layer_mode)?;
 
         let q_bias = match try_load_f32_candidates(
             source,
@@ -1408,8 +1443,10 @@ pub fn load_unified_weights(
             let (shared_gate_up, shared_down, shared_inter) = match shared_mats {
                 Some((sg, su, sd)) => {
                     let s_inter = sg.rows() as u32;
-                    let sgu = upload_gated_pair(ctx, stream, kernels, &mut scratch, sg, su, mode)?;
-                    let sdn = upload_quant_linear(ctx, stream, kernels, &mut scratch, sd, mode)?;
+                    let sgu =
+                        upload_gated_pair(ctx, stream, kernels, &mut scratch, sg, su, layer_mode)?;
+                    let sdn =
+                        upload_quant_linear(ctx, stream, kernels, &mut scratch, sd, down_mode)?;
                     (Some(sgu), Some(sdn), s_inter)
                 }
                 None => (None, None, 0),
@@ -1452,8 +1489,9 @@ pub fn load_unified_weights(
                 &layer_candidates(l, &["ffn_down.weight"], &["mlp.down_proj.weight"]),
             )?;
             let dense_inter = gate.rows() as u32;
-            let gate_up = upload_gated_pair(ctx, stream, kernels, &mut scratch, gate, up, mode)?;
-            let down_q = upload_quant_linear(ctx, stream, kernels, &mut scratch, down, mode)?;
+            let gate_up =
+                upload_gated_pair(ctx, stream, kernels, &mut scratch, gate, up, layer_mode)?;
+            let down_q = upload_quant_linear(ctx, stream, kernels, &mut scratch, down, down_mode)?;
             UnifiedFfnWeights::Dense {
                 gate_up,
                 down: down_q,
@@ -1495,4 +1533,40 @@ pub fn load_unified_weights(
         lm_head_nvfp4_scale2,
         total_vram_bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DenseQuantMode, nvfp4_layer_modes, nvfp4_lm_head_mode};
+
+    #[test]
+    fn nvfp4_mixed_precision_policy_protects_real_models_only() {
+        assert_eq!(
+            nvfp4_lm_head_mode(DenseQuantMode::Nvfp4, 2, 2048),
+            DenseQuantMode::Nvfp4NoHad
+        );
+        assert_eq!(nvfp4_layer_modes(DenseQuantMode::Nvfp4, 2, 0), (DenseQuantMode::Nvfp4, DenseQuantMode::Nvfp4));
+        assert_eq!(nvfp4_layer_modes(DenseQuantMode::Nvfp4, 2, 1), (DenseQuantMode::Nvfp4, DenseQuantMode::Nvfp4));
+
+        assert_eq!(
+            nvfp4_lm_head_mode(DenseQuantMode::Nvfp4, 28, 151936),
+            DenseQuantMode::Fp8
+        );
+        assert_eq!(
+            nvfp4_lm_head_mode(DenseQuantMode::Nvfp4NoHad, 28, 151936),
+            DenseQuantMode::Fp8
+        );
+        assert_eq!(nvfp4_layer_modes(DenseQuantMode::Nvfp4, 28, 0), (DenseQuantMode::Fp8, DenseQuantMode::Fp8));
+        assert_eq!(nvfp4_layer_modes(DenseQuantMode::Nvfp4, 28, 1), (DenseQuantMode::Nvfp4, DenseQuantMode::Fp8));
+        assert_eq!(nvfp4_layer_modes(DenseQuantMode::Nvfp4, 28, 2), (DenseQuantMode::Nvfp4, DenseQuantMode::Fp8));
+        assert_eq!(nvfp4_layer_modes(DenseQuantMode::Nvfp4, 28, 3), (DenseQuantMode::Nvfp4, DenseQuantMode::Nvfp4));
+        assert_eq!(nvfp4_layer_modes(DenseQuantMode::Nvfp4, 28, 27), (DenseQuantMode::Fp8, DenseQuantMode::Fp8));
+
+        for mode in [DenseQuantMode::Bf16, DenseQuantMode::Fp8] {
+            assert_eq!(nvfp4_lm_head_mode(mode, 28, 151936), mode);
+            for l in 0..28 {
+                assert_eq!(nvfp4_layer_modes(mode, 28, l), (mode, mode));
+            }
+        }
+    }
 }

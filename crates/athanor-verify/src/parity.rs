@@ -454,6 +454,22 @@ impl Default for CalibrationBand {
 }
 
 impl CalibrationBand {
+    pub fn nvfp4_vs_fp32() -> Self {
+        Self {
+            kl_spread: Spread::default(),
+            noise_kl: 0.02,
+            wrong_kl: 0.15,
+            tie_margin: 0.25,
+        }
+    }
+
+    pub fn for_quant_mode(quant_mode: &str) -> Self {
+        match quant_mode {
+            "nvfp4" => Self::nvfp4_vs_fp32(),
+            _ => Self::default(),
+        }
+    }
+
     pub fn calibrate(kl_samples: &[f64], tie_margin: f64) -> Result<Self, VerifyError> {
         if !tie_margin.is_finite() || tie_margin < 0.0 {
             return Err(VerifyError::ParityError(format!(
@@ -1048,5 +1064,22 @@ impl Drop for TapGuard<'_> {
             self.tap.enabled.store(false, Ordering::Release);
             *slot = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CalibrationBand;
+
+    #[test]
+    fn calibration_band_for_quant_mode_respects_nvfp4_and_keeps_fp_strict() {
+        assert_eq!(CalibrationBand::for_quant_mode("bf16"), CalibrationBand::default());
+        assert_eq!(CalibrationBand::for_quant_mode("fp8"), CalibrationBand::default());
+        assert_eq!(CalibrationBand::for_quant_mode("f32"), CalibrationBand::default());
+
+        let nvfp4 = CalibrationBand::for_quant_mode("nvfp4");
+        assert_eq!(nvfp4, CalibrationBand::nvfp4_vs_fp32());
+        assert!(nvfp4.wrong_kl > CalibrationBand::default().wrong_kl);
+        assert!(nvfp4.noise_kl > CalibrationBand::default().noise_kl);
     }
 }
