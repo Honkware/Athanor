@@ -575,6 +575,15 @@ impl GpuQuantScratch {
         }
         Ok(())
     }
+
+    pub fn shrink(&mut self, ctx: &CudaDriverContext, max_elems: usize) -> Result<(), QuantError> {
+        if max_elems < self.max_elems {
+            let next = max_elems.max(1);
+            self.bf16_stage = ctx.alloc(next * 2)?;
+            self.max_elems = next;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn tensor_u16_bf16(source: &dyn TensorSource, name: &str) -> Result<Vec<u16>, RuntimeError> {
@@ -1120,11 +1129,18 @@ pub fn load_qwen4_and_dflash(
     dims: &Qwen4Dims,
     opts: &Qwen4Options,
 ) -> Result<(Qwen4Weights, Option<HostPleStore>, Option<DFlash2Module>), RuntimeError> {
+    if matches!(opts.lm_head_quant, DenseQuantMode::Fp8) {
+        return Err(RuntimeError::InvalidArgument(
+            "Qwen4 lm_head_quant must be bf16 or nvfp4 (fp8 is unsupported on Qwen4 LM head)"
+                .into(),
+        ));
+    }
     let archive = SafetensorsArchive::open(dir)?;
     let mut scratch = GpuQuantScratch::new(ctx, dims.vocab_size * dims.hidden_size)?;
 
     let embed_bf16 = tensor_u16_bf16(&archive, "model.language_model.embed_tokens.weight")?;
     let embed_tokens = upload_slice(ctx, stream, &embed_bf16)?;
+    drop(embed_bf16);
 
     let lm_bf16 = tensor_u16_bf16(&archive, "lm_head.weight")?;
     let lm_mode = match opts.lm_head_quant {
@@ -1237,6 +1253,15 @@ pub fn load_qwen4_and_dflash(
         }
         _ => hc_idx.compute_bounds_cpu_bf16(&lm_bf16)?,
     };
+    drop(lm_bf16);
+    stream.sync()?;
+    let body_scratch_elems = (dims.num_heads * dims.head_dim * 2 * dims.hidden_size)
+        .max(dims.hc_count * dims.hidden_size * dims.hidden_size)
+        .max(dims.moe_inter * dims.hidden_size)
+        .max(dims.shared_inter * 2 * dims.hidden_size)
+        .max(dims.gdn_d_tot * dims.hidden_size)
+        .max(65536);
+    scratch.shrink(ctx, body_scratch_elems)?;
 
     let centroids_bf16_vec: Vec<u16> = hc_bounds
         .cone_centroids

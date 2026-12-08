@@ -1179,6 +1179,7 @@ fn is_metadata_or_template_file(path: &str) -> bool {
         || lower.ends_with(".safetensors.index.json")
         || lower == "dflash2/config.json"
         || lower == "tokenizer-compat/tokenizer.json"
+        || lower == "tokenizer-compat/tokenizer_config.json"
 }
 
 fn is_mmproj_path(path: &str) -> bool {

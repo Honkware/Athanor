@@ -2,6 +2,7 @@ use crate::checkpoint::{QuantError, SafetensorsArchive, TensorSource};
 use athanor_ir::model::DType;
 use half::bf16;
 use memmap2::Mmap;
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 
@@ -87,8 +88,8 @@ impl PleParams {
 /// Zero-VRAM host-RAM mmap store for Qwen4-35B-A3B 128-shard FP8 PLE n-gram tables.
 pub struct HostPleStore {
     params: PleParams,
-    _ple_mmap: Mmap,
-    shard_offsets: [usize; PLE_SHARDS],
+    mmaps: Vec<Mmap>,
+    shard_locs: [(u16, usize); PLE_SHARDS],
 }
 
 impl HostPleStore {
@@ -159,27 +160,25 @@ impl HostPleStore {
             }
         };
 
-        // Locate file containing shards (prefer model-fp8-mtp-ple.safetensors if present).
-        let shard_src_path = if let Some(ref pa) = ple_archive
-            && pa.tensor_meta(&format!("{PREFIX}ngram_embedding.shard_0.weight")).is_some()
+        // Prefer standalone model-fp8-mtp-ple.safetensors when present; otherwise read sharded PLE tensors from main_archive.
+        let first_shard_name = format!("{PREFIX}ngram_embedding.shard_0.weight");
+        let shard_archive = if let Some(ref pa) = ple_archive
+            && pa.tensor_meta(&first_shard_name).is_some()
         {
-            ple_file.clone()
+            pa
+        } else if main_archive.tensor_meta(&first_shard_name).is_some() {
+            main_archive
         } else {
-            return Err(QuantError::MissingTensor(format!(
-                "{PREFIX}ngram_embedding.shard_0.weight (model-fp8-mtp-ple.safetensors not found)"
-            )));
+            return Err(QuantError::MissingTensor(first_shard_name));
         };
 
-        let pa = ple_archive.as_ref().expect("checked ple_archive");
-        let file = File::open(&shard_src_path)?;
-        // SAFETY: shard file is opened read-only and immutable for lifetime of HostPleStore.
-        let mmap = unsafe { Mmap::map(&file)? };
-
-        let mut shard_offsets = [0usize; PLE_SHARDS];
+        let mut file_to_mmap = HashMap::<usize, u16>::new();
+        let mut mmaps = Vec::<Mmap>::new();
+        let mut shard_locs = [(0u16, 0usize); PLE_SHARDS];
         let mut shard_rows = 0u64;
-        for (s, slot) in shard_offsets.iter_mut().enumerate() {
+        for (s, slot) in shard_locs.iter_mut().enumerate() {
             let name = format!("{PREFIX}ngram_embedding.shard_{s}.weight");
-            let meta = pa
+            let meta = shard_archive
                 .tensor_meta(&name)
                 .ok_or_else(|| QuantError::MissingTensor(name.clone()))?;
             if meta.dtype != Some(DType::F8E4m3)
@@ -198,14 +197,30 @@ impl HostPleStore {
                     "unequal shard row count in {name}"
                 )));
             }
+            let mmap_idx = match file_to_mmap.get(&meta.range.file_index).copied() {
+                Some(idx) => idx,
+                None => {
+                    let path = shard_archive
+                        .shard_path(meta.range.file_index)
+                        .unwrap_or(ple_file.as_path());
+                    let file = File::open(path)?;
+                    // SAFETY: shard file is opened read-only and immutable for lifetime of HostPleStore.
+                    let mmap = unsafe { Mmap::map(&file)? };
+                    let idx = u16::try_from(mmaps.len())
+                        .map_err(|_| QuantError::OutOfBounds("PLE mmap count overflow".into()))?;
+                    mmaps.push(mmap);
+                    file_to_mmap.insert(meta.range.file_index, idx);
+                    idx
+                }
+            };
             let off = usize::try_from(meta.range.offset)
                 .map_err(|_| QuantError::OutOfBounds("PLE shard offset overflow".into()))?;
             let len = usize::try_from(meta.range.len)
                 .map_err(|_| QuantError::OutOfBounds("PLE shard len overflow".into()))?;
-            if off.saturating_add(len) > mmap.len() {
+            if off.saturating_add(len) > mmaps[mmap_idx as usize].len() {
                 return Err(QuantError::OutOfBounds(format!("PLE shard {s} out of bounds")));
             }
-            *slot = off;
+            *slot = (mmap_idx, off);
         }
 
         let total_rows = shard_rows
@@ -232,8 +247,8 @@ impl HostPleStore {
                 total_rows,
                 eos,
             },
-            _ple_mmap: mmap,
-            shard_offsets,
+            mmaps,
+            shard_locs,
         })
     }
 
@@ -263,7 +278,6 @@ impl HostPleStore {
         self.params
             .compute_row_ids(tokens, history, row_ids_scratch)?;
         let shard_rows = self.params.shard_rows as usize;
-        let data: &[u8] = &self._ple_mmap;
         for (i, &global_row) in row_ids_scratch[..tokens.len() * PLE_NGRAM_HEADS]
             .iter()
             .enumerate()
@@ -271,10 +285,11 @@ impl HostPleStore {
             let r = global_row as usize;
             let shard = r / shard_rows;
             let local_row = r - shard * shard_rows;
-            let src_start = self.shard_offsets[shard] + local_row * PLE_ROW_BYTES;
+            let (mmap_idx, shard_off) = self.shard_locs[shard];
+            let src_start = shard_off + local_row * PLE_ROW_BYTES;
             let dst_start = i * PLE_ROW_BYTES;
             out_fp8_bytes[dst_start..dst_start + PLE_ROW_BYTES]
-                .copy_from_slice(&data[src_start..src_start + PLE_ROW_BYTES]);
+                .copy_from_slice(&self.mmaps[mmap_idx as usize][src_start..src_start + PLE_ROW_BYTES]);
         }
         Ok(history.advance(tokens, self.params.eos))
     }

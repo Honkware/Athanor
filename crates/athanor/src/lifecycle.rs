@@ -190,8 +190,12 @@ fn read_template_files(base_dir: Option<&Path>) -> (Option<String>, Option<Strin
     } else {
         dir.parent().unwrap_or_else(|| Path::new("."))
     };
-    let tok_cfg = std::fs::read_to_string(search_dir.join("tokenizer_config.json")).ok();
-    let jinja = std::fs::read_to_string(search_dir.join("chat_template.jinja")).ok();
+    let tok_cfg = ["tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"]
+        .into_iter()
+        .find_map(|rel| std::fs::read_to_string(search_dir.join(rel)).ok());
+    let jinja = ["chat_template.jinja", "tokenizer-compat/chat_template.jinja"]
+        .into_iter()
+        .find_map(|rel| std::fs::read_to_string(search_dir.join(rel)).ok());
     (tok_cfg, jinja)
 }
 
@@ -1301,4 +1305,34 @@ pub fn spawn_idle_reaper(supervisor: ModelSupervisor, idle_after: Duration) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_template_files;
+    use std::fs;
+
+    #[test]
+    fn read_template_files_falls_back_to_tokenizer_compat() {
+        let dir = std::env::temp_dir().join(format!(
+            "athanor_lifecycle_tpl_{}",
+            std::process::id()
+        ));
+        let compat = dir.join("tokenizer-compat");
+        fs::create_dir_all(&compat).unwrap();
+        fs::write(compat.join("chat_template.jinja"), "{{ compat_tpl }}").unwrap();
+        fs::write(compat.join("tokenizer_config.json"), r#"{"chat_template":"c"}"#).unwrap();
+
+        let (cfg, jinja) = read_template_files(Some(&dir));
+        assert_eq!(cfg.as_deref(), Some(r#"{"chat_template":"c"}"#));
+        assert_eq!(jinja.as_deref(), Some("{{ compat_tpl }}"));
+
+        fs::write(dir.join("chat_template.jinja"), "{{ root_tpl }}").unwrap();
+        fs::write(dir.join("tokenizer_config.json"), r#"{"chat_template":"r"}"#).unwrap();
+        let (cfg2, jinja2) = read_template_files(Some(&dir));
+        assert_eq!(cfg2.as_deref(), Some(r#"{"chat_template":"r"}"#));
+        assert_eq!(jinja2.as_deref(), Some("{{ root_tpl }}"));
+
+        let _ = fs::remove_dir_all(&dir); // ignore: best-effort cleanup of temp test dir
+    }
 }

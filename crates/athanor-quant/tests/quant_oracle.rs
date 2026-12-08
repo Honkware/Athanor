@@ -1090,3 +1090,141 @@ fn oracle_hypercone_dual_bound_exact_top1() {
     assert!(dual_cone_hits * 2 < total_cone_evals, "expected >50% pruning on clustered cones, kept {dual_cone_hits}/{total_cone_evals}");
 }
 
+#[test]
+fn oracle_host_ple_store_multishard_safetensors() {
+    use athanor_quant::ple::{
+        HostPleStore, NgramHistory, PLE_NGRAM_HEADS, PLE_ROW_BYTES, PLE_SHARDS, PLE_TOKEN_BYTES,
+    };
+
+    const PREFIX: &str = "model.language_model.layers.1.ple.ple_embedding.";
+    let dir = TempDir::new("ple_multishard");
+    let shard_rows = 4usize;
+
+    let multipliers = [1_000_003i64, 1_000_033i64, 1_000_037i64];
+    let head_sizes = [32i64; PLE_NGRAM_HEADS];
+    let head_offsets: Vec<i64> = (0..PLE_NGRAM_HEADS).map(|h| (h as i64) * 32).collect();
+    let mult_bytes: Vec<u8> = multipliers.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let size_bytes: Vec<u8> = head_sizes.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let off_bytes: Vec<u8> = head_offsets.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let scale_bytes: Vec<u8> = 0.025f32.to_le_bytes().to_vec();
+
+    let mut shard_data: Vec<(String, Vec<u8>)> = Vec::with_capacity(PLE_SHARDS);
+    for s in 0..PLE_SHARDS {
+        let mut buf = vec![0u8; shard_rows * PLE_ROW_BYTES];
+        for r in 0..shard_rows {
+            for b in 0..PLE_ROW_BYTES {
+                buf[r * PLE_ROW_BYTES + b] = ((s * 17 + r * 31 + b * 7) % 120 + 1) as u8;
+            }
+        }
+        shard_data.push((format!("{PREFIX}ngram_embedding.shard_{s}.weight"), buf));
+    }
+
+    let mult_name = format!("{PREFIX}layer_multipliers");
+    let sizes_name = format!("{PREFIX}ngram_heads_vocab_sizes");
+    let offs_name = format!("{PREFIX}ngram_heads_offsets");
+    let scale_name = format!("{PREFIX}ngram_embedding.weight_scale");
+
+    let mut f0_tensors: Vec<(&str, DType, &[u64], &[u8])> = vec![
+        (&mult_name, DType::I64, &[3][..], &mult_bytes),
+        (&sizes_name, DType::I64, &[16][..], &size_bytes),
+        (&offs_name, DType::I64, &[16][..], &off_bytes),
+        (&scale_name, DType::F32, &[1][..], &scale_bytes),
+    ];
+    let mut f1_tensors: Vec<(&str, DType, &[u64], &[u8])> = Vec::new();
+    let mut f2_tensors: Vec<(&str, DType, &[u64], &[u8])> = Vec::new();
+    let shard_shape = [shard_rows as u64, PLE_ROW_BYTES as u64];
+    let mut weight_map = serde_json::Map::new();
+    let shard_files = [
+        "model-00001-of-00003.safetensors",
+        "model-00002-of-00003.safetensors",
+        "model-00003-of-00003.safetensors",
+    ];
+    for name in [&mult_name, &sizes_name, &offs_name, &scale_name] {
+        weight_map.insert(name.clone(), serde_json::Value::String(shard_files[0].into()));
+    }
+    for (s, (name, bytes)) in shard_data.iter().enumerate() {
+        let fidx = if s < 42 {
+            f0_tensors.push((name.as_str(), DType::F8E4m3, &shard_shape[..], bytes));
+            0
+        } else if s < 85 {
+            f1_tensors.push((name.as_str(), DType::F8E4m3, &shard_shape[..], bytes));
+            1
+        } else {
+            f2_tensors.push((name.as_str(), DType::F8E4m3, &shard_shape[..], bytes));
+            2
+        };
+        weight_map.insert(name.clone(), serde_json::Value::String(shard_files[fidx].into()));
+    }
+
+    write_safetensors_file(&dir.path.join(shard_files[0]), &f0_tensors, None).unwrap();
+    write_safetensors_file(&dir.path.join(shard_files[1]), &f1_tensors, None).unwrap();
+    write_safetensors_file(&dir.path.join(shard_files[2]), &f2_tensors, None).unwrap();
+    fs::write(
+        dir.path.join("model.safetensors.index.json"),
+        serde_json::json!({ "weight_map": weight_map }).to_string(),
+    )
+    .unwrap();
+
+    let archive = SafetensorsArchive::open(&dir.path).unwrap();
+    assert_eq!(archive.shard_count(), 3);
+    assert!(archive.shard_path(3).is_none());
+    for (s, (name, _)) in shard_data.iter().enumerate() {
+        let expected_idx = if s < 42 {
+            0
+        } else if s < 85 {
+            1
+        } else {
+            2
+        };
+        let fidx = archive.tensor_meta(name).unwrap().range.file_index;
+        assert_eq!(
+            archive.shard_path(fidx).unwrap(),
+            dir.path.join(shard_files[expected_idx])
+        );
+    }
+
+    let eos = 2i32;
+    let store = HostPleStore::open(&dir.path, &archive, eos).unwrap();
+    assert_eq!(
+        store.table_bytes(),
+        (PLE_SHARDS * shard_rows * PLE_ROW_BYTES) as u64
+    );
+
+    let tokens = [10i32, 42, 7, 199];
+    let mut row_ids = vec![0u64; tokens.len() * PLE_NGRAM_HEADS];
+    let mut gathered = vec![0u8; tokens.len() * PLE_TOKEN_BYTES];
+    let h_end = store
+        .gather_tokens(&tokens, NgramHistory::new(eos), &mut row_ids, &mut gathered)
+        .unwrap();
+
+    store
+        .params()
+        .compute_row_ids(&tokens, NgramHistory::new(eos), &mut row_ids)
+        .unwrap();
+    let mut oracle = vec![0u8; tokens.len() * PLE_TOKEN_BYTES];
+    for (i, &r) in row_ids.iter().enumerate() {
+        let s = (r as usize) / shard_rows;
+        let local = (r as usize) % shard_rows;
+        let bytes = archive
+            .tensor_bytes(&format!("{PREFIX}ngram_embedding.shard_{s}.weight"))
+            .unwrap();
+        oracle[i * PLE_ROW_BYTES..(i + 1) * PLE_ROW_BYTES]
+            .copy_from_slice(&bytes[local * PLE_ROW_BYTES..(local + 1) * PLE_ROW_BYTES]);
+    }
+    assert_eq!(gathered, oracle);
+
+    // Step-by-step sequential gather matches batch gather bit-for-bit.
+    let mut hist = NgramHistory::new(eos);
+    let mut step_rows = vec![0u64; PLE_NGRAM_HEADS];
+    let mut seq_out = Vec::with_capacity(tokens.len() * PLE_TOKEN_BYTES);
+    let mut step_buf = vec![0u8; PLE_TOKEN_BYTES];
+    for &tok in &tokens {
+        hist = store
+            .gather_tokens(&[tok], hist, &mut step_rows, &mut step_buf)
+            .unwrap();
+        seq_out.extend_from_slice(&step_buf);
+    }
+    assert_eq!(hist, h_end);
+    assert_eq!(seq_out, oracle);
+}
+

@@ -37,8 +37,9 @@ use athanor_quant::{
 };
 use athanor_runtime::sampling::{SamplingParams, sample_logits_with_bias};
 use athanor_runtime::{
-    BackendPreference, GuardAction, LoadedModel, LoopGuard, LoopGuardConfig, TraceRecorder,
-    UnifiedOptions, UnifiedQuantPref, generate_speculative_stream, prompt_opens_thinking,
+    BackendPreference, GuardAction, LoadedModel, LoopGuard, LoopGuardConfig, Qwen4Profile,
+    TraceRecorder, UnifiedOptions, UnifiedQuantPref, generate_speculative_stream,
+    prompt_opens_thinking,
 };
 use athanor_sched::radix::{KV_PAGE_TOKENS, PhysicalPagePool, RadixState, RetainedPayload};
 use athanor_sched::spec::SplitMix64;
@@ -339,6 +340,10 @@ struct CliTurnSummary {
     backend_name: &'static str,
     drafted_tokens: usize,
     accepted_tokens: usize,
+    hit_max_tokens: bool,
+    vram_used_bytes: usize,
+    vram_total_bytes: usize,
+    profile: Option<Qwen4Profile>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -356,6 +361,8 @@ fn generate_cli_turn(
     let mut utf8 = Utf8ChunkDecoder::default();
     let mut out_text = String::new();
     let mut generated_tokens = 0u32;
+    let mut stopped_by_eos = false;
+    let mut stopped_by_seq = false;
     let mut callback_err: Option<anyhow::Error> = None;
 
     if let Some(ref draft_mutex) = active.draft_model {
@@ -376,6 +383,7 @@ fn generate_cli_turn(
             None,
             |tok| {
                 if active.trie.is_eos(tok) || active.config.eos_token_ids.contains(&tok) {
+                    stopped_by_eos = true;
                     return false;
                 }
                 generated_tokens += 1;
@@ -387,7 +395,11 @@ fn generate_cli_turn(
                     String::new()
                 };
                 match push_cli_piece(&mut out_text, &piece, stop_seqs, &mut on_piece) {
-                    Ok(cont) => cont,
+                    Ok(true) => true,
+                    Ok(false) => {
+                        stopped_by_seq = true;
+                        false
+                    }
                     Err(err) => {
                         callback_err = Some(err);
                         false
@@ -409,6 +421,11 @@ fn generate_cli_turn(
         } else {
             0.0
         };
+        let hit_max_tokens = max_tokens > 0
+            && generated_tokens >= max_tokens
+            && !stopped_by_eos
+            && !stopped_by_seq
+            && !stats.repetition_stopped;
         return Ok(CliTurnSummary {
             text: out_text,
             generated_tokens,
@@ -417,6 +434,10 @@ fn generate_cli_turn(
             backend_name,
             drafted_tokens: stats.drafted_tokens,
             accepted_tokens: stats.accepted_tokens,
+            hit_max_tokens,
+            vram_used_bytes: 0,
+            vram_total_bytes: 0,
+            profile: None,
         });
     }
 
@@ -424,7 +445,7 @@ fn generate_cli_turn(
     let backend_name = model.backend_name();
     if model.supports_gpu_stream() {
         let bos_id = active.config.bos_token_id;
-        if let Some((_toks, stats, _report)) = model.try_generate_stream_with_guard(
+        if let Some((_toks, stats, report)) = model.try_generate_stream_with_guard(
             slot,
             prompt_tokens,
             max_tokens as usize,
@@ -436,6 +457,7 @@ fn generate_cli_turn(
             None,
             |tok| {
                 if active.trie.is_eos(tok) || active.config.eos_token_ids.contains(&tok) {
+                    stopped_by_eos = true;
                     return false;
                 }
                 generated_tokens += 1;
@@ -447,7 +469,11 @@ fn generate_cli_turn(
                     String::new()
                 };
                 match push_cli_piece(&mut out_text, &piece, stop_seqs, &mut on_piece) {
-                    Ok(cont) => cont,
+                    Ok(true) => true,
+                    Ok(false) => {
+                        stopped_by_seq = true;
+                        false
+                    }
                     Err(err) => {
                         callback_err = Some(err);
                         false
@@ -464,6 +490,11 @@ fn generate_cli_turn(
                 out_text.push_str(&tail);
                 let _ = on_piece(&tail)?; // ignore: final UTF-8 tail completes generation turn.
             }
+            let hit_max_tokens = max_tokens > 0
+                && generated_tokens >= max_tokens
+                && !stopped_by_eos
+                && !stopped_by_seq
+                && !report.repetition_stopped;
             return Ok(CliTurnSummary {
                 text: out_text,
                 generated_tokens,
@@ -472,6 +503,10 @@ fn generate_cli_turn(
                 backend_name,
                 drafted_tokens: 0,
                 accepted_tokens: 0,
+                hit_max_tokens,
+                vram_used_bytes: stats.vram_used_bytes,
+                vram_total_bytes: stats.vram_total_bytes,
+                profile: stats.profile,
             });
         }
     }
@@ -497,6 +532,7 @@ fn generate_cli_turn(
     for step in 0..max_tokens {
         let guard_action = guard.as_deref().map(LoopGuard::next_action);
         if guard_action == Some(GuardAction::StopRepetition) {
+            stopped_by_seq = true;
             break;
         }
         let step_logits_owned;
@@ -575,6 +611,7 @@ fn generate_cli_turn(
         };
 
         let Some(chosen) = chosen_opt else {
+            stopped_by_seq = true;
             break;
         };
         cur_tok = chosen;
@@ -583,11 +620,13 @@ fn generate_cli_turn(
             && let Some(auto) = automaton.as_deref_mut()
             && !auto.try_accept_token(cur_tok)?
         {
+            stopped_by_seq = true;
             break;
         }
         if model.config().eos_token_ids.contains(&cur_tok)
             || model.tokenizer().eos_id() == Some(cur_tok)
         {
+            stopped_by_eos = true;
             break;
         }
 
@@ -606,11 +645,13 @@ fn generate_cli_turn(
         };
 
         if !push_cli_piece(&mut out_text, &piece, stop_seqs, &mut on_piece)? {
+            stopped_by_seq = true;
             break;
         }
         if let Some(g) = guard.as_deref_mut()
             && g.observe_token(cur_tok, &piece, is_forced_schema) == GuardAction::StopRepetition
         {
+            stopped_by_seq = true;
             break;
         }
         if let Some(auto) = automaton.as_deref()
@@ -623,6 +664,7 @@ fn generate_cli_turn(
                 Some(b'}' | b']')
             )
         {
+            stopped_by_seq = true;
             break;
         }
     }
@@ -641,6 +683,8 @@ fn generate_cli_turn(
     }
     model.reset_sequence(slot)?;
 
+    let hit_max_tokens =
+        max_tokens > 0 && generated_tokens >= max_tokens && !stopped_by_eos && !stopped_by_seq;
     Ok(CliTurnSummary {
         text: out_text,
         generated_tokens,
@@ -649,6 +693,10 @@ fn generate_cli_turn(
         backend_name,
         drafted_tokens: 0,
         accepted_tokens: 0,
+        hit_max_tokens,
+        vram_used_bytes: 0,
+        vram_total_bytes: 0,
+        profile: None,
     })
 }
 
@@ -755,7 +803,51 @@ pub fn run_once(
             total_ms
         );
     }
+    if qwen4.profile {
+        if summary.vram_total_bytes > 0 {
+            let gib = 1024.0 * 1024.0 * 1024.0;
+            eprintln!(
+                "vram_used_gib={:.2} vram_total_gib={:.2}",
+                (summary.vram_used_bytes as f64) / gib,
+                (summary.vram_total_bytes as f64) / gib
+            );
+        }
+        if let Some(ref prof) = summary.profile
+            && prof.steps > 0
+        {
+            let s = prof.steps as f64;
+            eprintln!(
+                "profile_ms_per_step embed_ple={:.3} gr_mix={:.3} gdn={:.3} qsa={:.3} moe={:.3} lm_head={:.3} dflash={:.3} commit={:.3} hc_survive_pct={:.2}",
+                prof.embed_ple_ms / s,
+                prof.gr_mix_ms / s,
+                prof.gdn_ms / s,
+                prof.qsa_ms / s,
+                prof.moe_ms / s,
+                prof.lm_head_ms / s,
+                prof.dflash_ms / s,
+                prof.commit_ms / s,
+                prof.hypercone_surviving_pct
+            );
+        }
+    }
     Ok(())
+}
+
+fn resolve_chat_thinking_budget(
+    explicit: Option<usize>,
+    enable_thinking: bool,
+    turn_max: u32,
+) -> Option<usize> {
+    if !enable_thinking {
+        Some(0)
+    } else if let Some(b) = explicit {
+        Some(b)
+    } else if turn_max >= 512 {
+        let m = turn_max as usize;
+        Some((m * 3 / 4).min(m - 256))
+    } else {
+        Some((turn_max as usize) / 2)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -867,9 +959,11 @@ pub fn chat_cmd(
                 &active.thinking_tags.close_text,
             )
         };
-        let eff_budget = cli_opts
-            .thinking_budget
-            .or_else(|| (!session.enable_thinking).then_some(0));
+        let eff_budget = resolve_chat_thinking_budget(
+            cli_opts.thinking_budget,
+            session.enable_thinking,
+            turn_max,
+        );
         let mut guard = (!cli_opts.no_loop_guard).then(|| {
             LoopGuard::new(
                 LoopGuardConfig {
@@ -903,6 +997,21 @@ pub fn chat_cmd(
         }
         printer.finish(&mut stdout)?;
         drop(stdout);
+
+        if turn_res.hit_max_tokens {
+            let mut err_out = io::stderr().lock();
+            if printer.answer_text().is_empty() && !printer.thinking_text().is_empty() {
+                writeln!(
+                    err_out,
+                    "[truncated: reached max_tokens={turn_max} while thinking; pass --max-tokens or --thinking-budget]"
+                )?;
+            } else {
+                writeln!(
+                    err_out,
+                    "[truncated: reached max_tokens={turn_max}; pass --max-tokens to allow longer replies]"
+                )?;
+            }
+        }
 
         let reply = if !printer.answer_text().is_empty() {
             printer.answer_text().to_string()
@@ -1938,4 +2047,19 @@ pub fn doctor_cmd() -> Result<()> {
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_chat_thinking_budget;
+
+    #[test]
+    fn resolve_chat_thinking_budget_reserves_answer_headroom() {
+        assert_eq!(resolve_chat_thinking_budget(None, false, 2048), Some(0));
+        assert_eq!(resolve_chat_thinking_budget(Some(900), false, 2048), Some(0));
+        assert_eq!(resolve_chat_thinking_budget(Some(600), true, 2048), Some(600));
+        assert_eq!(resolve_chat_thinking_budget(None, true, 2048), Some(1536));
+        assert_eq!(resolve_chat_thinking_budget(None, true, 512), Some(256));
+        assert_eq!(resolve_chat_thinking_budget(None, true, 128), Some(64));
+    }
 }

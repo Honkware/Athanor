@@ -214,6 +214,7 @@ impl Deref for ByteBacking {
 
 pub struct SafetensorsArchive {
     shards: Vec<Mmap>,
+    shard_paths: Vec<PathBuf>,
     tensors: HashMap<String, TensorMeta>,
     metadata: HashMap<String, String>,
     config: Option<ModelConfig>,
@@ -281,6 +282,7 @@ impl SafetensorsArchive {
         parse_safetensors_shard(&mmap, 0, &mut tensors, &mut metadata)?;
         Ok(Self {
             shards: vec![mmap],
+            shard_paths: vec![path.to_path_buf()],
             tensors,
             metadata,
             config,
@@ -311,6 +313,7 @@ impl SafetensorsArchive {
         }
 
         let mut shards = Vec::with_capacity(shard_names.len());
+        let mut shard_paths = Vec::with_capacity(shard_names.len());
         let mut shard_tensors = HashMap::new();
         let mut metadata = HashMap::new();
         for (file_idx, rel) in shard_names.iter().enumerate() {
@@ -320,6 +323,7 @@ impl SafetensorsArchive {
             let mmap = unsafe { Mmap::map(&file)? };
             parse_safetensors_shard(&mmap, file_idx, &mut shard_tensors, &mut metadata)?;
             shards.push(mmap);
+            shard_paths.push(shard_path);
         }
 
         let mut tensors = HashMap::with_capacity(weight_map.len());
@@ -339,6 +343,7 @@ impl SafetensorsArchive {
 
         Ok(Self {
             shards,
+            shard_paths,
             tensors,
             metadata,
             config,
@@ -351,6 +356,10 @@ impl SafetensorsArchive {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    pub fn shard_path(&self, file_index: usize) -> Option<&Path> {
+        self.shard_paths.get(file_index).map(PathBuf::as_path)
     }
 }
 

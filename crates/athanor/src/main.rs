@@ -74,7 +74,7 @@ enum Command {
         model: String,
         #[arg(long)]
         system: Option<String>,
-        #[arg(long, default_value_t = 512)]
+        #[arg(long, default_value_t = 2048)]
         max_tokens: u32,
         #[arg(long, default_value_t = 0.6)]
         temperature: f32,
