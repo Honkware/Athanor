@@ -1,4 +1,5 @@
 pub mod linear;
+pub mod qwen4;
 pub mod transformer;
 
 use bytemuck::{Pod, Zeroable};
@@ -120,6 +121,170 @@ pub struct MslLmHeadParams {
     pub use_hadamard: u32,
     pub softcap: f32,
     pub tensor_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4EmbedParams {
+    pub t_count: u32,
+    pub h_dim: u32,
+    pub s_streams: u32,
+    pub vocab_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQwen4GrNormParams {
+    pub t_count: u32,
+    pub h_dim: u32,
+    pub s_streams: u32,
+    pub w_stride: u32,
+    pub eps: f32,
+    pub add_one: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4GrDownParams {
+    pub t_count: u32,
+    pub sh_dim: u32,
+    pub lowrank: u32,
+    pub s_streams: u32,
+    pub with_inject: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4GrUpParams {
+    pub t_count: u32,
+    pub h_dim: u32,
+    pub lowrank: u32,
+    pub s_streams: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4GrInjectParams {
+    pub t_count: u32,
+    pub h_dim: u32,
+    pub s_streams: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQwen4PleDequantParams {
+    pub total_elems: u32,
+    pub weight_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQwen4PleGateParams {
+    pub t_count: u32,
+    pub h_dim: u32,
+    pub s_streams: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4PleConvParams {
+    pub t_count: u32,
+    pub sh_dim: u32,
+    pub write_state: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4GdnConvParams {
+    pub t_count: u32,
+    pub d_tot: u32,
+    pub write_in_place: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4GdnRecParams {
+    pub t_count: u32,
+    pub qk_heads: u32,
+    pub v_heads: u32,
+    pub head_dim: u32,
+    pub write_in_place: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQwen4GdnOutNormParams {
+    pub t_count: u32,
+    pub v_heads: u32,
+    pub head_dim: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQwen4QsaPrepParams {
+    pub t_count: u32,
+    pub start_pos: u32,
+    pub n_q: u32,
+    pub n_kv: u32,
+    pub n_idx: u32,
+    pub head_dim: u32,
+    pub idx_head_dim: u32,
+    pub rotary_dim: u32,
+    pub kv_is_int8: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQwen4QsaIdxParams {
+    pub t_count: u32,
+    pub start_pos: u32,
+    pub n_idx: u32,
+    pub idx_head_dim: u32,
+    pub rotary_dim: u32,
+    pub max_blocks: u32,
+    pub budget_blocks: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4QsaTopkParams {
+    pub t_count: u32,
+    pub start_pos: u32,
+    pub max_blocks: u32,
+    pub budget_blocks: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Zeroable, Pod)]
+pub struct MslQwen4QsaAttnParams {
+    pub t_count: u32,
+    pub start_pos: u32,
+    pub n_q: u32,
+    pub n_kv: u32,
+    pub head_dim: u32,
+    pub num_splits: u32,
+    pub kv_is_int8: u32,
+    pub budget_blocks: u32,
+    pub attn_scale: f32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Zeroable, Pod)]
+pub struct MslQwen4QsaMergeParams {
+    pub t_count: u32,
+    pub n_q: u32,
+    pub head_dim: u32,
+    pub num_splits: u32,
 }
 
 pub const MSL_COMMON_HEADER: &str = r#"#include <metal_stdlib>
@@ -353,6 +518,7 @@ struct MslLmHeadParams {
 "#;
 
 pub use linear::build_msl_linear_module;
+pub use qwen4::build_msl_qwen4_module;
 pub use transformer::{build_msl_moe_lmhead_module, build_msl_transformer_module};
 
 pub fn build_all_unified_msl_modules() -> Vec<(&'static str, String)> {
@@ -360,5 +526,14 @@ pub fn build_all_unified_msl_modules() -> Vec<(&'static str, String)> {
         ("msl_linear", build_msl_linear_module()),
         ("msl_transformer", build_msl_transformer_module()),
         ("msl_moe_lmhead", build_msl_moe_lmhead_module()),
+    ]
+}
+
+pub fn build_all_qwen4_msl_modules() -> Vec<(&'static str, String)> {
+    vec![
+        ("msl_linear", build_msl_linear_module()),
+        ("msl_transformer", build_msl_transformer_module()),
+        ("msl_moe_lmhead", build_msl_moe_lmhead_module()),
+        ("msl_qwen4", build_msl_qwen4_module()),
     ]
 }

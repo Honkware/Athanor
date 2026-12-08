@@ -17,7 +17,8 @@ use crate::pull::{
     validate_rel_path,
 };
 use crate::qwen4_cli::{
-    Qwen4CliArgs, bench_qwen4_with_dflash, is_qwen4_model_dir, parity_qwen4_with_dflash,
+    Qwen4CliArgs, bench_qwen4_metal, bench_qwen4_with_dflash, is_qwen4_model_dir,
+    parity_qwen4_metal, parity_qwen4_with_dflash,
 };
 use crate::tool_stream::{ToolStreamEmitter, Utf8ChunkDecoder};
 use anyhow::{Context, Result, bail};
@@ -1232,26 +1233,33 @@ pub fn bench_cmd(
         _ => None,
     };
     if !use_synth
-        && matches!(backend, CliBackend::Auto | CliBackend::Cuda)
-        && (backend == CliBackend::Cuda || probe_cuda_device(0).is_some())
         && let Some(ref path) = resolved_path
         && is_qwen4_model_dir(path)
     {
-        let dflash_dir = resolve_dflash_for_cli(
-            path,
-            cli_opts.draft.as_deref(),
-            &hw,
-            cli_opts.offline,
-            cli_opts.refresh,
-        )?;
-        return bench_qwen4_with_dflash(
-            path,
-            reps,
-            out_json,
-            out_csv,
-            qwen4,
-            dflash_dir.as_deref(),
-        );
+        if matches!(backend, CliBackend::Auto | CliBackend::Cuda)
+            && (backend == CliBackend::Cuda || probe_cuda_device(0).is_some())
+        {
+            let dflash_dir = resolve_dflash_for_cli(
+                path,
+                cli_opts.draft.as_deref(),
+                &hw,
+                cli_opts.offline,
+                cli_opts.refresh,
+            )?;
+            return bench_qwen4_with_dflash(
+                path,
+                reps,
+                out_json,
+                out_csv,
+                qwen4,
+                dflash_dir.as_deref(),
+            );
+        }
+        if matches!(backend, CliBackend::Auto | CliBackend::Metal)
+            && (backend == CliBackend::Metal || probe_metal_device(0).is_some())
+        {
+            return bench_qwen4_metal(path, reps, out_json, out_csv, qwen4);
+        }
     }
     let spec_str = resolved_path
         .as_ref()
@@ -1474,19 +1482,26 @@ pub fn parity_cmd(
     if !use_synth
         && !compare_cpu_gpu
         && reference_dir.is_none()
-        && matches!(backend, CliBackend::Auto | CliBackend::Cuda)
-        && (backend == CliBackend::Cuda || probe_cuda_device(0).is_some())
         && let Some(ref path) = resolved_path
         && is_qwen4_model_dir(path)
     {
-        let dflash_dir = resolve_dflash_for_cli(
-            path,
-            cli_opts.draft.as_deref(),
-            &hw,
-            cli_opts.offline,
-            cli_opts.refresh,
-        )?;
-        return parity_qwen4_with_dflash(path, qwen4, dflash_dir.as_deref());
+        if matches!(backend, CliBackend::Auto | CliBackend::Cuda)
+            && (backend == CliBackend::Cuda || probe_cuda_device(0).is_some())
+        {
+            let dflash_dir = resolve_dflash_for_cli(
+                path,
+                cli_opts.draft.as_deref(),
+                &hw,
+                cli_opts.offline,
+                cli_opts.refresh,
+            )?;
+            return parity_qwen4_with_dflash(path, qwen4, dflash_dir.as_deref());
+        }
+        if matches!(backend, CliBackend::Auto | CliBackend::Metal)
+            && (backend == CliBackend::Metal || probe_metal_device(0).is_some())
+        {
+            return parity_qwen4_metal(path, qwen4);
+        }
     }
     let spec = resolved_path.as_ref().map(|p| p.display().to_string());
     let unified_opts = UnifiedOptions {
@@ -1767,6 +1782,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
             "metal.shader_compile_all",
             "metal.linear_parity",
             "metal.transformer_parity",
+            "metal.qwen4_parity",
         ] {
             manifest.push(CellSpec {
                 name: name.into(),
@@ -2126,7 +2142,7 @@ pub fn doctor_cmd() -> Result<()> {
         },
         "msl_runtime": {
             "mode": "pure-rust-msl",
-            "modules": ["msl_linear", "msl_transformer", "msl_moe_lmhead"],
+            "modules": ["msl_linear", "msl_transformer", "msl_moe_lmhead", "msl_qwen4"],
             "xcode_required": false,
         },
         "vram_ready": !hw.cards.is_empty() || !cuda_devices.is_empty() || !metal_devices.is_empty(),

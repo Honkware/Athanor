@@ -1,9 +1,15 @@
 use athanor_quant::msl::{
     MslAttnParams, MslEmbedParams, MslLinearParams, MslLmHeadParams, MslNormParams,
-    MslQkNormRopeParams, build_all_unified_msl_modules,
+    MslQkNormRopeParams, MslQwen4EmbedParams, MslQwen4GdnConvParams, MslQwen4GdnOutNormParams,
+    MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams,
+    MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams,
+    MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams,
+    MslQwen4QsaTopkParams, build_all_qwen4_msl_modules, build_all_unified_msl_modules,
 };
 use athanor_quant::{MetalContext, MtlSize};
-use athanor_runtime::metal::{MetalKernels, quantize_bf16_to_fp8_host, quantize_bf16_to_nvfp4_host};
+use athanor_runtime::metal::{
+    MetalKernels, Qwen4MetalKernels, quantize_bf16_to_fp8_host, quantize_bf16_to_nvfp4_host,
+};
 use athanor_verify::kernel_check::CellTracker;
 
 #[inline]
@@ -129,6 +135,9 @@ pub fn run_metal_checks(
         if matches_filter("metal.transformer_parity") {
             tracker.run_cell("metal.transformer_parity", cell_transformer_parity)?;
         }
+        if matches_filter("metal.qwen4_parity") {
+            tracker.run_cell("metal.qwen4_parity", cell_qwen4_parity)?;
+        }
     }
 
     Ok(())
@@ -217,12 +226,33 @@ fn cell_msl_static_oracle() -> Result<(), String> {
     if total_kernels != 29 {
         return Err(format!("expected 29 MSL kernels, verified {total_kernels}"));
     }
+
+    let qwen4_modules = build_all_qwen4_msl_modules();
+    if qwen4_modules.len() != 4 {
+        return Err(format!("expected 4 Qwen4 MSL modules, got {}", qwen4_modules.len()));
+    }
+    let mut qwen4_total_kernels = 0usize;
+    for (name, src) in &qwen4_modules {
+        check_balanced_delimiters(src, name)?;
+        for forbidden in ["bfloat", "INFINITY", "isnan(", "div_ceil"] {
+            if src.contains(forbidden) {
+                return Err(format!("Qwen4 MSL module `{name}` contains forbidden `{forbidden}`"));
+            }
+        }
+        qwen4_total_kernels += src.matches("kernel void ").count();
+    }
+    if qwen4_total_kernels != 48 {
+        return Err(format!(
+            "expected 48 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+        ));
+    }
     Ok(())
 }
 
 fn cell_shader_compile_all() -> Result<(), String> {
     let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
     MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
+    Qwen4MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -949,5 +979,1036 @@ fn cell_transformer_parity() -> Result<(), String> {
         ));
     }
 
+    Ok(())
+}
+
+fn e4m3_bits_to_f32(b: u8) -> f32 {
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = ((b >> 3) & 0x0f) as i32;
+    let mant = (b & 0x07) as f32;
+    if exp == 0 {
+        sign * (mant * 0.125) * 2.0f32.powi(-6)
+    } else if exp == 15 && (b & 0x07) == 7 {
+        0.0
+    } else {
+        sign * (1.0 + mant * 0.125) * 2.0f32.powi(exp - 7)
+    }
+}
+
+fn silu_f64(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+fn sigmoid_f64(x: f64) -> f64 {
+    1.0 / (1.0 + (-x.clamp(-40.0, 40.0)).exp())
+}
+
+fn bf16_roundtrip_f64(v: f64) -> f64 {
+    bf16_bits_to_f32(f32_to_bf16_bits(v as f32)) as f64
+}
+
+fn check_qwen4_hyperconn_parity(
+    ctx: &std::sync::Arc<MetalContext>,
+    kernels: &Qwen4MetalKernels,
+) -> Result<(), String> {
+    let t_count = 3usize;
+    let h_dim = 128usize;
+    let s_streams = 4usize;
+    let sh_dim = s_streams * h_dim;
+    let lowrank = 32usize;
+    let vocab_size = 16usize;
+    let eps = 1e-6f32;
+    let top_k = 3usize;
+
+    let tok_ids = vec![2u32, 7, 13];
+    let embed_bf16 = make_bf16_vec(vocab_size * h_dim, 810, 0.35);
+    let hc_norm_w = make_f32_vec(s_streams * h_dim, 811, 0.25, 0.9);
+    let down_bf16 = make_bf16_vec(lowrank * sh_dim, 812, 0.12);
+    let inj_bf16 = make_bf16_vec(s_streams * sh_dim, 813, 0.15);
+    let up_perm_bf16 = make_bf16_vec(sh_dim * lowrank, 814, 0.14);
+    let branch_bf16 = make_bf16_vec(t_count * h_dim, 815, 0.2);
+    let y_accum_f32 = make_f32_vec(t_count * top_k * h_dim, 816, 0.18, 0.02);
+    let shared_bf16 = make_bf16_vec(t_count * h_dim, 817, 0.16);
+    let shared_scale_f32 = vec![0.35f32, 0.65, 0.9];
+
+    let (down_fp8_bytes, down_fp8_scales) = quantize_bf16_to_fp8_host(&down_bf16, lowrank, sh_dim);
+    let (up_fp8_bytes, up_fp8_scales) = quantize_bf16_to_fp8_host(&up_perm_bf16, sh_dim, lowrank);
+
+    let tok_dev = ctx.upload_pod(&tok_ids).map_err(|e| e.to_string())?;
+    let embed_dev = ctx.upload_pod(&embed_bf16).map_err(|e| e.to_string())?;
+    let r_dev = ctx.alloc_zeroed(t_count * sh_dim * 2).map_err(|e| e.to_string())?;
+    let hc_norm_dev = ctx.upload_pod(&hc_norm_w).map_err(|e| e.to_string())?;
+    let xn_dev = ctx.alloc_zeroed(t_count * sh_dim * 2).map_err(|e| e.to_string())?;
+
+    let down_bf16_dev = ctx.upload_pod(&down_bf16).map_err(|e| e.to_string())?;
+    let down_fp8_dev = ctx.upload_bytes(&down_fp8_bytes).map_err(|e| e.to_string())?;
+    let down_sc_dev = ctx.upload_pod(&down_fp8_scales).map_err(|e| e.to_string())?;
+    let inj_dev = ctx.upload_pod(&inj_bf16).map_err(|e| e.to_string())?;
+    let r_lat_bf16_dev = ctx.alloc_zeroed(t_count * lowrank * 2).map_err(|e| e.to_string())?;
+    let r_lat_fp8_dev = ctx.alloc_zeroed(t_count * lowrank * 2).map_err(|e| e.to_string())?;
+    let gr_inj_bf16_dev = ctx.alloc_zeroed(t_count * s_streams * 4).map_err(|e| e.to_string())?;
+    let gr_inj_fp8_dev = ctx.alloc_zeroed(t_count * s_streams * 4).map_err(|e| e.to_string())?;
+
+    let up_bf16_dev = ctx.upload_pod(&up_perm_bf16).map_err(|e| e.to_string())?;
+    let up_fp8_dev = ctx.upload_bytes(&up_fp8_bytes).map_err(|e| e.to_string())?;
+    let up_sc_dev = ctx.upload_pod(&up_fp8_scales).map_err(|e| e.to_string())?;
+    let x_bf16_dev = ctx.alloc_zeroed(t_count * h_dim * 2).map_err(|e| e.to_string())?;
+    let x_fp8_dev = ctx.alloc_zeroed(t_count * h_dim * 2).map_err(|e| e.to_string())?;
+
+    let branch_dev = ctx.upload_pod(&branch_bf16).map_err(|e| e.to_string())?;
+    let y_accum_dev = ctx.upload_pod(&y_accum_f32).map_err(|e| e.to_string())?;
+    let shared_dev = ctx.upload_pod(&shared_bf16).map_err(|e| e.to_string())?;
+    let shared_scale_dev = ctx.upload_pod(&shared_scale_f32).map_err(|e| e.to_string())?;
+
+    let embed_p = MslQwen4EmbedParams {
+        t_count: t_count as u32,
+        h_dim: h_dim as u32,
+        s_streams: s_streams as u32,
+        vocab_size: vocab_size as u32,
+    };
+    let norm_p = MslQwen4GrNormParams {
+        t_count: t_count as u32,
+        h_dim: h_dim as u32,
+        s_streams: s_streams as u32,
+        w_stride: h_dim as u32,
+        eps,
+        add_one: 1.0,
+    };
+    let down_p = MslQwen4GrDownParams {
+        t_count: t_count as u32,
+        sh_dim: sh_dim as u32,
+        lowrank: lowrank as u32,
+        s_streams: s_streams as u32,
+        with_inject: 1,
+        _pad0: 0,
+    };
+    let up_p = MslQwen4GrUpParams {
+        t_count: t_count as u32,
+        h_dim: h_dim as u32,
+        lowrank: lowrank as u32,
+        s_streams: s_streams as u32,
+    };
+    let inj_p = MslQwen4GrInjectParams {
+        t_count: t_count as u32,
+        h_dim: h_dim as u32,
+        s_streams: s_streams as u32,
+        top_k: top_k as u32,
+    };
+    let tg256 = MtlSize::grid_1d(256);
+
+    let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+    {
+        let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+        enc.set_pipeline(&kernels.embed_gather_4stream);
+        enc.set_buffer(0, &tok_dev, 0);
+        enc.set_buffer(1, &embed_dev, 0);
+        enc.set_buffer(2, &r_dev, 0);
+        enc.set_bytes(3, &embed_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(256), t_count), tg256);
+
+        enc.set_pipeline(&kernels.gr_norm_grouped);
+        enc.set_buffer(0, &r_dev, 0);
+        enc.set_buffer(1, &hc_norm_dev, 0);
+        enc.set_buffer(2, &xn_dev, 0);
+        enc.set_bytes(3, &norm_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * s_streams), tg256);
+
+        enc.set_pipeline(&kernels.gr_down_silu_inject_bf16);
+        enc.set_buffer(0, &xn_dev, 0);
+        enc.set_buffer(1, &down_bf16_dev, 0);
+        enc.set_buffer(2, &inj_dev, 0);
+        enc.set_buffer(3, &r_lat_bf16_dev, 0);
+        enc.set_buffer(4, &gr_inj_bf16_dev, 0);
+        enc.set_bytes(5, &down_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(lowrank + s_streams, t_count), tg256);
+
+        enc.set_pipeline(&kernels.gr_down_silu_inject_fp8);
+        enc.set_buffer(0, &xn_dev, 0);
+        enc.set_buffer(1, &down_fp8_dev, 0);
+        enc.set_buffer(2, &down_sc_dev, 0);
+        enc.set_buffer(3, &inj_dev, 0);
+        enc.set_buffer(4, &r_lat_fp8_dev, 0);
+        enc.set_buffer(5, &gr_inj_fp8_dev, 0);
+        enc.set_bytes(6, &down_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(lowrank + s_streams, t_count), tg256);
+
+        enc.set_pipeline(&kernels.gr_up_mix_reduce_bf16);
+        enc.set_buffer(0, &xn_dev, 0);
+        enc.set_buffer(1, &r_lat_bf16_dev, 0);
+        enc.set_buffer(2, &up_bf16_dev, 0);
+        enc.set_buffer(3, &x_bf16_dev, 0);
+        enc.set_bytes(4, &up_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(8), t_count), tg256);
+
+        enc.set_pipeline(&kernels.gr_up_mix_reduce_fp8);
+        enc.set_buffer(0, &xn_dev, 0);
+        enc.set_buffer(1, &r_lat_bf16_dev, 0);
+        enc.set_buffer(2, &up_fp8_dev, 0);
+        enc.set_buffer(3, &up_sc_dev, 0);
+        enc.set_buffer(4, &x_fp8_dev, 0);
+        enc.set_bytes(5, &up_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(8), t_count), tg256);
+
+        enc.set_pipeline(&kernels.gr_residual_inject);
+        enc.set_buffer(0, &r_dev, 0);
+        enc.set_buffer(1, &branch_dev, 0);
+        enc.set_buffer(2, &gr_inj_bf16_dev, 0);
+        enc.set_bytes(3, &inj_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(256), t_count), tg256);
+
+        enc.set_pipeline(&kernels.moe_shared_gr_finalize);
+        enc.set_buffer(0, &r_dev, 0);
+        enc.set_buffer(1, &y_accum_dev, 0);
+        enc.set_buffer(2, &shared_dev, 0);
+        enc.set_buffer(3, &shared_scale_dev, 0);
+        enc.set_buffer(4, &gr_inj_bf16_dev, 0);
+        enc.set_bytes(5, &inj_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(h_dim.div_ceil(256), t_count), tg256);
+        enc.end();
+    }
+    cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+    // Independent CPU FP64 oracle for HyperConn chain.
+    let mut r_ref = vec![0.0f64; t_count * sh_dim];
+    for (t, &tok) in tok_ids.iter().enumerate() {
+        for s in 0..s_streams {
+            for d in 0..h_dim {
+                let v = bf16_bits_to_f32(embed_bf16[(tok as usize) * h_dim + d]) as f64;
+                r_ref[t * sh_dim + s * h_dim + d] = v;
+            }
+        }
+    }
+    let mut xn_ref = vec![0.0f64; t_count * sh_dim];
+    for t in 0..t_count {
+        for s in 0..s_streams {
+            let base = t * sh_dim + s * h_dim;
+            let sq: f64 = (0..h_dim).map(|d| r_ref[base + d] * r_ref[base + d]).sum();
+            let inv = 1.0 / (sq / (h_dim as f64) + eps as f64).sqrt();
+            for d in 0..h_dim {
+                let w = hc_norm_w[s * h_dim + d] as f64 + 1.0;
+                xn_ref[base + d] = bf16_roundtrip_f64(r_ref[base + d] * inv * w);
+            }
+        }
+    }
+
+    let mut r_lat_bf16_ref = vec![0.0f64; t_count * lowrank];
+    let mut r_lat_fp8_ref = vec![0.0f64; t_count * lowrank];
+    let mut inj_ref = vec![0.0f64; t_count * s_streams];
+    for t in 0..t_count {
+        for row in 0..lowrank {
+            let mut acc_bf = 0.0f64;
+            let mut acc_fp8 = 0.0f64;
+            for d in 0..sh_dim {
+                let xv = xn_ref[t * sh_dim + d];
+                acc_bf += xv * (bf16_bits_to_f32(down_bf16[row * sh_dim + d]) as f64);
+                acc_fp8 += xv * (e4m3_bits_to_f32(down_fp8_bytes[row * sh_dim + d]) as f64);
+            }
+            r_lat_bf16_ref[t * lowrank + row] = bf16_roundtrip_f64(silu_f64(acc_bf / s_streams as f64));
+            let scaled_fp8 = (acc_fp8 * down_fp8_scales[row] as f64) / (s_streams as f64);
+            r_lat_fp8_ref[t * lowrank + row] = bf16_roundtrip_f64(silu_f64(scaled_fp8));
+        }
+        for s in 0..s_streams {
+            let mut acc = 0.0f64;
+            for d in 0..sh_dim {
+                acc += xn_ref[t * sh_dim + d] * (bf16_bits_to_f32(inj_bf16[s * sh_dim + d]) as f64);
+            }
+            inj_ref[t * s_streams + s] = 2.0 * sigmoid_f64(acc / s_streams as f64);
+        }
+    }
+
+    let mut x_bf16_ref = vec![0.0f64; t_count * h_dim];
+    let mut x_fp8_ref = vec![0.0f64; t_count * h_dim];
+    for t in 0..t_count {
+        for d in 0..h_dim {
+            let mut sum_bf = 0.0f64;
+            let mut sum_fp8 = 0.0f64;
+            for s in 0..s_streams {
+                let row = d * s_streams + s;
+                let mut dot_bf = 0.0f64;
+                let mut dot_fp8 = 0.0f64;
+                for lr in 0..lowrank {
+                    let rv = r_lat_bf16_ref[t * lowrank + lr];
+                    dot_bf += rv * (bf16_bits_to_f32(up_perm_bf16[row * lowrank + lr]) as f64);
+                    dot_fp8 += rv * (e4m3_bits_to_f32(up_fp8_bytes[row * lowrank + lr]) as f64);
+                }
+                let xv = xn_ref[t * sh_dim + s * h_dim + d];
+                sum_bf += sigmoid_f64(dot_bf) * xv;
+                sum_fp8 += sigmoid_f64(dot_fp8 * up_fp8_scales[row] as f64) * xv;
+            }
+            x_bf16_ref[t * h_dim + d] = sum_bf / (s_streams as f64);
+            x_fp8_ref[t * h_dim + d] = sum_fp8 / (s_streams as f64);
+        }
+    }
+
+    for t in 0..t_count {
+        for d in 0..h_dim {
+            let br = bf16_bits_to_f32(branch_bf16[t * h_dim + d]) as f64;
+            let mut moe_acc = 0.0f64;
+            for k in 0..top_k {
+                moe_acc += y_accum_f32[(t * top_k + k) * h_dim + d] as f64;
+            }
+            moe_acc += (shared_scale_f32[t] as f64) * (bf16_bits_to_f32(shared_bf16[t * h_dim + d]) as f64);
+            for s in 0..s_streams {
+                let idx = t * sh_dim + s * h_dim + d;
+                let g = inj_ref[t * s_streams + s];
+                let r1 = bf16_roundtrip_f64(r_ref[idx] + g * br);
+                r_ref[idx] = bf16_roundtrip_f64(r1 + g * moe_acc);
+            }
+        }
+    }
+
+    let read_bf16 = |buf: &athanor_quant::MetalBuffer, len: usize| -> Result<Vec<f32>, String> {
+        let mut raw = vec![0u16; len];
+        buf.read_pod(0, &mut raw).map_err(|e| e.to_string())?;
+        Ok(raw.into_iter().map(bf16_bits_to_f32).collect())
+    };
+    let read_f32 = |buf: &athanor_quant::MetalBuffer, len: usize| -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0f32; len];
+        buf.read_pod(0, &mut out).map_err(|e| e.to_string())?;
+        Ok(out)
+    };
+    let to_f32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+
+    compare_vectors("qwen4_gr_norm_grouped", &read_bf16(&xn_dev, t_count * sh_dim)?, &to_f32(&xn_ref), 0.9995, Some(0.03))?;
+    compare_vectors("qwen4_gr_down_silu_inject_bf16(r)", &read_bf16(&r_lat_bf16_dev, t_count * lowrank)?, &to_f32(&r_lat_bf16_ref), 0.9995, Some(0.03))?;
+    compare_vectors("qwen4_gr_down_silu_inject_fp8(r)", &read_bf16(&r_lat_fp8_dev, t_count * lowrank)?, &to_f32(&r_lat_fp8_ref), 0.9995, Some(0.03))?;
+    compare_vectors("qwen4_gr_down_silu_inject(inj)", &read_f32(&gr_inj_bf16_dev, t_count * s_streams)?, &to_f32(&inj_ref), 0.9999, Some(0.01))?;
+    compare_vectors("qwen4_gr_down_silu_inject_fp8(inj)", &read_f32(&gr_inj_fp8_dev, t_count * s_streams)?, &to_f32(&inj_ref), 0.9999, Some(0.01))?;
+    compare_vectors("qwen4_gr_up_mix_reduce_bf16", &read_bf16(&x_bf16_dev, t_count * h_dim)?, &to_f32(&x_bf16_ref), 0.9995, Some(0.03))?;
+    compare_vectors("qwen4_gr_up_mix_reduce_fp8", &read_bf16(&x_fp8_dev, t_count * h_dim)?, &to_f32(&x_fp8_ref), 0.9995, Some(0.03))?;
+    compare_vectors("qwen4_moe_shared_gr_finalize(r)", &read_bf16(&r_dev, t_count * sh_dim)?, &to_f32(&r_ref), 0.9995, Some(0.04))?;
+    Ok(())
+}
+
+fn check_qwen4_ple_parity(
+    ctx: &std::sync::Arc<MetalContext>,
+    kernels: &Qwen4MetalKernels,
+) -> Result<(), String> {
+    let t_count = 3usize;
+    let h_dim = 64usize;
+    let s_streams = 4usize;
+    let sh_dim = s_streams * h_dim;
+    let eps = 1e-6f32;
+    let ple_scale = 0.125f32;
+
+    let ple_raw_bf16 = make_bf16_vec(t_count * h_dim, 820, 0.4);
+    let (ple_fp8, _) = quantize_bf16_to_fp8_host(&ple_raw_bf16, t_count, h_dim);
+    let r_init_bf16 = make_bf16_vec(t_count * sh_dim, 821, 0.3);
+    let k_proj_bf16 = make_bf16_vec(t_count * sh_dim, 822, 0.28);
+    let norm_k_p1 = make_f32_vec(sh_dim, 823, 0.2, 0.9);
+    let norm_q_p1 = make_f32_vec(sh_dim, 824, 0.2, 0.9);
+    let norm_c_p1 = make_f32_vec(sh_dim, 825, 0.2, 0.9);
+    let conv_w = make_f32_vec(sh_dim * 4, 826, 0.25, 0.05);
+    let conv_state_init = make_bf16_vec(9 * sh_dim, 827, 0.2);
+
+    let ple_fp8_dev = ctx.upload_bytes(&ple_fp8).map_err(|e| e.to_string())?;
+    let v_proj_dev = ctx.alloc_zeroed(t_count * h_dim * 2).map_err(|e| e.to_string())?;
+    let r_dev = ctx.upload_pod(&r_init_bf16).map_err(|e| e.to_string())?;
+    let k_proj_dev = ctx.upload_pod(&k_proj_bf16).map_err(|e| e.to_string())?;
+    let nk_dev = ctx.upload_pod(&norm_k_p1).map_err(|e| e.to_string())?;
+    let nq_dev = ctx.upload_pod(&norm_q_p1).map_err(|e| e.to_string())?;
+    let nc_dev = ctx.upload_pod(&norm_c_p1).map_err(|e| e.to_string())?;
+    let u_dev = ctx.alloc_zeroed(t_count * sh_dim * 2).map_err(|e| e.to_string())?;
+    let c_dev = ctx.alloc_zeroed(t_count * sh_dim * 2).map_err(|e| e.to_string())?;
+    let conv_w_dev = ctx.upload_pod(&conv_w).map_err(|e| e.to_string())?;
+    let conv_st_dev = ctx.upload_pod(&conv_state_init).map_err(|e| e.to_string())?;
+
+    let dq_p = MslQwen4PleDequantParams {
+        total_elems: (t_count * h_dim) as u32,
+        weight_scale: ple_scale,
+    };
+    let gate_p = MslQwen4PleGateParams {
+        t_count: t_count as u32,
+        h_dim: h_dim as u32,
+        s_streams: s_streams as u32,
+        eps,
+    };
+    let conv_p = MslQwen4PleConvParams {
+        t_count: t_count as u32,
+        sh_dim: sh_dim as u32,
+        write_state: 1,
+        _pad0: 0,
+    };
+    let tg256 = MtlSize::grid_1d(256);
+
+    let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+    {
+        let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+        enc.set_pipeline(&kernels.ple_dequant_fp8);
+        enc.set_buffer(0, &ple_fp8_dev, 0);
+        enc.set_buffer(1, &v_proj_dev, 0);
+        enc.set_bytes(2, &dq_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d((t_count * h_dim).div_ceil(256)), tg256);
+
+        enc.set_pipeline(&kernels.ple_gate_gv_conv_norm);
+        enc.set_buffer(0, &r_dev, 0);
+        enc.set_buffer(1, &k_proj_dev, 0);
+        enc.set_buffer(2, &v_proj_dev, 0);
+        enc.set_buffer(3, &nk_dev, 0);
+        enc.set_buffer(4, &nq_dev, 0);
+        enc.set_buffer(5, &nc_dev, 0);
+        enc.set_buffer(6, &u_dev, 0);
+        enc.set_buffer(7, &c_dev, 0);
+        enc.set_bytes(8, &gate_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * s_streams), tg256);
+
+        enc.set_pipeline(&kernels.ple_dilated_conv_inject);
+        enc.set_buffer(0, &r_dev, 0);
+        enc.set_buffer(1, &u_dev, 0);
+        enc.set_buffer(2, &c_dev, 0);
+        enc.set_buffer(3, &conv_w_dev, 0);
+        enc.set_buffer(4, &conv_st_dev, 0);
+        enc.set_bytes(5, &conv_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(sh_dim.div_ceil(256)), tg256);
+        enc.end();
+    }
+    cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+    let v_ref: Vec<f64> = ple_fp8
+        .iter()
+        .map(|&b| bf16_roundtrip_f64((e4m3_bits_to_f32(b) * ple_scale) as f64))
+        .collect();
+    let mut u_ref = vec![0.0f64; t_count * sh_dim];
+    let mut c_ref = vec![0.0f64; t_count * sh_dim];
+    let mut r_ref: Vec<f64> = r_init_bf16.iter().map(|&b| bf16_bits_to_f32(b) as f64).collect();
+    let mut st_ref: Vec<f64> = conv_state_init.iter().map(|&b| bf16_bits_to_f32(b) as f64).collect();
+
+    for t in 0..t_count {
+        for s in 0..s_streams {
+            let ts_base = t * sh_dim + s * h_dim;
+            let s_base = s * h_dim;
+            let mut ksq = 0.0f64;
+            let mut qsq = 0.0f64;
+            let mut kq = 0.0f64;
+            for d in 0..h_dim {
+                let kv = bf16_bits_to_f32(k_proj_bf16[ts_base + d]) as f64;
+                let qv = r_ref[ts_base + d];
+                ksq += kv * kv;
+                qsq += qv * qv;
+                kq += kv * (norm_k_p1[s_base + d] as f64) * qv * (norm_q_p1[s_base + d] as f64);
+            }
+            let inv_k = 1.0 / (ksq / (h_dim as f64) + eps as f64).sqrt();
+            let inv_q = 1.0 / (qsq / (h_dim as f64) + eps as f64).sqrt();
+            let dot = kq * inv_k * inv_q / (h_dim as f64).sqrt();
+            let g_abs = dot.abs().max(1e-6).sqrt();
+            let sig = sigmoid_f64(if dot >= 0.0 { g_abs } else { -g_abs });
+            let mut usq = 0.0f64;
+            for d in 0..h_dim {
+                let uv = sig * v_ref[t * h_dim + d];
+                u_ref[ts_base + d] = bf16_roundtrip_f64(uv);
+                usq += uv * uv;
+            }
+            let inv_u = 1.0 / (usq / (h_dim as f64) + eps as f64).sqrt();
+            for d in 0..h_dim {
+                let uv = sig * v_ref[t * h_dim + d];
+                c_ref[ts_base + d] = bf16_roundtrip_f64(uv * inv_u * (norm_c_p1[s_base + d] as f64));
+            }
+        }
+    }
+
+    for d in 0..sh_dim {
+        let mut h = [0.0f64; 9];
+        for f in 0..9 {
+            h[f] = st_ref[f * sh_dim + d];
+        }
+        for t in 0..t_count {
+            let idx = t * sh_dim + d;
+            let conv = (conv_w[d * 4] as f64) * h[0]
+                + (conv_w[d * 4 + 1] as f64) * h[3]
+                + (conv_w[d * 4 + 2] as f64) * h[6]
+                + (conv_w[d * 4 + 3] as f64) * c_ref[idx];
+            r_ref[idx] = bf16_roundtrip_f64(r_ref[idx] + u_ref[idx] + silu_f64(conv));
+            for f in 0..8 {
+                h[f] = h[f + 1];
+            }
+            h[8] = c_ref[idx];
+        }
+        for f in 0..9 {
+            st_ref[f * sh_dim + d] = bf16_roundtrip_f64(h[f]);
+        }
+    }
+
+    let mut r_got_b = vec![0u16; t_count * sh_dim];
+    let mut st_got_b = vec![0u16; 9 * sh_dim];
+    r_dev.read_pod(0, &mut r_got_b).map_err(|e| e.to_string())?;
+    conv_st_dev.read_pod(0, &mut st_got_b).map_err(|e| e.to_string())?;
+    let r_got: Vec<f32> = r_got_b.into_iter().map(bf16_bits_to_f32).collect();
+    let st_got: Vec<f32> = st_got_b.into_iter().map(bf16_bits_to_f32).collect();
+    let r_exp: Vec<f32> = r_ref.into_iter().map(|x| x as f32).collect();
+    let st_exp: Vec<f32> = st_ref.into_iter().map(|x| x as f32).collect();
+    compare_vectors("qwen4_ple_dilated_conv_inject(r)", &r_got, &r_exp, 0.9995, Some(0.03))?;
+    compare_vectors("qwen4_ple_dilated_conv_inject(state)", &st_got, &st_exp, 0.9995, Some(0.03))?;
+    Ok(())
+}
+
+fn check_qwen4_gdn_parity(
+    ctx: &std::sync::Arc<MetalContext>,
+    kernels: &Qwen4MetalKernels,
+) -> Result<(), String> {
+    let t_count = 4usize;
+    let qk_heads = 2usize;
+    let v_heads = 4usize;
+    let head_dim = 64usize;
+    let d_tot = (2 * qk_heads + v_heads) * head_dim;
+    let eps = 1e-6f32;
+
+    let qkv_init = make_bf16_vec(t_count * d_tot, 830, 0.25);
+    let conv_w = make_f32_vec(d_tot * 4, 831, 0.2, 0.05);
+    let conv_st_init = make_bf16_vec(3 * d_tot, 832, 0.18);
+    let a_in = make_bf16_vec(t_count * v_heads, 833, 0.3);
+    let b_in = make_bf16_vec(t_count * v_heads, 834, 0.35);
+    let dt_bias = make_f32_vec(v_heads, 835, 0.15, 0.1);
+    let a_log = make_f32_vec(v_heads, 836, 0.2, -1.2);
+    let state_init = make_f32_vec(v_heads * head_dim * head_dim, 837, 0.05, 0.01);
+    let z_in = make_bf16_vec(t_count * v_heads * head_dim, 838, 0.25);
+    let norm_w = make_f32_vec(head_dim, 839, 0.2, 1.0);
+
+    let qkv_dev = ctx.upload_pod(&qkv_init).map_err(|e| e.to_string())?;
+    let conv_w_dev = ctx.upload_pod(&conv_w).map_err(|e| e.to_string())?;
+    let conv_st_dev = ctx.upload_pod(&conv_st_init).map_err(|e| e.to_string())?;
+    let a_dev = ctx.upload_pod(&a_in).map_err(|e| e.to_string())?;
+    let b_dev = ctx.upload_pod(&b_in).map_err(|e| e.to_string())?;
+    let dt_dev = ctx.upload_pod(&dt_bias).map_err(|e| e.to_string())?;
+    let alog_dev = ctx.upload_pod(&a_log).map_err(|e| e.to_string())?;
+    let st_batch_dev = ctx.upload_pod(&state_init).map_err(|e| e.to_string())?;
+    let st_step_dev = ctx.upload_pod(&state_init).map_err(|e| e.to_string())?;
+    let y_batch_dev = ctx.alloc_zeroed(t_count * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+    let y_step_dev = ctx.alloc_zeroed(t_count * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+    let z_dev = ctx.upload_pod(&z_in).map_err(|e| e.to_string())?;
+    let norm_dev = ctx.upload_pod(&norm_w).map_err(|e| e.to_string())?;
+    let out_norm_dev = ctx.alloc_zeroed(t_count * v_heads * head_dim * 2).map_err(|e| e.to_string())?;
+
+    let conv_p = MslQwen4GdnConvParams {
+        t_count: t_count as u32,
+        d_tot: d_tot as u32,
+        write_in_place: 1,
+        _pad0: 0,
+    };
+    let rec_p = MslQwen4GdnRecParams {
+        t_count: t_count as u32,
+        qk_heads: qk_heads as u32,
+        v_heads: v_heads as u32,
+        head_dim: head_dim as u32,
+        write_in_place: 1,
+        _pad0: 0,
+    };
+    let onorm_p = MslQwen4GdnOutNormParams {
+        t_count: t_count as u32,
+        v_heads: v_heads as u32,
+        head_dim: head_dim as u32,
+        eps,
+    };
+
+    let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+    {
+        let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+        enc.set_pipeline(&kernels.gdn_conv4_silu);
+        enc.set_buffer(0, &qkv_dev, 0);
+        enc.set_buffer(1, &conv_w_dev, 0);
+        enc.set_buffer(2, &conv_st_dev, 0);
+        enc.set_bytes(3, &conv_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(d_tot.div_ceil(256)), MtlSize::grid_1d(256));
+
+        enc.set_pipeline(&kernels.gdn_recurrent_fp32);
+        enc.set_buffer(0, &qkv_dev, 0);
+        enc.set_buffer(1, &a_dev, 0);
+        enc.set_buffer(2, &b_dev, 0);
+        enc.set_buffer(3, &dt_dev, 0);
+        enc.set_buffer(4, &alog_dev, 0);
+        enc.set_buffer(5, &st_batch_dev, 0);
+        enc.set_buffer(6, &y_batch_dev, 0);
+        enc.set_bytes(7, &rec_p);
+        enc.dispatch_threadgroups(MtlSize::grid_2d(v_heads, head_dim), MtlSize::grid_1d(32));
+
+        for t in 0..t_count {
+            let step_p = MslQwen4GdnRecParams { t_count: 1, ..rec_p };
+            enc.set_pipeline(&kernels.gdn_recurrent_fp32);
+            enc.set_buffer(0, &qkv_dev, t * d_tot * 2);
+            enc.set_buffer(1, &a_dev, t * v_heads * 2);
+            enc.set_buffer(2, &b_dev, t * v_heads * 2);
+            enc.set_buffer(3, &dt_dev, 0);
+            enc.set_buffer(4, &alog_dev, 0);
+            enc.set_buffer(5, &st_step_dev, 0);
+            enc.set_buffer(6, &y_step_dev, t * v_heads * head_dim * 2);
+            enc.set_bytes(7, &step_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(v_heads, head_dim), MtlSize::grid_1d(32));
+        }
+
+        enc.set_pipeline(&kernels.gdn_out_norm_sigmoid);
+        enc.set_buffer(0, &y_batch_dev, 0);
+        enc.set_buffer(1, &z_dev, 0);
+        enc.set_buffer(2, &norm_dev, 0);
+        enc.set_buffer(3, &out_norm_dev, 0);
+        enc.set_bytes(4, &onorm_p);
+        enc.dispatch_threadgroups(MtlSize::grid_1d(t_count * v_heads), MtlSize::grid_1d(256));
+        enc.end();
+    }
+    cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+    // Independent CPU FP64 oracle for GDN.
+    let mut qkv_ref = vec![0.0f64; t_count * d_tot];
+    let mut conv_st_ref: Vec<f64> = conv_st_init.iter().map(|&b| bf16_bits_to_f32(b) as f64).collect();
+    for d in 0..d_tot {
+        let mut h0 = conv_st_ref[d];
+        let mut h1 = conv_st_ref[d_tot + d];
+        let mut h2 = conv_st_ref[2 * d_tot + d];
+        for t in 0..t_count {
+            let td = t * d_tot + d;
+            let cur = bf16_bits_to_f32(qkv_init[td]) as f64;
+            let c = (conv_w[d * 4] as f64) * h0
+                + (conv_w[d * 4 + 1] as f64) * h1
+                + (conv_w[d * 4 + 2] as f64) * h2
+                + (conv_w[d * 4 + 3] as f64) * cur;
+            qkv_ref[td] = bf16_roundtrip_f64(silu_f64(c));
+            h0 = h1;
+            h1 = h2;
+            h2 = cur;
+        }
+        conv_st_ref[d] = bf16_roundtrip_f64(h0);
+        conv_st_ref[d_tot + d] = bf16_roundtrip_f64(h1);
+        conv_st_ref[2 * d_tot + d] = bf16_roundtrip_f64(h2);
+    }
+
+    let mut st_ref: Vec<f64> = state_init.iter().map(|&x| x as f64).collect();
+    let mut y_ref = vec![0.0f64; t_count * v_heads * head_dim];
+    let ratio = v_heads / qk_heads;
+    let q_scale = 1.0 / (head_dim as f64).sqrt();
+    for vh in 0..v_heads {
+        let qkh = vh / ratio;
+        let q_off = qkh * head_dim;
+        let k_off = qk_heads * head_dim + qkh * head_dim;
+        let v_base = 2 * qk_heads * head_dim + vh * head_dim;
+        let dt_b = dt_bias[vh] as f64;
+        let neg_exp_a = -(a_log[vh] as f64).clamp(-40.0, 40.0).exp();
+        for t in 0..t_count {
+            let a_v = (bf16_bits_to_f32(a_in[t * v_heads + vh]) as f64) + dt_b;
+            let sp = if a_v > 20.0 { a_v } else { (1.0 + a_v.max(-80.0).exp()).ln() };
+            let decay = (neg_exp_a * sp).max(-80.0).exp();
+            let beta = sigmoid_f64(bf16_bits_to_f32(b_in[t * v_heads + vh]) as f64);
+
+            let t_base = t * d_tot;
+            let q_sq: f64 = (0..head_dim).map(|dk| qkv_ref[t_base + q_off + dk].powi(2)).sum();
+            let k_sq: f64 = (0..head_dim).map(|dk| qkv_ref[t_base + k_off + dk].powi(2)).sum();
+            let inv_q = 1.0 / (q_sq + 1e-6).sqrt() * q_scale;
+            let inv_k = 1.0 / (k_sq + 1e-6).sqrt();
+            for dv in 0..head_dim {
+                let row = (vh * head_dim + dv) * head_dim;
+                let mut sk = 0.0f64;
+                for dk in 0..head_dim {
+                    st_ref[row + dk] *= decay;
+                    sk += st_ref[row + dk] * (qkv_ref[t_base + k_off + dk] * inv_k);
+                }
+                let delta = (qkv_ref[t_base + v_base + dv] - sk) * beta;
+                let mut o = 0.0f64;
+                for dk in 0..head_dim {
+                    st_ref[row + dk] += qkv_ref[t_base + k_off + dk] * inv_k * delta;
+                    o += st_ref[row + dk] * (qkv_ref[t_base + q_off + dk] * inv_q);
+                }
+                y_ref[(t * v_heads + vh) * head_dim + dv] = bf16_roundtrip_f64(o);
+            }
+        }
+    }
+
+    let mut out_norm_ref = vec![0.0f64; t_count * v_heads * head_dim];
+    for t in 0..t_count {
+        for vh in 0..v_heads {
+            let base = (t * v_heads + vh) * head_dim;
+            let sq: f64 = (0..head_dim).map(|d| y_ref[base + d].powi(2)).sum();
+            let inv = 1.0 / (sq / (head_dim as f64) + eps as f64).sqrt();
+            for d in 0..head_dim {
+                let zv = bf16_bits_to_f32(z_in[base + d]) as f64;
+                out_norm_ref[base + d] =
+                    bf16_roundtrip_f64(y_ref[base + d] * inv * (norm_w[d] as f64) * silu_f64(zv));
+            }
+        }
+    }
+
+    let mut qkv_got_b = vec![0u16; t_count * d_tot];
+    let mut y_batch_b = vec![0u16; t_count * v_heads * head_dim];
+    let mut y_step_b = vec![0u16; t_count * v_heads * head_dim];
+    let mut onorm_b = vec![0u16; t_count * v_heads * head_dim];
+    let mut st_batch_got = vec![0.0f32; v_heads * head_dim * head_dim];
+    let mut st_step_got = vec![0.0f32; v_heads * head_dim * head_dim];
+    qkv_dev.read_pod(0, &mut qkv_got_b).map_err(|e| e.to_string())?;
+    y_batch_dev.read_pod(0, &mut y_batch_b).map_err(|e| e.to_string())?;
+    y_step_dev.read_pod(0, &mut y_step_b).map_err(|e| e.to_string())?;
+    out_norm_dev.read_pod(0, &mut onorm_b).map_err(|e| e.to_string())?;
+    st_batch_dev.read_pod(0, &mut st_batch_got).map_err(|e| e.to_string())?;
+    st_step_dev.read_pod(0, &mut st_step_got).map_err(|e| e.to_string())?;
+
+    let to_f32_vec = |b: Vec<u16>| b.into_iter().map(bf16_bits_to_f32).collect::<Vec<_>>();
+    let exp_f32 = |v: Vec<f64>| v.into_iter().map(|x| x as f32).collect::<Vec<_>>();
+    compare_vectors("qwen4_gdn_conv4_silu", &to_f32_vec(qkv_got_b), &exp_f32(qkv_ref), 0.9995, Some(0.03))?;
+    let y_batch_f32 = to_f32_vec(y_batch_b);
+    let y_step_f32 = to_f32_vec(y_step_b);
+    let y_exp_f32 = exp_f32(y_ref);
+    compare_vectors("qwen4_gdn_recurrent_fp32(batch)", &y_batch_f32, &y_exp_f32, 0.9995, Some(0.03))?;
+    compare_vectors("qwen4_gdn_recurrent_fp32(step)", &y_step_f32, &y_batch_f32, 0.9999, Some(0.02))?;
+    compare_vectors("qwen4_gdn_recurrent_fp32(state)", &st_batch_got, &exp_f32(st_ref), 0.9999, Some(0.01))?;
+    compare_vectors("qwen4_gdn_recurrent_fp32(state_batch_vs_step)", &st_step_got, &st_batch_got, 0.99999, Some(1e-4))?;
+    compare_vectors("qwen4_gdn_out_norm_sigmoid", &to_f32_vec(onorm_b), &exp_f32(out_norm_ref), 0.9995, Some(0.03))?;
+    Ok(())
+}
+
+fn check_qwen4_qsa_parity(
+    ctx: &std::sync::Arc<MetalContext>,
+    kernels: &Qwen4MetalKernels,
+) -> Result<(), String> {
+    // 1. Standalone deterministic tie-breaking test on qsa_indexer_top512 with num_blocks > budget_blocks.
+    {
+        let t_cnt = 1usize;
+        let max_blocks = 20usize;
+        let budget_blocks = 6usize;
+        // Ties at 5.0 across indices {2, 7, 11, 15, 19} plus larger scores {12.0 @ 1, 9.0 @ 14, 7.0 @ 4}.
+        let mut scores = vec![0.5f32; max_blocks];
+        scores[1] = 12.0;
+        scores[14] = 9.0;
+        scores[4] = 7.0;
+        for &idx in &[2usize, 7, 11, 15, 19] {
+            scores[idx] = 5.0;
+        }
+        let sc_dev = ctx.upload_pod(&scores).map_err(|e| e.to_string())?;
+        let sel_dev = ctx.alloc_zeroed(budget_blocks * 4).map_err(|e| e.to_string())?;
+        let cnt_dev = ctx.alloc_zeroed(4).map_err(|e| e.to_string())?;
+        let topk_p = MslQwen4QsaTopkParams {
+            t_count: t_cnt as u32,
+            start_pos: (max_blocks * 4 - 1) as u32,
+            max_blocks: max_blocks as u32,
+            budget_blocks: budget_blocks as u32,
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.qsa_indexer_top512);
+            enc.set_buffer(0, &sc_dev, 0);
+            enc.set_buffer(1, &sel_dev, 0);
+            enc.set_buffer(2, &cnt_dev, 0);
+            enc.set_bytes(3, &topk_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(t_cnt), MtlSize::grid_1d(256));
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+        let mut sel = vec![0u32; budget_blocks];
+        let mut cnt = vec![0u32; 1];
+        sel_dev.read_pod(0, &mut sel).map_err(|e| e.to_string())?;
+        cnt_dev.read_pod(0, &mut cnt).map_err(|e| e.to_string())?;
+        sel.sort_unstable();
+        if cnt[0] != budget_blocks as u32 || sel != vec![1, 2, 4, 7, 11, 14] {
+            return Err(format!(
+                "qsa_indexer_top512 tie-break mismatch: cnt={} sel={:?} expected=[1, 2, 4, 7, 11, 14]",
+                cnt[0], sel
+            ));
+        }
+    }
+
+    // 2. End-to-end QSA pipeline (prefill 16 tokens dense -> sparse decode/prefill over 6 tokens with budget=4 blocks).
+    let n_q = 4usize;
+    let n_kv = 2usize;
+    let n_idx = 2usize;
+    let head_dim = 64usize;
+    let idx_head_dim = 64usize;
+    let rotary_dim = 32usize;
+    let budget_blocks = 4usize;
+    let total_t = 22usize;
+    let split1 = 16usize;
+    let split2 = total_t - split1;
+    let max_blocks = total_t / 4;
+    let num_splits = 4usize;
+    let eps = 1e-6f32;
+    let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+    let q_gate_all = make_bf16_vec(total_t * n_q * head_dim * 2, 840, 0.25);
+    let k_all = make_bf16_vec(total_t * n_kv * head_dim, 841, 0.25);
+    let v_all = make_bf16_vec(total_t * n_kv * head_dim, 842, 0.25);
+    let iqk_all = make_bf16_vec(total_t * (n_idx + 1) * idx_head_dim, 843, 0.25);
+    let q_norm = make_f32_vec(head_dim, 844, 0.2, 0.9);
+    let k_norm = make_f32_vec(head_dim, 845, 0.2, 0.9);
+    let iq_norm = make_f32_vec(idx_head_dim, 846, 0.2, 0.9);
+    let k_ln_p1 = make_f32_vec(idx_head_dim, 847, 0.2, 0.9);
+    let inv_freq: Vec<f32> = (0..(rotary_dim / 2))
+        .map(|i| 1.0f32 / 10000.0f32.powf((2 * i) as f32 / rotary_dim as f32))
+        .collect();
+
+    let q_norm_dev = ctx.upload_pod(&q_norm).map_err(|e| e.to_string())?;
+    let k_norm_dev = ctx.upload_pod(&k_norm).map_err(|e| e.to_string())?;
+    let iq_norm_dev = ctx.upload_pod(&iq_norm).map_err(|e| e.to_string())?;
+    let k_ln_dev = ctx.upload_pod(&k_ln_p1).map_err(|e| e.to_string())?;
+    let inv_freq_dev = ctx.upload_pod(&inv_freq).map_err(|e| e.to_string())?;
+
+    let qg_dev = ctx.upload_pod(&q_gate_all).map_err(|e| e.to_string())?;
+    let k_dev = ctx.upload_pod(&k_all).map_err(|e| e.to_string())?;
+    let v_dev = ctx.upload_pod(&v_all).map_err(|e| e.to_string())?;
+    let iqk_dev = ctx.upload_pod(&iqk_all).map_err(|e| e.to_string())?;
+
+    for &kv_is_int8 in &[0u32, 1u32] {
+        let kv_elem_bytes = if kv_is_int8 != 0 { 1usize } else { 2usize };
+        let kv_k_dev = ctx.alloc_zeroed(total_t * n_kv * head_dim * kv_elem_bytes).map_err(|e| e.to_string())?;
+        let kv_v_dev = ctx.alloc_zeroed(total_t * n_kv * head_dim * kv_elem_bytes).map_err(|e| e.to_string())?;
+        let kv_sk_dev = ctx.alloc_zeroed(total_t * n_kv * 4).map_err(|e| e.to_string())?;
+        let kv_sv_dev = ctx.alloc_zeroed(total_t * n_kv * 4).map_err(|e| e.to_string())?;
+        let raw_ik_dev = ctx.alloc_zeroed(total_t * idx_head_dim * 2).map_err(|e| e.to_string())?;
+        let pooled_k_dev = ctx.alloc_zeroed(max_blocks.max(1) * idx_head_dim * 2).map_err(|e| e.to_string())?;
+
+        // Scratch buffers sized for split1 (max chunk).
+        let out_q_dev = ctx.alloc_zeroed(split1 * n_q * head_dim * 2).map_err(|e| e.to_string())?;
+        let out_gate_dev = ctx.alloc_zeroed(split1 * n_q * head_dim * 2).map_err(|e| e.to_string())?;
+        let out_iq_dev = ctx.alloc_zeroed(split1 * n_idx * idx_head_dim * 2).map_err(|e| e.to_string())?;
+        let scores_dev = ctx.alloc_zeroed(split1 * max_blocks.max(1) * 4).map_err(|e| e.to_string())?;
+        let sel_dev = ctx.alloc_zeroed(split1 * budget_blocks * 4).map_err(|e| e.to_string())?;
+        let sel_cnt_dev = ctx.alloc_zeroed(split1 * 4).map_err(|e| e.to_string())?;
+        let part_o_dev = ctx.alloc_zeroed(split1 * n_q * num_splits * head_dim * 4).map_err(|e| e.to_string())?;
+        let part_m_dev = ctx.alloc_zeroed(split1 * n_q * num_splits * 4).map_err(|e| e.to_string())?;
+        let part_l_dev = ctx.alloc_zeroed(split1 * n_q * num_splits * 4).map_err(|e| e.to_string())?;
+        let out_y2_dev = ctx.alloc_zeroed(split2 * n_q * head_dim * 2).map_err(|e| e.to_string())?;
+
+        let encode_chunk = |enc: &mut athanor_quant::MetalComputeEncoder, start_pos: usize, t_cnt: usize, y_dst: &athanor_quant::MetalBuffer| {
+            let prep_p = MslQwen4QsaPrepParams {
+                t_count: t_cnt as u32,
+                start_pos: start_pos as u32,
+                n_q: n_q as u32,
+                n_kv: n_kv as u32,
+                n_idx: n_idx as u32,
+                head_dim: head_dim as u32,
+                idx_head_dim: idx_head_dim as u32,
+                rotary_dim: rotary_dim as u32,
+                kv_is_int8,
+                eps,
+            };
+            enc.set_pipeline(&kernels.qsa_qk_norm_rope_kv_append);
+            enc.set_buffer(0, &qg_dev, start_pos * n_q * head_dim * 2 * 2);
+            enc.set_buffer(1, &k_dev, start_pos * n_kv * head_dim * 2);
+            enc.set_buffer(2, &v_dev, start_pos * n_kv * head_dim * 2);
+            enc.set_buffer(3, &iqk_dev, start_pos * (n_idx + 1) * idx_head_dim * 2);
+            enc.set_buffer(4, &q_norm_dev, 0);
+            enc.set_buffer(5, &k_norm_dev, 0);
+            enc.set_buffer(6, &iq_norm_dev, 0);
+            enc.set_buffer(7, &inv_freq_dev, 0);
+            enc.set_buffer(8, &out_q_dev, 0);
+            enc.set_buffer(9, &out_gate_dev, 0);
+            enc.set_buffer(10, &kv_k_dev, 0);
+            enc.set_buffer(11, &kv_v_dev, 0);
+            enc.set_buffer(12, &kv_sk_dev, 0);
+            enc.set_buffer(13, &kv_sv_dev, 0);
+            enc.set_buffer(14, &out_iq_dev, 0);
+            enc.set_buffer(15, &raw_ik_dev, 0);
+            enc.set_bytes(16, &prep_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_q + 2 * n_kv + n_idx + 1, t_cnt), MtlSize::grid_1d(256));
+
+            let end_blocks = (start_pos + t_cnt) >> 2;
+            let idx_p = MslQwen4QsaIdxParams {
+                t_count: t_cnt as u32,
+                start_pos: start_pos as u32,
+                n_idx: n_idx as u32,
+                idx_head_dim: idx_head_dim as u32,
+                rotary_dim: rotary_dim as u32,
+                max_blocks: max_blocks as u32,
+                budget_blocks: budget_blocks as u32,
+                eps,
+            };
+            enc.set_pipeline(&kernels.qsa_indexer_update_and_score);
+            enc.set_buffer(0, &raw_ik_dev, 0);
+            enc.set_buffer(1, &k_ln_dev, 0);
+            enc.set_buffer(2, &inv_freq_dev, 0);
+            enc.set_buffer(3, &pooled_k_dev, 0);
+            enc.set_buffer(4, &out_iq_dev, 0);
+            enc.set_buffer(5, &scores_dev, 0);
+            enc.set_bytes(6, &idx_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(end_blocks.div_ceil(4).max(1), t_cnt), MtlSize::grid_1d(128));
+
+            let top_p = MslQwen4QsaTopkParams {
+                t_count: t_cnt as u32,
+                start_pos: start_pos as u32,
+                max_blocks: max_blocks as u32,
+                budget_blocks: budget_blocks as u32,
+            };
+            enc.set_pipeline(&kernels.qsa_indexer_top512);
+            enc.set_buffer(0, &scores_dev, 0);
+            enc.set_buffer(1, &sel_dev, 0);
+            enc.set_buffer(2, &sel_cnt_dev, 0);
+            enc.set_bytes(3, &top_p);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(t_cnt), MtlSize::grid_1d(256));
+
+            let attn_p = MslQwen4QsaAttnParams {
+                t_count: t_cnt as u32,
+                start_pos: start_pos as u32,
+                n_q: n_q as u32,
+                n_kv: n_kv as u32,
+                head_dim: head_dim as u32,
+                num_splits: num_splits as u32,
+                kv_is_int8,
+                budget_blocks: budget_blocks as u32,
+                attn_scale,
+                _pad0: 0,
+            };
+            enc.set_pipeline(&kernels.qsa_attention_splitk);
+            enc.set_buffer(0, &out_q_dev, 0);
+            enc.set_buffer(1, &kv_k_dev, 0);
+            enc.set_buffer(2, &kv_v_dev, 0);
+            enc.set_buffer(3, &kv_sk_dev, 0);
+            enc.set_buffer(4, &kv_sv_dev, 0);
+            enc.set_buffer(5, &sel_dev, 0);
+            enc.set_buffer(6, &sel_cnt_dev, 0);
+            enc.set_buffer(7, &part_o_dev, 0);
+            enc.set_buffer(8, &part_m_dev, 0);
+            enc.set_buffer(9, &part_l_dev, 0);
+            enc.set_bytes(10, &attn_p);
+            enc.dispatch_threadgroups(MtlSize::new(num_splits, n_q, t_cnt), MtlSize::grid_1d(256));
+
+            let merge_p = MslQwen4QsaMergeParams {
+                t_count: t_cnt as u32,
+                n_q: n_q as u32,
+                head_dim: head_dim as u32,
+                num_splits: num_splits as u32,
+            };
+            enc.set_pipeline(&kernels.qsa_attention_merge_sigmoid);
+            enc.set_buffer(0, &part_o_dev, 0);
+            enc.set_buffer(1, &part_m_dev, 0);
+            enc.set_buffer(2, &part_l_dev, 0);
+            enc.set_buffer(3, &out_gate_dev, 0);
+            enc.set_buffer(4, y_dst, 0);
+            enc.set_bytes(5, &merge_p);
+            enc.dispatch_threadgroups(MtlSize::grid_2d(n_q, t_cnt), MtlSize::grid_1d(256));
+        };
+
+        let out_y1_dev = ctx.alloc_zeroed(split1 * n_q * head_dim * 2).map_err(|e| e.to_string())?;
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            encode_chunk(&mut enc, 0, split1, &out_y1_dev);
+            encode_chunk(&mut enc, split1, split2, &out_y2_dev);
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+
+        // Independent CPU FP64 oracle for split2 (covers both dense prefix blocks and sparse top-K selection).
+        let norm_rope = |vals: &[f64], w: &[f32], dim: usize, pos: usize| -> Vec<f64> {
+            let sq: f64 = vals.iter().map(|v| v * v).sum();
+            let inv = 1.0 / (sq / (dim as f64) + eps as f64).sqrt();
+            let mut out: Vec<f64> = (0..dim).map(|d| vals[d] * inv * (w[d] as f64)).collect();
+            let half = rotary_dim / 2;
+            for i in 0..half {
+                let ang = (pos as f64) * (inv_freq[i] as f64);
+                let (sn, cs) = ang.sin_cos();
+                let x0 = out[i];
+                let x1 = out[i + half];
+                out[i] = x0 * cs - x1 * sn;
+                out[i + half] = x1 * cs + x0 * sn;
+            }
+            out
+        };
+
+        let mut k_cache_f64 = vec![vec![0.0f64; head_dim]; total_t * n_kv];
+        let mut v_cache_f64 = vec![vec![0.0f64; head_dim]; total_t * n_kv];
+        for pos in 0..total_t {
+            for kh in 0..n_kv {
+                let base = (pos * n_kv + kh) * head_dim;
+                let kf: Vec<f64> = (0..head_dim).map(|d| bf16_bits_to_f32(k_all[base + d]) as f64).collect();
+                let vf: Vec<f64> = (0..head_dim).map(|d| bf16_bits_to_f32(v_all[base + d]) as f64).collect();
+                k_cache_f64[pos * n_kv + kh] = norm_rope(&kf, &k_norm, head_dim, pos);
+                v_cache_f64[pos * n_kv + kh] = vf;
+            }
+        }
+        let mut pooled_k_f64 = vec![vec![0.0f64; idx_head_dim]; max_blocks];
+        for b in 0..max_blocks {
+            let mut mean4 = vec![0.0f64; idx_head_dim];
+            for sub in 0..4 {
+                let pos = b * 4 + sub;
+                let base = pos * (n_idx + 1) * idx_head_dim + n_idx * idx_head_dim;
+                for d in 0..idx_head_dim {
+                    mean4[d] += (bf16_bits_to_f32(iqk_all[base + d]) as f64) * 0.25;
+                }
+            }
+            pooled_k_f64[b] = norm_rope(&mean4, &k_ln_p1, idx_head_dim, b * 4);
+        }
+
+        let mut y2_ref = vec![0.0f64; split2 * n_q * head_dim];
+        let q_per_kv = n_q / n_kv;
+        for t in 0..split2 {
+            let pos = split1 + t;
+            let seq_len = pos + 1;
+            let num_blocks = seq_len >> 2;
+            let tail_start = num_blocks << 2;
+            let selected_blocks: Vec<usize> = if num_blocks <= budget_blocks {
+                (0..num_blocks).collect()
+            } else {
+                let mut iq_heads = Vec::with_capacity(n_idx);
+                for ih in 0..n_idx {
+                    let base = pos * (n_idx + 1) * idx_head_dim + ih * idx_head_dim;
+                    let iv: Vec<f64> = (0..idx_head_dim).map(|d| bf16_bits_to_f32(iqk_all[base + d]) as f64).collect();
+                    iq_heads.push(norm_rope(&iv, &iq_norm, idx_head_dim, pos));
+                }
+                let mut blk_scores: Vec<(f32, usize)> = (0..num_blocks)
+                    .map(|b| {
+                        let mut sc = 0.0f64;
+                        for iq in &iq_heads {
+                            let dot: f64 = (0..idx_head_dim).map(|d| iq[d] * pooled_k_f64[b][d]).sum();
+                            sc += dot.max(0.0);
+                        }
+                        let s = (sc * 0.088388348f64) as f32;
+                        (if s <= 0.0 { 0.0 } else { s }, b)
+                    })
+                    .collect();
+                blk_scores.sort_by(|a, b| {
+                    b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+                blk_scores.into_iter().take(budget_blocks).map(|(_, b)| b).collect()
+            };
+
+            let mut vis_positions = Vec::new();
+            for b in selected_blocks {
+                for sub in 0..4 {
+                    vis_positions.push(b * 4 + sub);
+                }
+            }
+            for vp in tail_start..seq_len {
+                vis_positions.push(vp);
+            }
+
+            for qh in 0..n_q {
+                let kvh = qh / q_per_kv;
+                let base_in = (pos * n_q + qh) * head_dim * 2;
+                let qf: Vec<f64> = (0..head_dim).map(|d| bf16_bits_to_f32(q_gate_all[base_in + d]) as f64).collect();
+                let qr = norm_rope(&qf, &q_norm, head_dim, pos);
+                let mut logits = Vec::with_capacity(vis_positions.len());
+                let mut max_l = f64::NEG_INFINITY;
+                for &vp in &vis_positions {
+                    let dot: f64 = (0..head_dim).map(|d| qr[d] * k_cache_f64[vp * n_kv + kvh][d]).sum();
+                    let s = dot * (attn_scale as f64);
+                    max_l = max_l.max(s);
+                    logits.push(s);
+                }
+                let exps: Vec<f64> = logits.iter().map(|&s| (s - max_l).exp()).collect();
+                let sum_e: f64 = exps.iter().sum();
+                let out_base = (t * n_q + qh) * head_dim;
+                for d in 0..head_dim {
+                    let mut o = 0.0f64;
+                    for (vi, &vp) in vis_positions.iter().enumerate() {
+                        o += (exps[vi] / sum_e) * v_cache_f64[vp * n_kv + kvh][d];
+                    }
+                    let gv = bf16_bits_to_f32(q_gate_all[base_in + head_dim + d]) as f64;
+                    y2_ref[out_base + d] = o * sigmoid_f64(gv);
+                }
+            }
+        }
+
+        let mut y2_got_b = vec![0u16; split2 * n_q * head_dim];
+        out_y2_dev.read_pod(0, &mut y2_got_b).map_err(|e| e.to_string())?;
+        let y2_got: Vec<f32> = y2_got_b.into_iter().map(bf16_bits_to_f32).collect();
+        let y2_exp: Vec<f32> = y2_ref.into_iter().map(|x| x as f32).collect();
+        let min_cos = if kv_is_int8 != 0 { 0.995 } else { 0.9995 };
+        let max_abs = if kv_is_int8 != 0 { Some(0.05) } else { Some(0.03) };
+        compare_vectors(&format!("qwen4_qsa_end_to_end(kv_is_int8={kv_is_int8})"), &y2_got, &y2_exp, min_cos, max_abs)?;
+    }
+
+    Ok(())
+}
+
+fn cell_qwen4_parity() -> Result<(), String> {
+    let ctx = MetalContext::open(0).map_err(|e| e.to_string())?;
+    let kernels = Qwen4MetalKernels::compile_and_load(&ctx).map_err(|e| e.to_string())?;
+    check_qwen4_hyperconn_parity(&ctx, &kernels)?;
+    check_qwen4_ple_parity(&ctx, &kernels)?;
+    check_qwen4_gdn_parity(&ctx, &kernels)?;
+    check_qwen4_qsa_parity(&ctx, &kernels)?;
     Ok(())
 }

@@ -158,6 +158,8 @@ enum Command {
         action: CacheCommand,
     },
     Bench {
+        #[arg(value_name = "MODEL_POS", conflicts_with = "model")]
+        model_pos: Option<String>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -186,6 +188,8 @@ enum Command {
         qwen4: Qwen4CliArgs,
     },
     Parity {
+        #[arg(value_name = "MODEL_POS", conflicts_with = "model")]
+        model_pos: Option<String>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -426,6 +430,7 @@ async fn main() -> Result<()> {
             CacheCommand::Rm { target } => cache_rm_cmd(&target),
         },
         Command::Bench {
+            model_pos,
             model,
             draft,
             offline,
@@ -439,25 +444,29 @@ async fn main() -> Result<()> {
             quant,
             max_slots,
             qwen4,
-        } => bench_cmd(
-            model.as_deref(),
-            synthetic,
-            reps,
-            out.as_deref(),
-            csv.as_deref(),
-            trace_dir.as_deref(),
-            backend,
-            quant,
-            max_slots,
-            &qwen4,
-            &CliModelOptions {
-                draft,
-                offline,
-                refresh,
-                ..CliModelOptions::default()
-            },
-        ),
+        } => {
+            let model = model.or(model_pos);
+            bench_cmd(
+                model.as_deref(),
+                synthetic,
+                reps,
+                out.as_deref(),
+                csv.as_deref(),
+                trace_dir.as_deref(),
+                backend,
+                quant,
+                max_slots,
+                &qwen4,
+                &CliModelOptions {
+                    draft,
+                    offline,
+                    refresh,
+                    ..CliModelOptions::default()
+                },
+            )
+        }
         Command::Parity {
+            model_pos,
             model,
             draft,
             offline,
@@ -471,24 +480,27 @@ async fn main() -> Result<()> {
             quant,
             max_slots,
             qwen4,
-        } => parity_cmd(
-            model.as_deref(),
-            synthetic,
-            reference_dir.as_deref(),
-            dump_layers.as_deref(),
-            geometry.as_deref(),
-            backend,
-            compare_cpu_gpu,
-            quant,
-            max_slots,
-            &qwen4,
-            &CliModelOptions {
-                draft,
-                offline,
-                refresh,
-                ..CliModelOptions::default()
-            },
-        ),
+        } => {
+            let model = model.or(model_pos);
+            parity_cmd(
+                model.as_deref(),
+                synthetic,
+                reference_dir.as_deref(),
+                dump_layers.as_deref(),
+                geometry.as_deref(),
+                backend,
+                compare_cpu_gpu,
+                quant,
+                max_slots,
+                &qwen4,
+                &CliModelOptions {
+                    draft,
+                    offline,
+                    refresh,
+                    ..CliModelOptions::default()
+                },
+            )
+        }
         Command::KernelCheck {
             fast,
             only,

@@ -84,6 +84,7 @@ pub struct StreamGuardReport {
 enum ExecutionBackend {
     Cpu(CpuReferenceBackend),
     Qwen4(Box<crate::qwen4::Qwen4Engine>),
+    Qwen4Metal(Box<crate::metal::Qwen4MetalEngine>),
     Ptx(Box<crate::unified::UnifiedEngine>),
     Metal(Box<crate::metal::UnifiedMetalEngine>),
 }
@@ -319,6 +320,40 @@ impl LoadedModel {
         })
     }
 
+    pub fn open_qwen4_metal(
+        dir: impl AsRef<Path>,
+        opts: crate::qwen4::Qwen4Options,
+        hw: &HostHardwareProfile,
+    ) -> Result<Self, RuntimeError> {
+        let dir = dir.as_ref();
+        let engine = crate::metal::Qwen4MetalEngine::open(dir, opts)?;
+        let config = engine.config().clone();
+        let tokenizer = Tokenizer::open_model_dir(dir)?
+            .ok_or_else(|| RuntimeError::InvalidArgument("missing tokenizer in model dir".into()))?;
+        let mut vram_plan = plan_vram(&config, hw, None)?;
+        vram_plan.max_concurrent_slots = 1;
+        let page_size = KV_PAGE_TOKENS as usize;
+        let max_seq_cap = (config.max_seq_len as usize).min(engine.opts.max_seq_len.max(64));
+        let pages_per_slot = max_seq_cap.div_ceil(page_size).max(2);
+        let decode_plan = build_decode_plan(&config, 1, 1, pages_per_slot as u32);
+        let total_pages = pages_per_slot.max(16);
+        let is_hybrid = config.gdn_layer_count() > 0;
+        let radix_pool = PhysicalPagePool::new(total_pages);
+        let radix = RadixState::new((total_pages * 2).max(16), is_hybrid)?;
+
+        Ok(Self {
+            config,
+            tokenizer,
+            vram_plan,
+            decode_plan,
+            backend: ExecutionBackend::Qwen4Metal(Box::new(engine)),
+            radix_pool,
+            radix,
+            trace: TraceRecorder::new(),
+            gguf_chat_template: None,
+        })
+    }
+
     pub fn open_path(
         path: impl AsRef<Path>,
         hw: &HostHardwareProfile,
@@ -392,24 +427,14 @@ impl LoadedModel {
             path.parent().unwrap_or_else(|| Path::new("."))
         };
         if pref != BackendPreference::Cpu && base_dir.join("config.json").is_file() {
-            if pref == BackendPreference::Metal {
-                if usize::try_from(unified_opts.device_ordinal)
-                    .ok()
-                    .and_then(probe_metal_device)
-                    .is_none()
-                {
-                    return Err(RuntimeError::MetalUnavailable(
-                        "no Metal device available for MSL backend".into(),
-                    ));
-                }
-                if let Ok(cfg) = load_config_from_dir(base_dir)
-                    && (cfg.is_qwen4_moe() || cfg.gdn_layer_count() > 0)
-                {
-                    return Err(RuntimeError::MetalUnavailable(
-                        "Metal backend Stage 1 does not yet support Qwen4/GDN architectures (planned for Stage 2)"
-                            .into(),
-                    ));
-                }
+            let has_metal = usize::try_from(unified_opts.device_ordinal)
+                .ok()
+                .and_then(probe_metal_device)
+                .is_some();
+            if pref == BackendPreference::Metal && !has_metal {
+                return Err(RuntimeError::MetalUnavailable(
+                    "no Metal device available for MSL backend".into(),
+                ));
             }
             let want_cuda = match pref {
                 BackendPreference::Cpu | BackendPreference::Metal => false,
@@ -419,11 +444,34 @@ impl LoadedModel {
                         && probe_cuda_device(unified_opts.device_ordinal).is_some()
                 }
             };
-            if want_cuda
+            let want_metal_qwen4 = match pref {
+                BackendPreference::Cpu | BackendPreference::Cuda => false,
+                BackendPreference::Metal => has_metal,
+                BackendPreference::Auto => {
+                    hw.cards.iter().any(|c| c.total_vram_bytes > 0) && !want_cuda && has_metal
+                }
+            };
+            if let Ok(cfg) = load_config_from_dir(base_dir) && cfg.is_qwen4_moe() {
+                if want_cuda {
+                    return Self::open_qwen4(base_dir, crate::qwen4::Qwen4Options::default(), hw);
+                }
+                if want_metal_qwen4 {
+                    let q_opts = crate::qwen4::Qwen4Options {
+                        device_ordinal: unified_opts.device_ordinal,
+                        max_seq_len: unified_opts.max_seq_len,
+                        ..crate::qwen4::Qwen4Options::default()
+                    };
+                    return Self::open_qwen4_metal(base_dir, q_opts, hw);
+                }
+            }
+            if pref == BackendPreference::Metal
                 && let Ok(cfg) = load_config_from_dir(base_dir)
-                && cfg.is_qwen4_moe()
+                && cfg.gdn_layer_count() > 0
             {
-                return Self::open_qwen4(base_dir, crate::qwen4::Qwen4Options::default(), hw);
+                return Err(RuntimeError::MetalUnavailable(
+                    "Metal backend Stage 2 supports Qwen4 MoE and dense/MoE transformers; non-Qwen4 GDN checkpoints are unsupported"
+                        .into(),
+                ));
             }
         }
 
@@ -475,7 +523,10 @@ impl LoadedModel {
     }
 
     pub fn is_qwen4(&self) -> bool {
-        matches!(self.backend, ExecutionBackend::Qwen4(_))
+        matches!(
+            self.backend,
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Qwen4Metal(_)
+        )
     }
 
     pub fn is_ptx(&self) -> bool {
@@ -483,12 +534,15 @@ impl LoadedModel {
     }
 
     pub fn is_metal(&self) -> bool {
-        matches!(self.backend, ExecutionBackend::Metal(_))
+        matches!(
+            self.backend,
+            ExecutionBackend::Metal(_) | ExecutionBackend::Qwen4Metal(_)
+        )
     }
 
     pub fn max_slots(&self) -> usize {
         match &self.backend {
-            ExecutionBackend::Qwen4(_) => 1,
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Qwen4Metal(_) => 1,
             ExecutionBackend::Ptx(eng) => eng.max_slots(),
             ExecutionBackend::Metal(eng) => eng.max_slots(),
             ExecutionBackend::Cpu(_) => self.vram_plan.max_concurrent_slots.clamp(1, 32) as usize,
@@ -498,7 +552,10 @@ impl LoadedModel {
     pub fn supports_gpu_stream(&self) -> bool {
         matches!(
             self.backend,
-            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) | ExecutionBackend::Metal(_)
+            ExecutionBackend::Qwen4(_)
+                | ExecutionBackend::Qwen4Metal(_)
+                | ExecutionBackend::Ptx(_)
+                | ExecutionBackend::Metal(_)
         )
     }
 
@@ -554,6 +611,22 @@ impl LoadedModel {
                 cancel,
                 on_token,
             )?)),
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                Ok(Some(eng.generate_stream(
+                    prompt_ids,
+                    max_new_tokens,
+                    stop_on_eos,
+                    sampling,
+                    automaton,
+                    cancel,
+                    on_token,
+                )?))
+            }
             ExecutionBackend::Cpu(_) => Ok(None),
         }
     }
@@ -668,6 +741,37 @@ impl LoadedModel {
                     },
                 )))
             }
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let (toks, stats, repetition_stopped) = eng.generate_stream_with_guard(
+                    prompt_ids,
+                    max_new_tokens,
+                    stop_on_eos,
+                    sampling,
+                    automaton,
+                    defer_schema_until_answer,
+                    guard.as_deref_mut(),
+                    Some(&self.tokenizer),
+                    cancel,
+                    on_token,
+                )?;
+                let events = guard
+                    .as_deref()
+                    .map(|g| g.events().to_vec())
+                    .unwrap_or_default();
+                Ok(Some((
+                    toks,
+                    stats,
+                    StreamGuardReport {
+                        events,
+                        repetition_stopped,
+                    },
+                )))
+            }
             ExecutionBackend::Cpu(_) => Ok(None),
         }
     }
@@ -702,6 +806,7 @@ impl LoadedModel {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.backend_name(),
             ExecutionBackend::Qwen4(_) => "cuda-qwen4",
+            ExecutionBackend::Qwen4Metal(_) => "metal-qwen4",
             ExecutionBackend::Ptx(_) => "cuda-ptx",
             ExecutionBackend::Metal(_) => "metal-msl",
         }
@@ -711,6 +816,7 @@ impl LoadedModel {
         match &self.backend {
             ExecutionBackend::Cpu(_) => "f32",
             ExecutionBackend::Qwen4(_) => "nvfp4",
+            ExecutionBackend::Qwen4Metal(eng) => eng.quant_mode(),
             ExecutionBackend::Ptx(eng) => eng.quant_mode(),
             ExecutionBackend::Metal(eng) => eng.quant_mode(),
         }
@@ -727,6 +833,7 @@ impl LoadedModel {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => Some(cpu),
             ExecutionBackend::Qwen4(_)
+            | ExecutionBackend::Qwen4Metal(_)
             | ExecutionBackend::Ptx(_)
             | ExecutionBackend::Metal(_) => None,
         }
@@ -736,6 +843,7 @@ impl LoadedModel {
         match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => Some(cpu),
             ExecutionBackend::Qwen4(_)
+            | ExecutionBackend::Qwen4Metal(_)
             | ExecutionBackend::Ptx(_)
             | ExecutionBackend::Metal(_) => None,
         }
@@ -760,6 +868,14 @@ impl LoadedModel {
             }
             ExecutionBackend::Ptx(eng) => eng.slot_seq_len(slot as usize),
             ExecutionBackend::Metal(eng) => eng.slot_seq_len(slot as usize),
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                Ok(eng.seq_pos)
+            }
         }
     }
 
@@ -774,6 +890,14 @@ impl LoadedModel {
                 }
                 q.reset()
             }
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                eng.reset()
+            }
             ExecutionBackend::Ptx(eng) => eng.reset_slot(slot as usize),
             ExecutionBackend::Metal(eng) => eng.reset_slot(slot as usize),
         }
@@ -784,7 +908,7 @@ impl LoadedModel {
             ExecutionBackend::Cpu(cpu) => cpu.rewind_slot(slot as usize, new_len),
             ExecutionBackend::Ptx(eng) => eng.rewind_slot(slot as usize, new_len),
             ExecutionBackend::Metal(eng) => eng.rewind_slot(slot as usize, new_len),
-            ExecutionBackend::Qwen4(_) => Err(RuntimeError::StateError(
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Qwen4Metal(_) => Err(RuntimeError::StateError(
                 "cannot rewind slot on Qwen4 hybrid GatedDeltaNet backend".into(),
             )),
         }
@@ -822,6 +946,14 @@ impl LoadedModel {
                 }
                 Ok(out)
             }
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                eng.verify_tokens_with_logits(tokens)
+            }
         }
     }
 
@@ -856,6 +988,14 @@ impl LoadedModel {
                 }
                 Ok(out)
             }
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                eng.verify_tokens_greedy(tokens)
+            }
         }
     }
 
@@ -875,6 +1015,7 @@ impl LoadedModel {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.hidden_states(tokens),
             ExecutionBackend::Qwen4(_)
+            | ExecutionBackend::Qwen4Metal(_)
             | ExecutionBackend::Ptx(_)
             | ExecutionBackend::Metal(_) => {
                 let _ = tokens;
@@ -890,7 +1031,7 @@ impl LoadedModel {
             ExecutionBackend::Cpu(cpu) => cpu.hidden_states(tokens),
             ExecutionBackend::Ptx(eng) => eng.hidden_states(tokens),
             ExecutionBackend::Metal(eng) => eng.hidden_states(tokens),
-            ExecutionBackend::Qwen4(_) => {
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Qwen4Metal(_) => {
                 let _ = tokens;
                 Err(RuntimeError::InvalidArgument(
                     "hidden_states extraction is not supported on qwen4 backend".into(),
@@ -984,6 +1125,17 @@ impl LoadedModel {
                 total_compute = t0.elapsed().as_nanos() as u64;
                 (next_tok, logits)
             }
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let t0 = Instant::now();
+                let (next_tok, logits) = eng.prefill_with_logits(tokens)?;
+                total_compute = t0.elapsed().as_nanos() as u64;
+                (next_tok, logits)
+            }
         };
 
         self.register_prefill_prefix(slot, tokens);
@@ -1057,6 +1209,17 @@ impl LoadedModel {
             ExecutionBackend::Metal(eng) => {
                 let t0 = Instant::now();
                 let next_tok = eng.prefill_greedy(slot as usize, tokens)?;
+                total_compute = t0.elapsed().as_nanos() as u64;
+                next_tok
+            }
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let t0 = Instant::now();
+                let next_tok = eng.prefill(tokens)?;
                 total_compute = t0.elapsed().as_nanos() as u64;
                 next_tok
             }
@@ -1153,6 +1316,24 @@ impl LoadedModel {
                     },
                 ))
             }
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let t0 = Instant::now();
+                let next_tok = eng.decode_step_into(token, out_logits)?;
+                let compute_ns = t0.elapsed().as_nanos() as u64;
+                Ok((
+                    next_tok,
+                    StepTimingsNs {
+                        host_submit_ns: 0,
+                        compute_ns,
+                        gpu_compute_ns: None,
+                    },
+                ))
+            }
         }
     }
 
@@ -1224,6 +1405,24 @@ impl LoadedModel {
             ExecutionBackend::Metal(eng) => {
                 let t0 = Instant::now();
                 let next_tok = eng.decode_step_greedy(slot as usize, token)?;
+                let compute_ns = t0.elapsed().as_nanos() as u64;
+                Ok((
+                    next_tok,
+                    StepTimingsNs {
+                        host_submit_ns: 0,
+                        compute_ns,
+                        gpu_compute_ns: None,
+                    },
+                ))
+            }
+            ExecutionBackend::Qwen4Metal(eng) => {
+                if slot != 0 {
+                    return Err(RuntimeError::InvalidArgument(format!(
+                        "qwen4 metal backend supports slot 0 only, got {slot}"
+                    )));
+                }
+                let t0 = Instant::now();
+                let next_tok = eng.decode_step_greedy(token)?;
                 let compute_ns = t0.elapsed().as_nanos() as u64;
                 Ok((
                     next_tok,
@@ -2748,12 +2947,19 @@ mod tests {
             match LoadedModel::open_path_with_backend(&qwen4_dir, &hw_cpu, BackendPreference::Metal)
             {
                 Err(e) => e,
-                Ok(_) => panic!("expected MetalUnavailable for Qwen4/GDN on Stage 1 Metal"),
+                Ok(_) => panic!("expected error opening incomplete Qwen4 dir on Metal"),
             };
-        assert!(
-            matches!(err_qwen4_metal, RuntimeError::MetalUnavailable(_)),
-            "Metal preference on qwen4_moe must return MetalUnavailable in Stage 1, got: {err_qwen4_metal}"
-        );
+        if athanor_quant::probe_metal_device(0).is_none() {
+            assert!(
+                matches!(err_qwen4_metal, RuntimeError::MetalUnavailable(_)),
+                "Metal preference on qwen4_moe without Metal device must return MetalUnavailable, got: {err_qwen4_metal}"
+            );
+        } else {
+            assert!(
+                matches!(err_qwen4_metal, RuntimeError::InvalidArgument(ref m) if m.contains("tokenizer")),
+                "Metal preference on qwen4_moe on Metal host must route to open_qwen4_metal, got: {err_qwen4_metal}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dense_dir); // ignore: best-effort temp test directory cleanup
         let _ = fs::remove_dir_all(&qwen4_dir); // ignore: best-effort temp test directory cleanup

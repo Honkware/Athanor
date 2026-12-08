@@ -1,4 +1,5 @@
 pub mod forward;
+pub mod qwen4;
 pub mod weights;
 
 use crate::qwen4::DenseQuantMode;
@@ -10,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use forward::{MetalScratch, UnifiedMetalEngine};
+pub use qwen4::{Qwen4MetalEngine, Qwen4MetalKernels};
 pub use weights::{
     MetalExperts, MetalFfnWeights, MetalGatedPair, MetalLayerWeights, MetalLinear,
     MetalMoeWeights, MetalUnifiedWeights, load_metal_unified_weights, quantize_bf16_to_fp8_host,

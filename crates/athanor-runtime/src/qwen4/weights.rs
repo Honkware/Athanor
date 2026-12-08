@@ -1113,7 +1113,7 @@ pub fn dequant_nvfp4_row_f32(
     }
 }
 
-fn read_f32_scalar(source: &dyn TensorSource, name: &str) -> Result<f32, RuntimeError> {
+pub(crate) fn read_f32_scalar(source: &dyn TensorSource, name: &str) -> Result<f32, RuntimeError> {
     let meta = source
         .tensor_meta(name)
         .ok_or_else(|| QuantError::MissingTensor(name.to_string()))?;

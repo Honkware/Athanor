@@ -325,22 +325,62 @@ pub fn quantize_bf16_to_fp8_host(
     rows: usize,
     cols: usize,
 ) -> (Vec<u8>, Vec<f32>) {
-    let mut w_u8 = Vec::with_capacity(rows * cols);
-    let mut scales = Vec::with_capacity(rows);
-    for r in 0..rows {
-        let row = &bf16_data[r * cols..(r + 1) * cols];
-        let mut amax = 0.0f32;
-        for &bits in row {
-            let v = bf16::from_bits(bits).to_f32().abs();
-            if v > amax {
-                amax = v;
+    let mut w_u8 = vec![0u8; rows * cols];
+    let mut scales = vec![0.0f32; rows];
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(rows.max(1));
+
+    if rows * cols >= 65_536 && workers > 1 {
+        let chunk_rows = rows.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (c_idx, (w_chunk, s_chunk)) in w_u8
+                .chunks_mut(chunk_rows * cols)
+                .zip(scales.chunks_mut(chunk_rows))
+                .enumerate()
+            {
+                let r_start = c_idx * chunk_rows;
+                let n_rows = s_chunk.len();
+                let src_chunk = &bf16_data[r_start * cols..(r_start + n_rows) * cols];
+                scope.spawn(move || {
+                    for r in 0..n_rows {
+                        let row = &src_chunk[r * cols..(r + 1) * cols];
+                        let dst = &mut w_chunk[r * cols..(r + 1) * cols];
+                        let mut amax = 0.0f32;
+                        for &bits in row {
+                            let v = bf16::from_bits(bits).to_f32().abs();
+                            if v > amax {
+                                amax = v;
+                            }
+                        }
+                        let sc = (amax / 448.0).max(1e-12);
+                        let inv = 1.0 / sc;
+                        s_chunk[r] = sc;
+                        for (d, &bits) in dst.iter_mut().zip(row.iter()) {
+                            *d = f32_to_signed_e4m3(bf16::from_bits(bits).to_f32() * inv);
+                        }
+                    }
+                });
             }
-        }
-        let sc = (amax / 448.0).max(1e-12);
-        let inv = 1.0 / sc;
-        scales.push(sc);
-        for &bits in row {
-            w_u8.push(f32_to_signed_e4m3(bf16::from_bits(bits).to_f32() * inv));
+        });
+    } else {
+        for r in 0..rows {
+            let row = &bf16_data[r * cols..(r + 1) * cols];
+            let dst = &mut w_u8[r * cols..(r + 1) * cols];
+            let mut amax = 0.0f32;
+            for &bits in row {
+                let v = bf16::from_bits(bits).to_f32().abs();
+                if v > amax {
+                    amax = v;
+                }
+            }
+            let sc = (amax / 448.0).max(1e-12);
+            let inv = 1.0 / sc;
+            scales[r] = sc;
+            for (d, &bits) in dst.iter_mut().zip(row.iter()) {
+                *d = f32_to_signed_e4m3(bf16::from_bits(bits).to_f32() * inv);
+            }
         }
     }
     (w_u8, scales)
@@ -357,38 +397,85 @@ pub fn quantize_bf16_to_nvfp4_host(
     let half_cols = cols / 2;
 
     let mut transformed = vec![0.0f32; rows * cols];
-    let mut amax = 0.0f32;
-    for r in 0..rows {
-        let src = &bf16_data[r * cols..(r + 1) * cols];
-        let dst = &mut transformed[r * cols..(r + 1) * cols];
-        for b in 0..blk_cols {
-            let off = b * 16;
-            let mut blk = [0.0f32; 16];
-            for j in 0..16 {
-                blk[j] = bf16::from_bits(src[off + j]).to_f32();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(rows.max(1));
+
+    let amax = if rows * cols >= 65_536 && workers > 1 {
+        let chunk_rows = rows.div_ceil(workers);
+        let mut chunk_maxes = vec![0.0f32; rows.div_ceil(chunk_rows)];
+        std::thread::scope(|scope| {
+            for (c_idx, (dst_chunk, max_slot)) in transformed
+                .chunks_mut(chunk_rows * cols)
+                .zip(chunk_maxes.iter_mut())
+                .enumerate()
+            {
+                let r_start = c_idx * chunk_rows;
+                let n_rows = dst_chunk.len() / cols;
+                let src_chunk = &bf16_data[r_start * cols..(r_start + n_rows) * cols];
+                scope.spawn(move || {
+                    let mut local_amax = 0.0f32;
+                    for r in 0..n_rows {
+                        let src = &src_chunk[r * cols..(r + 1) * cols];
+                        let dst = &mut dst_chunk[r * cols..(r + 1) * cols];
+                        for b in 0..blk_cols {
+                            let off = b * 16;
+                            let mut blk = [0.0f32; 16];
+                            for j in 0..16 {
+                                blk[j] = bf16::from_bits(src[off + j]).to_f32();
+                            }
+                            if use_hadamard {
+                                hadamard16_host_inplace(&mut blk);
+                            }
+                            for &v in &blk {
+                                let av = v.abs();
+                                if av > local_amax {
+                                    local_amax = av;
+                                }
+                            }
+                            dst[off..off + 16].copy_from_slice(&blk);
+                        }
+                    }
+                    *max_slot = local_amax;
+                });
             }
-            if use_hadamard {
-                hadamard16_host_inplace(&mut blk);
-            }
-            for &v in &blk {
-                let av = v.abs();
-                if av > amax {
-                    amax = av;
+        });
+        chunk_maxes.into_iter().fold(0.0f32, f32::max)
+    } else {
+        let mut local_amax = 0.0f32;
+        for r in 0..rows {
+            let src = &bf16_data[r * cols..(r + 1) * cols];
+            let dst = &mut transformed[r * cols..(r + 1) * cols];
+            for b in 0..blk_cols {
+                let off = b * 16;
+                let mut blk = [0.0f32; 16];
+                for j in 0..16 {
+                    blk[j] = bf16::from_bits(src[off + j]).to_f32();
                 }
+                if use_hadamard {
+                    hadamard16_host_inplace(&mut blk);
+                }
+                for &v in &blk {
+                    let av = v.abs();
+                    if av > local_amax {
+                        local_amax = av;
+                    }
+                }
+                dst[off..off + 16].copy_from_slice(&blk);
             }
-            dst[off..off + 16].copy_from_slice(&blk);
         }
-    }
+        local_amax
+    };
 
     let scale2 = (amax / (6.0 * 448.0)).max(1e-8);
     let denom = 6.0 * scale2;
     let min_bs = f32::from_bits(0x3b00_0000);
 
-    let mut packed = Vec::with_capacity(rows * half_cols);
-    let mut scales = Vec::with_capacity(rows * blk_cols);
+    let mut packed = vec![0u8; rows * half_cols];
+    let mut scales = vec![0u8; rows * blk_cols];
 
-    for r in 0..rows {
-        let row = &transformed[r * cols..(r + 1) * cols];
+    let quant_row = |row: &[f32], p_row: &mut [u8], s_row: &mut [u8]| {
         for b in 0..blk_cols {
             let blk = &row[b * 16..(b + 1) * 16];
             let mut bmax = 0.0f32;
@@ -421,19 +508,51 @@ pub fn quantize_bf16_to_nvfp4_host(
 
             let step = UE4M3_LUT[best_code] * scale2;
             let inv_step = 1.0 / step;
-            scales.push(best_code as u8);
+            s_row[b] = best_code as u8;
             for pair in 0..8 {
                 let (lo, _) = quantize_e2m1_nibble(blk[pair * 2], inv_step);
                 let (hi, _) = quantize_e2m1_nibble(blk[pair * 2 + 1], inv_step);
-                packed.push(lo | (hi << 4));
+                p_row[b * 8 + pair] = lo | (hi << 4);
             }
+        }
+    };
+
+    if rows * cols >= 65_536 && workers > 1 {
+        let chunk_rows = rows.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (c_idx, (p_chunk, s_chunk)) in packed
+                .chunks_mut(chunk_rows * half_cols)
+                .zip(scales.chunks_mut(chunk_rows * blk_cols))
+                .enumerate()
+            {
+                let r_start = c_idx * chunk_rows;
+                let n_rows = s_chunk.len() / blk_cols;
+                let t_chunk = &transformed[r_start * cols..(r_start + n_rows) * cols];
+                scope.spawn(move || {
+                    for r in 0..n_rows {
+                        quant_row(
+                            &t_chunk[r * cols..(r + 1) * cols],
+                            &mut p_chunk[r * half_cols..(r + 1) * half_cols],
+                            &mut s_chunk[r * blk_cols..(r + 1) * blk_cols],
+                        );
+                    }
+                });
+            }
+        });
+    } else {
+        for r in 0..rows {
+            quant_row(
+                &transformed[r * cols..(r + 1) * cols],
+                &mut packed[r * half_cols..(r + 1) * half_cols],
+                &mut scales[r * blk_cols..(r + 1) * blk_cols],
+            );
         }
     }
 
     (packed, scales, scale2)
 }
 
-fn upload_bf16_linear(
+pub(crate) fn upload_bf16_linear(
     ctx: &MetalContext,
     bf16_data: &[u16],
     rows: usize,
@@ -495,6 +614,60 @@ fn upload_metal_linear(
     }
     let bf16_vec = mat.into_bf16();
     upload_bf16_linear(ctx, &bf16_vec, rows, cols, eff)
+}
+
+pub(crate) fn upload_bf16_gated_pair(
+    ctx: &MetalContext,
+    gate_bf16: &[u16],
+    up_bf16: &[u16],
+    inter: usize,
+    cols: usize,
+    mode: DenseQuantMode,
+) -> Result<MetalGatedPair, RuntimeError> {
+    let eff = effective_quant_mode(mode, cols);
+    match eff {
+        DenseQuantMode::Bf16 => {
+            let mut combined = Vec::with_capacity(gate_bf16.len() + up_bf16.len());
+            combined.extend_from_slice(gate_bf16);
+            combined.extend_from_slice(up_bf16);
+            Ok(MetalGatedPair::Bf16 {
+                w: ctx.upload_pod(&combined)?,
+                inter: inter as u32,
+                cols: cols as u32,
+            })
+        }
+        DenseQuantMode::Fp8 => {
+            let (gw, gs) = quantize_bf16_to_fp8_host(gate_bf16, inter, cols);
+            let (uw, us) = quantize_bf16_to_fp8_host(up_bf16, inter, cols);
+            let mut combined_w = gw;
+            combined_w.extend_from_slice(&uw);
+            let mut combined_s = gs;
+            combined_s.extend_from_slice(&us);
+            Ok(MetalGatedPair::Fp8 {
+                w: ctx.upload_bytes(&combined_w)?,
+                scales: ctx.upload_pod(&combined_s)?,
+                inter: inter as u32,
+                cols: cols as u32,
+            })
+        }
+        DenseQuantMode::Nvfp4 | DenseQuantMode::Nvfp4NoHad => {
+            let use_had = eff == DenseQuantMode::Nvfp4;
+            let (gp, gs, gs2) = quantize_bf16_to_nvfp4_host(gate_bf16, inter, cols, use_had);
+            let (up_p, up_s, us2) = quantize_bf16_to_nvfp4_host(up_bf16, inter, cols, use_had);
+            let mut combined_p = gp;
+            combined_p.extend_from_slice(&up_p);
+            let mut combined_s = gs;
+            combined_s.extend_from_slice(&up_s);
+            Ok(MetalGatedPair::Nvfp4 {
+                packed: ctx.upload_bytes(&combined_p)?,
+                scales: ctx.upload_bytes(&combined_s)?,
+                scale2: ctx.upload_pod(&[gs2, us2])?,
+                inter: inter as u32,
+                cols: cols as u32,
+                use_hadamard: u32::from(use_had),
+            })
+        }
+    }
 }
 
 fn upload_metal_gated_pair(
@@ -571,7 +744,7 @@ fn upload_metal_gated_pair(
     }
 }
 
-fn upload_metal_experts(
+pub(crate) fn upload_metal_experts(
     ctx: &MetalContext,
     triples: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)>,
     hidden: usize,

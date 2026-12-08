@@ -2,6 +2,7 @@ use crate::lifecycle::build_tok_trie;
 use crate::tool_stream::Utf8ChunkDecoder;
 use anyhow::{Context, Result, bail};
 use athanor_ir::vram::load_config_from_dir;
+use athanor_runtime::metal::Qwen4MetalEngine;
 use athanor_runtime::qwen4::{
     DenseQuantMode, GdnStateMode, KvCacheMode, LmHeadMode, Qwen4Engine, Qwen4Options,
     Qwen4RunStats, Qwen4SamplingParams, SpecMode,
@@ -753,6 +754,241 @@ pub fn parity_qwen4_with_dflash(
     println!("{}", serde_json::to_string_pretty(&report)?);
     if !all_exact {
         bail!("Qwen4 greedy parity failed across one or more execution modes");
+    }
+    Ok(())
+}
+
+fn encode_qwen4_metal_prompt(engine: &Qwen4MetalEngine, prompt: &str) -> Vec<u32> {
+    let mut ids = engine.tokenizer().encode(prompt, true);
+    if ids.is_empty() {
+        ids.push(engine.dims().bos_token_id);
+    }
+    ids
+}
+
+pub fn bench_qwen4_metal(
+    model_path: &Path,
+    reps: usize,
+    out_json: Option<&Path>,
+    out_csv: Option<&Path>,
+    qwen4: &Qwen4CliArgs,
+) -> Result<()> {
+    let reps = reps.max(1);
+    let t_open = std::time::Instant::now();
+    let opts = qwen4.to_options();
+    let mut engine = Qwen4MetalEngine::open(model_path, opts)
+        .with_context(|| format!("open Qwen4 Metal engine from {}", model_path.display()))?;
+    let cold_start_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+
+    let prompt = qwen4.bench_prompt.as_deref().unwrap_or(
+        "Implement a lock-free work-stealing Chase-Lev deque in Rust with Acquire/Release memory orderings and explain the ABA proof briefly:\n```rust\n",
+    );
+    let prompt_ids = encode_qwen4_metal_prompt(&engine, prompt);
+    let max_new = qwen4.bench_tokens.max(2);
+
+    let (warmup_toks, _) = engine.generate_greedy(&prompt_ids, max_new, qwen4.stop_eos)?;
+    if warmup_toks.is_empty() {
+        bail!("Qwen4 Metal warmup generated zero tokens");
+    }
+
+    let mut baseline_toks: Option<Vec<u32>> = None;
+    let mut run_stats: Vec<Qwen4RunStats> = Vec::with_capacity(reps);
+    for r in 0..reps {
+        let (toks, stats) = engine.generate_greedy(&prompt_ids, max_new, qwen4.stop_eos)?;
+        if let Some(ref base) = baseline_toks {
+            if base != &toks {
+                bail!(
+                    "non-deterministic Qwen4 Metal greedy bench output at rep {r}: len {} vs {}",
+                    base.len(),
+                    toks.len()
+                );
+            }
+        } else {
+            baseline_toks = Some(toks);
+        }
+        run_stats.push(stats);
+    }
+
+    let mut tps_vals: Vec<f64> = run_stats.iter().map(|s| s.decode_tps).collect();
+    tps_vals.sort_by(f64::total_cmp);
+    let median_tps = tps_vals[tps_vals.len() / 2];
+    let min_tps = tps_vals[0];
+    let max_tps = tps_vals[tps_vals.len() - 1];
+
+    let mut ttft_vals: Vec<f64> = run_stats.iter().map(|s| s.ttft_ms).collect();
+    ttft_vals.sort_by(f64::total_cmp);
+    let median_ttft_ms = ttft_vals[ttft_vals.len() / 2];
+
+    let last = run_stats.last().expect("at least one rep");
+    let eff_bw = median_tps * (last.active_bytes_per_token as f64) / 1e9;
+    let vram_used_gib = (last.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+
+    let report = json!({
+        "backend": "metal-qwen4",
+        "model_path": model_path.display().to_string(),
+        "cold_start_ms": cold_start_ms,
+        "reps": reps,
+        "bench_tokens": max_new,
+        "options": format!("{:?}", engine.opts),
+        "median_tps": median_tps,
+        "min_tps": min_tps,
+        "max_tps": max_tps,
+        "median_ttft_ms": median_ttft_ms,
+        "active_bytes_per_token": last.active_bytes_per_token,
+        "effective_bw_gb_s": eff_bw,
+        "vram_used_gib": vram_used_gib,
+        "reps_detail": run_stats.iter().map(stats_to_json).collect::<Vec<_>>(),
+    });
+    let pretty = serde_json::to_string_pretty(&report)?;
+
+    if let Some(path) = out_json {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, &pretty)?;
+    }
+    if let Some(path) = out_csv {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut csv = String::from(
+            "rep,decode_tps,ttft_ms,mean_accept_len,effective_bw_gb_s,vram_used_gib\n",
+        );
+        for (i, s) in run_stats.iter().enumerate() {
+            let vram_gib = (s.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+            // ignore: fmt::Write for String is infallible.
+            let _ = writeln!(
+                csv,
+                "{i},{:.4},{:.4},{:.4},{:.4},{:.4}",
+                s.decode_tps, s.ttft_ms, s.mean_accept_len, s.effective_bw_gb_s, vram_gib
+            );
+        }
+        fs::write(path, csv)?;
+    }
+
+    println!("{pretty}");
+    eprintln!(
+        "metal-qwen4 decode_tps={median_tps:.4} ttft_ms={median_ttft_ms:.3} vram_gib={vram_used_gib:.2}"
+    );
+    Ok(())
+}
+
+pub fn parity_qwen4_metal(model_path: &Path, qwen4: &Qwen4CliArgs) -> Result<()> {
+    let mut opts = qwen4.to_options();
+    opts.kv_cache = KvCacheMode::Bf16;
+
+    let mut engine = Qwen4MetalEngine::open(model_path, opts)
+        .with_context(|| format!("open Qwen4 Metal engine from {}", model_path.display()))?;
+    let prompt = qwen4.bench_prompt.as_deref().unwrap_or(
+        "Write a concise Rust implementation of binary search over a sorted slice of i64 values:\n```rust\n",
+    );
+    let prompt_ids = encode_qwen4_metal_prompt(&engine, prompt);
+    let n_tokens = qwen4.bench_tokens.min(32).max(1);
+
+    let (full_bf16_toks, full_bf16_stats) =
+        engine.generate_greedy_mode(&prompt_ids, n_tokens, false, true)?;
+
+    struct MetalParityCase {
+        label: &'static str,
+        kv_cache: KvCacheMode,
+        full_logits: bool,
+        is_lossy: bool,
+    }
+    let cases = [
+        MetalParityCase {
+            label: "FastTopK-KvBf16",
+            kv_cache: KvCacheMode::Bf16,
+            full_logits: false,
+            is_lossy: false,
+        },
+        MetalParityCase {
+            label: "FastTopK-KvInt8",
+            kv_cache: KvCacheMode::Int8,
+            full_logits: false,
+            is_lossy: true,
+        },
+        MetalParityCase {
+            label: "Repeat-KvInt8",
+            kv_cache: KvCacheMode::Int8,
+            full_logits: false,
+            is_lossy: false,
+        },
+    ];
+
+    let mut all_exact = true;
+    let mut kv_int8_toks: Option<Vec<u32>> = None;
+    let mut results = Vec::with_capacity(cases.len() + 1);
+    results.push(json!({
+        "mode": "FullLogits-KvBf16",
+        "reference": "Self",
+        "match_count": full_bf16_toks.len(),
+        "total": full_bf16_toks.len(),
+        "exact_match": true,
+        "decode_tps": full_bf16_stats.decode_tps,
+        "vram_used_gib": (full_bf16_stats.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+    }));
+
+    for case in cases {
+        engine.reconfigure_kv_cache(case.kv_cache)?;
+        let (toks, stats) =
+            engine.generate_greedy_mode(&prompt_ids, n_tokens, false, case.full_logits)?;
+        let ref_toks = if case.label == "Repeat-KvInt8" {
+            kv_int8_toks.as_ref().unwrap_or(&full_bf16_toks)
+        } else {
+            &full_bf16_toks
+        };
+        let prefix_match = toks
+            .iter()
+            .zip(ref_toks)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let ref_len = ref_toks.len();
+        let exact_match = prefix_match == ref_len && toks.len() == ref_len;
+        if !exact_match && !case.is_lossy {
+            all_exact = false;
+        }
+        let first_mismatch = if exact_match {
+            None
+        } else {
+            Some(json!({
+                "index": prefix_match,
+                "expected": ref_toks.get(prefix_match).copied(),
+                "actual": toks.get(prefix_match).copied(),
+            }))
+        };
+        if case.label == "FastTopK-KvInt8" {
+            kv_int8_toks = Some(toks.clone());
+        }
+        results.push(json!({
+            "mode": case.label,
+            "reference": if case.label == "Repeat-KvInt8" { "FastTopK-KvInt8" } else { "FullLogits-KvBf16" },
+            "lossy_kv": case.is_lossy,
+            "match_count": prefix_match,
+            "total": ref_len,
+            "exact_match": exact_match,
+            "first_mismatch": first_mismatch,
+            "decode_tps": stats.decode_tps,
+            "vram_used_gib": (stats.vram_used_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+        }));
+    }
+
+    let report = json!({
+        "backend": "metal-qwen4",
+        "device": engine.device_name(),
+        "quant_mode": engine.quant_mode(),
+        "model_path": model_path.display().to_string(),
+        "prompt_tokens": prompt_ids.len(),
+        "target_tokens": full_bf16_toks.len(),
+        "all_exact": all_exact,
+        "modes": results,
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    if !all_exact {
+        bail!("Qwen4 Metal greedy parity failed across one or more execution modes");
     }
     Ok(())
 }

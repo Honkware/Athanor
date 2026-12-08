@@ -235,12 +235,12 @@ impl MetalScratch {
 }
 
 #[inline]
-fn tg_1d(width: usize) -> MtlSize {
+pub(crate) fn tg_1d(width: usize) -> MtlSize {
     MtlSize::new(width, 1, 1)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_linear(
+pub(crate) fn encode_linear(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
@@ -342,7 +342,7 @@ fn encode_linear(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_gated_pair(
+pub(crate) fn encode_gated_pair(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
@@ -1582,7 +1582,195 @@ impl UnifiedMetalEngine {
         cmd.commit_and_wait()?;
         Ok(t_count.saturating_sub(1))
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_lm_head_logits(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    lm_head: &MetalLinear,
+    h_buf: &MetalBuffer,
+    h_off: usize,
+    out_logits: &MetalBuffer,
+    t_count: usize,
+    vocab: usize,
+    hidden: usize,
+    softcap: f32,
+) {
+    let grid = MtlSize::grid_2d(vocab.div_ceil(8), t_count);
+    match lm_head {
+        MetalLinear::Bf16 { w, .. } => {
+            let params = MslLmHeadParams {
+                t_count: t_count as u32,
+                vocab: vocab as u32,
+                h_dim: hidden as u32,
+                n_parts: 0,
+                k_top: 0,
+                use_hadamard: 0,
+                softcap,
+                tensor_scale: 1.0,
+            };
+            enc.set_pipeline(&kernels.lm_head_logits_bf16);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, w, 0);
+            enc.set_buffer(2, out_logits, 0);
+            enc.set_bytes(3, &params);
+            enc.dispatch_threadgroups(grid, tg_1d(256));
+        }
+        MetalLinear::Fp8 { w, scales, .. } => {
+            let params = MslLmHeadParams {
+                t_count: t_count as u32,
+                vocab: vocab as u32,
+                h_dim: hidden as u32,
+                n_parts: 0,
+                k_top: 0,
+                use_hadamard: 0,
+                softcap,
+                tensor_scale: 1.0,
+            };
+            enc.set_pipeline(&kernels.lm_head_logits_fp8);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, w, 0);
+            enc.set_buffer(2, scales, 0);
+            enc.set_buffer(3, out_logits, 0);
+            enc.set_bytes(4, &params);
+            enc.dispatch_threadgroups(grid, tg_1d(256));
+        }
+        MetalLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2_host,
+            use_hadamard,
+            ..
+        } => {
+            let params = MslLmHeadParams {
+                t_count: t_count as u32,
+                vocab: vocab as u32,
+                h_dim: hidden as u32,
+                n_parts: 0,
+                k_top: 0,
+                use_hadamard: *use_hadamard,
+                softcap,
+                tensor_scale: *scale2_host,
+            };
+            enc.set_pipeline(&kernels.lm_head_logits_nvfp4);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, packed, 0);
+            enc.set_buffer(2, scales, 0);
+            enc.set_buffer(3, out_logits, 0);
+            enc.set_bytes(4, &params);
+            enc.dispatch_threadgroups(grid, tg_1d(256));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_lm_head_topk(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    lm_head: &MetalLinear,
+    h_buf: &MetalBuffer,
+    h_off: usize,
+    part_scores: &MetalBuffer,
+    part_ids: &MetalBuffer,
+    out_scores: &MetalBuffer,
+    out_ids: &MetalBuffer,
+    t_count: usize,
+    vocab: usize,
+    hidden: usize,
+    n_parts: usize,
+    k_top: usize,
+    softcap: f32,
+) {
+    let stage1_grid = MtlSize::grid_2d(n_parts, t_count);
+    match lm_head {
+        MetalLinear::Bf16 { w, .. } => {
+            let params = MslLmHeadParams {
+                t_count: t_count as u32,
+                vocab: vocab as u32,
+                h_dim: hidden as u32,
+                n_parts: n_parts as u32,
+                k_top: k_top as u32,
+                use_hadamard: 0,
+                softcap,
+                tensor_scale: 1.0,
+            };
+            enc.set_pipeline(&kernels.lm_head_topk_stage1_bf16);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, w, 0);
+            enc.set_buffer(2, part_scores, 0);
+            enc.set_buffer(3, part_ids, 0);
+            enc.set_bytes(4, &params);
+            enc.dispatch_threadgroups(stage1_grid, tg_1d(256));
+        }
+        MetalLinear::Fp8 { w, scales, .. } => {
+            let params = MslLmHeadParams {
+                t_count: t_count as u32,
+                vocab: vocab as u32,
+                h_dim: hidden as u32,
+                n_parts: n_parts as u32,
+                k_top: k_top as u32,
+                use_hadamard: 0,
+                softcap,
+                tensor_scale: 1.0,
+            };
+            enc.set_pipeline(&kernels.lm_head_topk_stage1_fp8);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, w, 0);
+            enc.set_buffer(2, scales, 0);
+            enc.set_buffer(3, part_scores, 0);
+            enc.set_buffer(4, part_ids, 0);
+            enc.set_bytes(5, &params);
+            enc.dispatch_threadgroups(stage1_grid, tg_1d(256));
+        }
+        MetalLinear::Nvfp4 {
+            packed,
+            scales,
+            scale2_host,
+            use_hadamard,
+            ..
+        } => {
+            let params = MslLmHeadParams {
+                t_count: t_count as u32,
+                vocab: vocab as u32,
+                h_dim: hidden as u32,
+                n_parts: n_parts as u32,
+                k_top: k_top as u32,
+                use_hadamard: *use_hadamard,
+                softcap,
+                tensor_scale: *scale2_host,
+            };
+            enc.set_pipeline(&kernels.lm_head_topk_stage1_nvfp4);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, packed, 0);
+            enc.set_buffer(2, scales, 0);
+            enc.set_buffer(3, part_scores, 0);
+            enc.set_buffer(4, part_ids, 0);
+            enc.set_bytes(5, &params);
+            enc.dispatch_threadgroups(stage1_grid, tg_1d(256));
+        }
+    }
+
+    let red_params = MslLmHeadParams {
+        t_count: t_count as u32,
+        vocab: vocab as u32,
+        h_dim: hidden as u32,
+        n_parts: n_parts as u32,
+        k_top: k_top as u32,
+        use_hadamard: 0,
+        softcap,
+        tensor_scale: 1.0,
+    };
+    enc.set_pipeline(&kernels.lm_head_topk_reduce);
+    enc.set_buffer(0, part_scores, 0);
+    enc.set_buffer(1, part_ids, 0);
+    enc.set_buffer(2, out_scores, 0);
+    enc.set_buffer(3, out_ids, 0);
+    enc.set_bytes(4, &red_params);
+    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+}
+
+impl UnifiedMetalEngine {
     fn compute_logits_rows(&mut self, t_count: usize, start_row: usize) -> Result<Vec<f32>, RuntimeError> {
         let hidden = self.config.hidden_size as usize;
         let vocab = self.config.vocab_size as usize;
@@ -1592,71 +1780,18 @@ impl UnifiedMetalEngine {
         let mut cmd = self.ctx.command_buffer()?;
         {
             let mut enc = cmd.compute_encoder()?;
-            let grid = MtlSize::grid_2d(vocab.div_ceil(8), t_count);
-            match &self.weights.lm_head {
-                MetalLinear::Bf16 { w, .. } => {
-                    let params = MslLmHeadParams {
-                        t_count: t_count as u32,
-                        vocab: vocab as u32,
-                        h_dim: hidden as u32,
-                        n_parts: 0,
-                        k_top: 0,
-                        use_hadamard: 0,
-                        softcap,
-                        tensor_scale: 1.0,
-                    };
-                    enc.set_pipeline(&self.kernels.lm_head_logits_bf16);
-                    enc.set_buffer(0, &self.scratch.x_norm, x_off);
-                    enc.set_buffer(1, w, 0);
-                    enc.set_buffer(2, &self.scratch.lm_logits_dev, 0);
-                    enc.set_bytes(3, &params);
-                    enc.dispatch_threadgroups(grid, tg_1d(256));
-                }
-                MetalLinear::Fp8 { w, scales, .. } => {
-                    let params = MslLmHeadParams {
-                        t_count: t_count as u32,
-                        vocab: vocab as u32,
-                        h_dim: hidden as u32,
-                        n_parts: 0,
-                        k_top: 0,
-                        use_hadamard: 0,
-                        softcap,
-                        tensor_scale: 1.0,
-                    };
-                    enc.set_pipeline(&self.kernels.lm_head_logits_fp8);
-                    enc.set_buffer(0, &self.scratch.x_norm, x_off);
-                    enc.set_buffer(1, w, 0);
-                    enc.set_buffer(2, scales, 0);
-                    enc.set_buffer(3, &self.scratch.lm_logits_dev, 0);
-                    enc.set_bytes(4, &params);
-                    enc.dispatch_threadgroups(grid, tg_1d(256));
-                }
-                MetalLinear::Nvfp4 {
-                    packed,
-                    scales,
-                    scale2_host,
-                    use_hadamard,
-                    ..
-                } => {
-                    let params = MslLmHeadParams {
-                        t_count: t_count as u32,
-                        vocab: vocab as u32,
-                        h_dim: hidden as u32,
-                        n_parts: 0,
-                        k_top: 0,
-                        use_hadamard: *use_hadamard,
-                        softcap,
-                        tensor_scale: *scale2_host,
-                    };
-                    enc.set_pipeline(&self.kernels.lm_head_logits_nvfp4);
-                    enc.set_buffer(0, &self.scratch.x_norm, x_off);
-                    enc.set_buffer(1, packed, 0);
-                    enc.set_buffer(2, scales, 0);
-                    enc.set_buffer(3, &self.scratch.lm_logits_dev, 0);
-                    enc.set_bytes(4, &params);
-                    enc.dispatch_threadgroups(grid, tg_1d(256));
-                }
-            }
+            encode_lm_head_logits(
+                &mut enc,
+                &self.kernels,
+                &self.weights.lm_head,
+                &self.scratch.x_norm,
+                x_off,
+                &self.scratch.lm_logits_dev,
+                t_count,
+                vocab,
+                hidden,
+                softcap,
+            );
             enc.end();
         }
         cmd.commit_and_wait()?;
@@ -1682,92 +1817,23 @@ impl UnifiedMetalEngine {
         let mut cmd = self.ctx.command_buffer()?;
         {
             let mut enc = cmd.compute_encoder()?;
-            let stage1_grid = MtlSize::grid_2d(n_parts, t_count);
-            match &self.weights.lm_head {
-                MetalLinear::Bf16 { w, .. } => {
-                    let params = MslLmHeadParams {
-                        t_count: t_count as u32,
-                        vocab: vocab as u32,
-                        h_dim: hidden as u32,
-                        n_parts: n_parts as u32,
-                        k_top: k_top as u32,
-                        use_hadamard: 0,
-                        softcap,
-                        tensor_scale: 1.0,
-                    };
-                    enc.set_pipeline(&self.kernels.lm_head_topk_stage1_bf16);
-                    enc.set_buffer(0, &self.scratch.x_norm, x_off);
-                    enc.set_buffer(1, w, 0);
-                    enc.set_buffer(2, &self.scratch.lm_topk_part_scores, 0);
-                    enc.set_buffer(3, &self.scratch.lm_topk_part_ids, 0);
-                    enc.set_bytes(4, &params);
-                    enc.dispatch_threadgroups(stage1_grid, tg_1d(256));
-                }
-                MetalLinear::Fp8 { w, scales, .. } => {
-                    let params = MslLmHeadParams {
-                        t_count: t_count as u32,
-                        vocab: vocab as u32,
-                        h_dim: hidden as u32,
-                        n_parts: n_parts as u32,
-                        k_top: k_top as u32,
-                        use_hadamard: 0,
-                        softcap,
-                        tensor_scale: 1.0,
-                    };
-                    enc.set_pipeline(&self.kernels.lm_head_topk_stage1_fp8);
-                    enc.set_buffer(0, &self.scratch.x_norm, x_off);
-                    enc.set_buffer(1, w, 0);
-                    enc.set_buffer(2, scales, 0);
-                    enc.set_buffer(3, &self.scratch.lm_topk_part_scores, 0);
-                    enc.set_buffer(4, &self.scratch.lm_topk_part_ids, 0);
-                    enc.set_bytes(5, &params);
-                    enc.dispatch_threadgroups(stage1_grid, tg_1d(256));
-                }
-                MetalLinear::Nvfp4 {
-                    packed,
-                    scales,
-                    scale2_host,
-                    use_hadamard,
-                    ..
-                } => {
-                    let params = MslLmHeadParams {
-                        t_count: t_count as u32,
-                        vocab: vocab as u32,
-                        h_dim: hidden as u32,
-                        n_parts: n_parts as u32,
-                        k_top: k_top as u32,
-                        use_hadamard: *use_hadamard,
-                        softcap,
-                        tensor_scale: *scale2_host,
-                    };
-                    enc.set_pipeline(&self.kernels.lm_head_topk_stage1_nvfp4);
-                    enc.set_buffer(0, &self.scratch.x_norm, x_off);
-                    enc.set_buffer(1, packed, 0);
-                    enc.set_buffer(2, scales, 0);
-                    enc.set_buffer(3, &self.scratch.lm_topk_part_scores, 0);
-                    enc.set_buffer(4, &self.scratch.lm_topk_part_ids, 0);
-                    enc.set_bytes(5, &params);
-                    enc.dispatch_threadgroups(stage1_grid, tg_1d(256));
-                }
-            }
-
-            let red_params = MslLmHeadParams {
-                t_count: t_count as u32,
-                vocab: vocab as u32,
-                h_dim: hidden as u32,
-                n_parts: n_parts as u32,
-                k_top: k_top as u32,
-                use_hadamard: 0,
+            encode_lm_head_topk(
+                &mut enc,
+                &self.kernels,
+                &self.weights.lm_head,
+                &self.scratch.x_norm,
+                x_off,
+                &self.scratch.lm_topk_part_scores,
+                &self.scratch.lm_topk_part_ids,
+                &self.scratch.lm_topk_out_scores,
+                &self.scratch.lm_topk_out_ids,
+                t_count,
+                vocab,
+                hidden,
+                n_parts,
+                k_top,
                 softcap,
-                tensor_scale: 1.0,
-            };
-            enc.set_pipeline(&self.kernels.lm_head_topk_reduce);
-            enc.set_buffer(0, &self.scratch.lm_topk_part_scores, 0);
-            enc.set_buffer(1, &self.scratch.lm_topk_part_ids, 0);
-            enc.set_buffer(2, &self.scratch.lm_topk_out_scores, 0);
-            enc.set_buffer(3, &self.scratch.lm_topk_out_ids, 0);
-            enc.set_bytes(4, &red_params);
-            enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+            );
             enc.end();
         }
         cmd.commit_and_wait()?;

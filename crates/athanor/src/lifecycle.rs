@@ -636,14 +636,38 @@ impl EngineSlot for LiveModelLoader {
                 LoadedModel::synthetic_tiny_with_backend(*arch, hw, self.backend)
             }
             (_, Some(path))
-                if !matches!(self.backend, BackendPreference::Cpu | BackendPreference::Metal)
-                    && crate::qwen4_cli::is_qwen4_model_dir(path)
-                    && (self.backend == BackendPreference::Cuda
-                        || (hw.cards.iter().any(|c| c.total_vram_bytes > 0)
-                            && athanor_quant::probe_cuda_device(self.unified_opts.device_ordinal)
-                                .is_some())) =>
+                if self.backend != BackendPreference::Cpu
+                    && crate::qwen4_cli::is_qwen4_model_dir(path) =>
             {
-                LoadedModel::open_qwen4(path, qwen4_opts, hw)
+                let has_gpu = hw.cards.iter().any(|c| c.total_vram_bytes > 0);
+                let has_cuda =
+                    athanor_quant::probe_cuda_device(self.unified_opts.device_ordinal).is_some();
+                let has_metal = usize::try_from(self.unified_opts.device_ordinal)
+                    .ok()
+                    .and_then(athanor_quant::probe_metal_device)
+                    .is_some();
+                let want_cuda = self.backend == BackendPreference::Cuda
+                    || (self.backend == BackendPreference::Auto && has_gpu && has_cuda);
+                let want_metal = self.backend == BackendPreference::Metal
+                    || (self.backend == BackendPreference::Auto && has_gpu && !want_cuda && has_metal);
+                if want_cuda {
+                    LoadedModel::open_qwen4(path, qwen4_opts, hw)
+                } else if want_metal {
+                    if !has_metal {
+                        Err(RuntimeError::MetalUnavailable(
+                            "no Metal device available for Qwen4 MSL backend".into(),
+                        ))
+                    } else {
+                        LoadedModel::open_qwen4_metal(path, qwen4_opts, hw)
+                    }
+                } else {
+                    LoadedModel::open_path_with_options(
+                        path,
+                        hw,
+                        self.backend,
+                        self.unified_opts.clone(),
+                    )
+                }
             }
             (_, Some(path)) => LoadedModel::open_path_with_options(
                 path,

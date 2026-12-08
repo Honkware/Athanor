@@ -614,6 +614,7 @@ fn estimate_gdn_state_bytes(cfg: &ModelConfig) -> u64 {
     total
 }
 
+#[cfg(not(target_os = "macos"))]
 fn parse_meminfo_kb(meminfo: &str, key: &str) -> Option<u64> {
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix(key) {
