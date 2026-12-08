@@ -114,8 +114,9 @@ pub fn detect_template_family(
     }
 
     match cfg.model_type.to_ascii_lowercase().as_str() {
-        "qwen2" | "qwen2_moe" | "qwen3" | "qwen3_moe" | "qwen3_next" | "qwen4_moe"
-        | "qwen4_moe_text" | "deepseek_v2" | "deepseek_v3" | "yi" | "internlm2" => {
+        "qwen2" | "qwen2_moe" | "qwen3" | "qwen3_moe" | "qwen3_next" | "qwen35"
+        | "qwen35moe" | "qwen3_5" | "qwen4_moe" | "qwen4_moe_text" | "deepseek_v2"
+        | "deepseek_v3" | "yi" | "internlm2" => {
             ChatTemplateFamily::ChatMl
         }
         "llama" | "llama3" => ChatTemplateFamily::Llama3,

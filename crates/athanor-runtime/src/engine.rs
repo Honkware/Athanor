@@ -178,11 +178,9 @@ impl LoadedModel {
                 "no Metal device available for MSL backend".into(),
             ));
         }
-        if pref == BackendPreference::Metal
-            && (cfg.gdn_layer_count() > 0 || cfg.is_qwen4_moe())
-        {
+        if pref == BackendPreference::Metal && cfg.is_qwen4_moe() {
             return Err(RuntimeError::MetalUnavailable(
-                "Metal backend Stage 1 does not yet support Qwen4/GDN architectures (planned for Stage 2)".into(),
+                "Metal backend requires opening Qwen4 MoE from its safetensors directory".into(),
             ));
         }
 
@@ -228,8 +226,7 @@ impl LoadedModel {
                         .and_then(probe_metal_device)
                         .is_some()
             }
-        } && cfg.gdn_layer_count() == 0
-            && !cfg.is_qwen4_moe();
+        } && !cfg.is_qwen4_moe();
 
         if want_metal {
             let mut opts = unified_opts;
@@ -240,7 +237,7 @@ impl LoadedModel {
                 build_decode_plan(&cfg, 1, requested_slots as u32, pages_per_slot as u32);
             let total_pages = (pages_per_slot * requested_slots).max(16);
             let radix_pool = PhysicalPagePool::new(total_pages);
-            let radix = RadixState::new((total_pages * 2).max(16), false)?;
+            let radix = RadixState::new((total_pages * 2).max(16), cfg.gdn_layer_count() > 0)?;
             return Ok(Self {
                 config: cfg,
                 tokenizer: tok,
@@ -463,15 +460,6 @@ impl LoadedModel {
                     };
                     return Self::open_qwen4_metal(base_dir, q_opts, hw);
                 }
-            }
-            if pref == BackendPreference::Metal
-                && let Ok(cfg) = load_config_from_dir(base_dir)
-                && cfg.gdn_layer_count() > 0
-            {
-                return Err(RuntimeError::MetalUnavailable(
-                    "Metal backend Stage 2 supports Qwen4 MoE and dense/MoE transformers; non-Qwen4 GDN checkpoints are unsupported"
-                        .into(),
-                ));
             }
         }
 

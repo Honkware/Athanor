@@ -172,6 +172,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "paged_gqa_flash_decode",
                 "paged_gqa_prefill_causal",
                 "logit_softcap_f32",
+                "mul_sigmoid_inplace_bf16",
             ]
             .as_slice(),
         ),
@@ -223,8 +224,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 29 {
-        return Err(format!("expected 29 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 30 {
+        return Err(format!("expected 30 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
@@ -241,9 +242,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 48 {
+    if qwen4_total_kernels != 49 {
         return Err(format!(
-            "expected 48 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 49 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -1490,7 +1491,7 @@ fn check_qwen4_gdn_parity(
         v_heads: v_heads as u32,
         head_dim: head_dim as u32,
         write_in_place: 1,
-        _pad0: 0,
+        tiled_heads: 0,
     };
     let onorm_p = MslQwen4GdnOutNormParams {
         t_count: t_count as u32,

@@ -358,6 +358,91 @@ impl WeightMatrix {
         }
     }
 
+    pub fn split_interleaved_head_halves(
+        &self,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(Self, Self), RuntimeError> {
+        let half_rows = num_heads * head_dim;
+        if self.rows() != half_rows * 2 {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "split_interleaved_head_halves expected {} rows, got {}",
+                half_rows * 2,
+                self.rows()
+            )));
+        }
+        let cols = self.cols();
+        macro_rules! split_vec {
+            ($src:expr, $stride:expr) => {{
+                let mut left = Vec::with_capacity(half_rows * $stride);
+                let mut right = Vec::with_capacity(half_rows * $stride);
+                for h in 0..num_heads {
+                    let q0 = h * 2 * head_dim * $stride;
+                    let g0 = (h * 2 + 1) * head_dim * $stride;
+                    let span = head_dim * $stride;
+                    left.extend_from_slice(&$src[q0..q0 + span]);
+                    right.extend_from_slice(&$src[g0..g0 + span]);
+                }
+                (left, right)
+            }};
+        }
+        match self {
+            Self::F32 { data, .. } => {
+                let (l, r) = split_vec!(data, cols);
+                Ok((
+                    Self::F32 { rows: half_rows, cols, data: l },
+                    Self::F32 { rows: half_rows, cols, data: r },
+                ))
+            }
+            Self::F16 { data, .. } => {
+                let (l, r) = split_vec!(data, cols);
+                Ok((
+                    Self::F16 { rows: half_rows, cols, data: l },
+                    Self::F16 { rows: half_rows, cols, data: r },
+                ))
+            }
+            Self::Bf16 { data, .. } => {
+                let (l, r) = split_vec!(data, cols);
+                Ok((
+                    Self::Bf16 { rows: half_rows, cols, data: l },
+                    Self::Bf16 { rows: half_rows, cols, data: r },
+                ))
+            }
+            Self::Q8_0 { blocks, .. } => {
+                let bpr = cols / QK_8_0;
+                let (l, r) = split_vec!(blocks, bpr);
+                Ok((
+                    Self::Q8_0 { rows: half_rows, cols, blocks: l },
+                    Self::Q8_0 { rows: half_rows, cols, blocks: r },
+                ))
+            }
+            Self::Q4K { blocks, .. } => {
+                let bpr = cols / QK_K;
+                let (l, r) = split_vec!(blocks, bpr);
+                Ok((
+                    Self::Q4K { rows: half_rows, cols, blocks: l },
+                    Self::Q4K { rows: half_rows, cols, blocks: r },
+                ))
+            }
+            Self::Q6K { blocks, .. } => {
+                let bpr = cols / QK_K;
+                let (l, r) = split_vec!(blocks, bpr);
+                Ok((
+                    Self::Q6K { rows: half_rows, cols, blocks: l },
+                    Self::Q6K { rows: half_rows, cols, blocks: r },
+                ))
+            }
+            Self::Nvfp4 { blocks, .. } => {
+                let bpr = cols / QK_NVFP4;
+                let (l, r) = split_vec!(blocks, bpr);
+                Ok((
+                    Self::Nvfp4 { rows: half_rows, cols, blocks: l },
+                    Self::Nvfp4 { rows: half_rows, cols, blocks: r },
+                ))
+            }
+        }
+    }
+
     pub fn gather_row(&self, row: usize, out: &mut [f32]) -> Result<(), RuntimeError> {
         let rows = self.rows();
         let cols = self.cols();
@@ -524,6 +609,7 @@ impl WeightMatrix {
 
 struct AttentionWeights {
     q_proj: WeightMatrix,
+    q_gate_proj: Option<WeightMatrix>,
     k_proj: WeightMatrix,
     v_proj: Option<WeightMatrix>,
     o_proj: WeightMatrix,
@@ -755,7 +841,7 @@ fn load_model_weights(
                 let q_dim = (spec.num_heads * spec.head_dim) as usize;
                 let kv_dim = (spec.num_kv_heads * spec.head_dim) as usize;
 
-                let (q_proj, k_proj, v_proj) = if let Some((_, q_mat)) = try_load_tensor_candidates(
+                let (q_mat, k_mat, v_mat) = if let Some((_, qm)) = try_load_tensor_candidates(
                     source,
                     &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
                 )? {
@@ -782,20 +868,34 @@ fn load_model_weights(
                             .1,
                         )
                     };
-                    (q_mat, k_mat, v_mat)
+                    (qm, k_mat, v_mat)
                 } else {
                     let (_, fused) = load_tensor_candidates(
                         source,
                         &layer_candidates(l, &["attn_qkv.weight"], &["self_attn.qkv_proj.weight"]),
                     )?;
-                    let q_mat = fused.slice_rows(0, q_dim)?;
-                    let k_mat = fused.slice_rows(q_dim, kv_dim)?;
-                    let v_mat = if spec.k_eq_v && fused.rows() < q_dim + 2 * kv_dim {
+                    let q_rows = if fused.rows() == q_dim * 2 + 2 * kv_dim {
+                        q_dim * 2
+                    } else {
+                        q_dim
+                    };
+                    let qm = fused.slice_rows(0, q_rows)?;
+                    let k_mat = fused.slice_rows(q_rows, kv_dim)?;
+                    let v_mat = if spec.k_eq_v && fused.rows() < q_rows + 2 * kv_dim {
                         None
                     } else {
-                        Some(fused.slice_rows(q_dim + kv_dim, kv_dim)?)
+                        Some(fused.slice_rows(q_rows + kv_dim, kv_dim)?)
                     };
-                    (q_mat, k_mat, v_mat)
+                    (qm, k_mat, v_mat)
+                };
+                let (q_proj, q_gate_proj) = if q_mat.rows() == q_dim * 2 {
+                    let (q, g) = q_mat.split_interleaved_head_halves(
+                        spec.num_heads as usize,
+                        spec.head_dim as usize,
+                    )?;
+                    (q, Some(g))
+                } else {
+                    (q_mat, None)
                 };
                 let (_, o_proj) = load_tensor_candidates(
                     source,
@@ -823,13 +923,15 @@ fn load_model_weights(
                 )?;
                 max_cols = max_cols
                     .max(q_proj.cols())
-                    .max(k_proj.cols())
-                    .max(v_proj.as_ref().map_or(0, |v| v.cols()))
+                    .max(q_gate_proj.as_ref().map_or(0, WeightMatrix::cols))
+                    .max(k_mat.cols())
+                    .max(v_mat.as_ref().map_or(0, |v| v.cols()))
                     .max(o_proj.cols());
                 TokenMixerWeights::Attention(AttentionWeights {
                     q_proj,
-                    k_proj,
-                    v_proj,
+                    q_gate_proj,
+                    k_proj: k_mat,
+                    v_proj: v_mat,
                     o_proj,
                     q_bias,
                     k_bias,
@@ -887,10 +989,17 @@ fn load_model_weights(
                     source,
                     &layer_candidates(l, &["ssm_conv1d.weight"], &["linear_attn.conv1d.weight"]),
                 )?;
-                let a_log = load_f32_vec_candidates(
+                let mut a_log = load_f32_vec_candidates(
                     source,
                     &layer_candidates(l, &["ssm_a"], &["linear_attn.a_log"]),
                 )?;
+                if matches!(cfg.model_type.as_str(), "qwen35" | "qwen35moe")
+                    && a_log.iter().all(|&v| v < 0.0)
+                {
+                    for v in &mut a_log {
+                        *v = (-*v).max(1e-30).ln();
+                    }
+                }
                 let dt_bias = load_f32_vec_candidates(
                     source,
                     &layer_candidates(l, &["ssm_dt.bias"], &["linear_attn.dt_bias"]),
@@ -1138,6 +1247,7 @@ struct DecodeWorkBuffers {
     res: Vec<f32>,
     normed: Vec<f32>,
     q: Vec<f32>,
+    q_gate: Vec<f32>,
     k: Vec<f32>,
     v: Vec<f32>,
     attn_heads: Vec<f32>,
@@ -1212,6 +1322,7 @@ impl DecodeWorkBuffers {
             res: vec![0.0; hidden],
             normed: vec![0.0; hidden],
             q: vec![0.0; max_q_dim.max(1)],
+            q_gate: vec![0.0; max_q_dim.max(1)],
             k: vec![0.0; max_kv_dim.max(1)],
             v: vec![0.0; max_kv_dim.max(1)],
             attn_heads: vec![0.0; max_q_dim.max(1)],
@@ -1474,6 +1585,14 @@ fn run_token_forward(
 
                 attn.q_proj
                     .matvec(mm, &work.normed, &mut work.q[..q_dim], &mut work.mm_scratch)?;
+                if let Some(qg) = &attn.q_gate_proj {
+                    qg.matvec(
+                        mm,
+                        &work.normed,
+                        &mut work.q_gate[..q_dim],
+                        &mut work.mm_scratch,
+                    )?;
+                }
                 attn.k_proj
                     .matvec(mm, &work.normed, &mut work.k[..kv_dim], &mut work.mm_scratch)?;
                 if let Some(qb) = &attn.q_bias {
@@ -1656,6 +1775,14 @@ fn run_token_forward(
                     }
                 }
 
+                if attn.q_gate_proj.is_some() {
+                    for (y, &g) in work.attn_heads[..q_dim]
+                        .iter_mut()
+                        .zip(&work.q_gate[..q_dim])
+                    {
+                        *y *= 1.0f32 / (1.0 + (-g.clamp(-80.0, 80.0)).exp());
+                    }
+                }
                 attn.o_proj
                     .matvec(mm, &work.attn_heads[..q_dim], &mut work.attn_out, &mut work.mm_scratch)?;
             }
@@ -1744,7 +1871,11 @@ fn run_token_forward(
                 let q_scale = (d as f32).sqrt().recip();
 
                 for vh in 0..sh.value_heads {
-                    let kh = vh / group_size;
+                    let kh = if cfg.gdn_tiled_heads {
+                        vh % sh.qk_heads
+                    } else {
+                        vh / group_size
+                    };
                     let beta = 1.0f32 / (1.0 + (-work.gdn_b[vh]).exp());
                     let sp_in = work.gdn_a[vh] + gdn.dt_bias[vh];
                     let softplus = if sp_in > 20.0 {

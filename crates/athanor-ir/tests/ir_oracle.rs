@@ -453,3 +453,42 @@ fn oracle_yarn_and_linear_rope_scaling() {
     assert_eq!(inv.len(), 8);
     assert!(inv.iter().all(|v| v.is_finite() && *v > 0.0));
 }
+
+#[test]
+fn oracle_qwen35_gguf_parsing_and_nextn_trim() {
+    let mut kv = HashMap::new();
+    kv.insert("general.architecture".into(), GgufMetaValue::String("qwen35".into()));
+    kv.insert("qwen35.block_count".into(), GgufMetaValue::U32(65));
+    kv.insert("qwen35.nextn_predict_layers".into(), GgufMetaValue::U32(1));
+    kv.insert("qwen35.embedding_length".into(), GgufMetaValue::U32(5120));
+    kv.insert("qwen35.feed_forward_length".into(), GgufMetaValue::U32(17408));
+    kv.insert("qwen35.attention.head_count".into(), GgufMetaValue::U32(24));
+    kv.insert("qwen35.attention.head_count_kv".into(), GgufMetaValue::U32(4));
+    kv.insert("qwen35.attention.key_length".into(), GgufMetaValue::U32(256));
+    kv.insert("qwen35.rope.dimension_count".into(), GgufMetaValue::U32(64));
+    kv.insert("qwen35.rope.freq_base".into(), GgufMetaValue::F32(10_000_000.0));
+    kv.insert("qwen35.ssm.conv_kernel".into(), GgufMetaValue::U32(4));
+    kv.insert("qwen35.ssm.state_size".into(), GgufMetaValue::U32(128));
+    kv.insert("qwen35.ssm.group_count".into(), GgufMetaValue::U32(16));
+    kv.insert("qwen35.ssm.time_step_rank".into(), GgufMetaValue::U32(48));
+    kv.insert("qwen35.full_attention_interval".into(), GgufMetaValue::U32(4));
+    kv.insert("qwen35.vocab_size".into(), GgufMetaValue::U32(248320));
+
+    let cfg27 = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert_eq!(cfg27.num_layers, 64);
+    assert_eq!(cfg27.gdn_layer_count(), 48);
+    assert_eq!(cfg27.kv_layer_count(), 16);
+    assert!(cfg27.has_qk_norm);
+    assert!(cfg27.gdn_tiled_heads);
+    assert!(!cfg27.rms_norm_add_one);
+    assert!((cfg27.layer_attn_spec(3).partial_rotary_factor - 0.25).abs() < 1e-6);
+
+    // Omitting full_attention_interval and nextn_predict_layers (e.g., qwen3.6-12b) defaults to interval 4.
+    kv.remove("qwen35.full_attention_interval");
+    kv.remove("qwen35.nextn_predict_layers");
+    kv.insert("qwen35.block_count".into(), GgufMetaValue::U32(24));
+    let cfg12 = ModelConfig::from_gguf_kv(&kv).unwrap();
+    assert_eq!(cfg12.num_layers, 24);
+    assert_eq!(cfg12.gdn_layer_count(), 18);
+    assert_eq!(cfg12.kv_layer_count(), 6);
+}

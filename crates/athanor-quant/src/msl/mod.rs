@@ -214,7 +214,7 @@ pub struct MslQwen4GdnRecParams {
     pub v_heads: u32,
     pub head_dim: u32,
     pub write_in_place: u32,
-    pub _pad0: u32,
+    pub tiled_heads: u32,
 }
 
 #[repr(C)]

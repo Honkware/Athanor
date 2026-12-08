@@ -452,6 +452,22 @@ kernel void logit_softcap_f32(
     }
     logits[idx] = p.softcap * tanh_clamped_f32(logits[idx] / p.softcap);
 }
+
+// Elementwise output gating in-place: y[i] = f32_to_bf16(bf16_to_f32(y[i]) * sigmoid(bf16_to_f32(gate[i]))).
+// Grid: (ceil(n / 256), 1, 1), Threadgroup: (256, 1, 1).
+kernel void mul_sigmoid_inplace_bf16(
+    device ushort* y [[buffer(0)]],
+    device const ushort* gate [[buffer(1)]],
+    constant MslSoftcapParams& p [[buffer(2)]],
+    uint idx [[thread_position_in_grid]]
+) {
+    if (idx >= p.n) {
+        return;
+    }
+    float v = bf16_to_f32(y[idx]);
+    float g = sigmoid_clamped_f32(bf16_to_f32(gate[idx]));
+    y[idx] = f32_to_bf16(v * g);
+}
 "#,
     );
     s

@@ -76,7 +76,7 @@ struct MslQwen4GdnRecParams {
     uint v_heads;
     uint head_dim;
     uint write_in_place;
-    uint _pad0;
+    uint tiled_heads;
 };
 
 struct MslQwen4GdnOutNormParams {
@@ -630,7 +630,7 @@ kernel void qwen4_gdn_recurrent_fp32(
     }
 
     uint ratio = max(p.v_heads / max(p.qk_heads, 1u), 1u);
-    uint qkh = vh / ratio;
+    uint qkh = (p.tiled_heads != 0u) ? (vh % max(p.qk_heads, 1u)) : (vh / ratio);
     uint d_tot = (2u * p.qk_heads + p.v_heads) * p.head_dim;
     uint q_off = qkh * p.head_dim;
     uint k_off = p.qk_heads * p.head_dim + qkh * p.head_dim;

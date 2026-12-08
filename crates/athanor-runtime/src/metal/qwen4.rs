@@ -1448,7 +1448,7 @@ impl Qwen4MetalEngine {
             v_heads: dims.gdn_v_heads as u32,
             head_dim: dims.gdn_head_dim as u32,
             write_in_place: u32::from(write_in_place),
-            _pad0: 0,
+            tiled_heads: 0,
         };
         enc.set_pipeline(&kernels.gdn_recurrent_fp32);
         enc.set_buffer(0, &state.qkv, 0);

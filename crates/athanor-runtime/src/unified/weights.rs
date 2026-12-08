@@ -351,6 +351,57 @@ impl DecodedMatrix {
             }),
         }
     }
+
+    pub(crate) fn split_interleaved_head_halves(
+        &self,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<(Self, Self), RuntimeError> {
+        let half_rows = num_heads * head_dim;
+        if self.rows() != half_rows * 2 {
+            return Err(RuntimeError::InvalidPlan(format!(
+                "split_interleaved_head_halves expected {} rows, got {}",
+                half_rows * 2,
+                self.rows()
+            )));
+        }
+        let cols = self.cols();
+        let span = head_dim * cols;
+        match self {
+            Self::Bf16 { bf16, .. } => {
+                let mut left = Vec::with_capacity(half_rows * cols);
+                let mut right = Vec::with_capacity(half_rows * cols);
+                for h in 0..num_heads {
+                    let q0 = h * 2 * head_dim * cols;
+                    let g0 = q0 + span;
+                    left.extend_from_slice(&bf16[q0..q0 + span]);
+                    right.extend_from_slice(&bf16[g0..g0 + span]);
+                }
+                Ok((
+                    Self::Bf16 { rows: half_rows, cols, bf16: left },
+                    Self::Bf16 { rows: half_rows, cols, bf16: right },
+                ))
+            }
+            Self::PreFp8 { w_u8, row_scales, .. } => {
+                let mut lw = Vec::with_capacity(half_rows * cols);
+                let mut rw = Vec::with_capacity(half_rows * cols);
+                let mut ls = Vec::with_capacity(half_rows);
+                let mut rs = Vec::with_capacity(half_rows);
+                for h in 0..num_heads {
+                    let q_row = h * 2 * head_dim;
+                    let g_row = q_row + head_dim;
+                    lw.extend_from_slice(&w_u8[q_row * cols..(q_row + head_dim) * cols]);
+                    rw.extend_from_slice(&w_u8[g_row * cols..(g_row + head_dim) * cols]);
+                    ls.extend_from_slice(&row_scales[q_row..q_row + head_dim]);
+                    rs.extend_from_slice(&row_scales[g_row..g_row + head_dim]);
+                }
+                Ok((
+                    Self::PreFp8 { rows: half_rows, cols, w_u8: lw, row_scales: ls },
+                    Self::PreFp8 { rows: half_rows, cols, w_u8: rw, row_scales: rs },
+                ))
+            }
+        }
+    }
 }
 
 pub(crate) fn decode_tensor_matrix(

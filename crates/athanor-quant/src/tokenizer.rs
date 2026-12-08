@@ -233,10 +233,16 @@ impl Tokenizer {
             str_to_id.insert(tok.clone(), idx as u32);
         }
 
-        let bos_id = archive
+        let raw_bos_id = archive
             .kv_metadata()
             .get("tokenizer.ggml.bos_token_id")
             .and_then(GgufMetaValue::as_u32);
+        let add_bos = archive
+            .kv_metadata()
+            .get("tokenizer.ggml.add_bos_token")
+            .and_then(GgufMetaValue::as_bool)
+            .unwrap_or(true);
+        let bos_id = if add_bos { raw_bos_id } else { None };
         let mut eos_id = archive
             .kv_metadata()
             .get("tokenizer.ggml.eos_token_id")
@@ -252,7 +258,7 @@ impl Tokenizer {
 
         let mut special_ids = HashSet::new();
         let mut added_tokens = Vec::new();
-        if let Some(b) = bos_id {
+        if let Some(b) = raw_bos_id {
             special_ids.insert(b);
             if let Some(s) = tokens.get(b as usize) {
                 added_tokens.push((s.clone(), b));

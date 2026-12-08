@@ -173,6 +173,8 @@ pub struct ModelConfig {
     pub eos_token_ids: Vec<u32>,
     pub gdn_defaults: Option<GdnDefaults>,
     #[serde(default)]
+    pub gdn_tiled_heads: bool,
+    #[serde(default)]
     pub qwen4_hc: Option<Qwen4HyperConnConfig>,
     #[serde(default)]
     pub qsa: Option<QsaConfig>,
@@ -236,6 +238,7 @@ impl Default for ModelConfig {
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             gdn_defaults: None,
+            gdn_tiled_heads: false,
             qwen4_hc: None,
             qsa: None,
             ple: None,
@@ -827,6 +830,7 @@ impl ModelConfig {
             bos_token_id,
             eos_token_ids,
             gdn_defaults,
+            gdn_tiled_heads: false,
             qwen4_hc,
             qsa,
             ple,
@@ -958,12 +962,31 @@ impl ModelConfig {
                 norm_topk_prob: arch_str != "olmoe",
             });
 
-        let gdn_interval = kv
-            .get(&key("full_attention_interval"))
-            .and_then(GgufMetaValue::as_u32);
         let ssm_inner = kv
             .get(&key("ssm.state_size"))
             .and_then(GgufMetaValue::as_u32);
+        let gdn_interval = kv
+            .get(&key("full_attention_interval"))
+            .and_then(GgufMetaValue::as_u32)
+            .or_else(|| {
+                (matches!(arch_str.as_str(), "qwen35" | "qwen35moe" | "qwen3next")
+                    && ssm_inner.is_some())
+                .then_some(4)
+            });
+        let nextn_layers = kv
+            .get(&key("nextn_predict_layers"))
+            .and_then(GgufMetaValue::as_u32)
+            .unwrap_or(0);
+        let mut num_layers = num_layers;
+        if nextn_layers > 0
+            && num_layers > nextn_layers
+            && let Some(iv) = gdn_interval
+            && iv > 1
+            && !num_layers.is_multiple_of(iv)
+            && (num_layers - nextn_layers).is_multiple_of(iv)
+        {
+            num_layers -= nextn_layers;
+        }
         let gdn_defaults = if gdn_interval.is_some() || ssm_inner.is_some() {
             Some(GdnDefaults {
                 qk_heads: kv
@@ -1085,6 +1108,8 @@ impl ModelConfig {
                 "qwen3"
                     | "qwen3moe"
                     | "qwen3next"
+                    | "qwen35"
+                    | "qwen35moe"
                     | "gemma3"
                     | "gemma3_text"
                     | "gemma4"
@@ -1173,6 +1198,8 @@ impl ModelConfig {
             _ => RopeScaling::None,
         };
 
+        let gdn_tiled_heads = matches!(arch_str.as_str(), "qwen35" | "qwen35moe");
+
         Ok(Self {
             arch,
             model_type: arch_str,
@@ -1193,6 +1220,7 @@ impl ModelConfig {
             bos_token_id,
             eos_token_ids,
             gdn_defaults,
+            gdn_tiled_heads,
             qwen4_hc: None,
             qsa: None,
             ple: None,
@@ -1237,6 +1265,7 @@ impl ModelConfig {
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             gdn_defaults: None,
+            gdn_tiled_heads: false,
             qwen4_hc: None,
             qsa: None,
             ple: None,
@@ -1271,6 +1300,7 @@ impl ModelConfig {
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
             gdn_defaults: None,
+            gdn_tiled_heads: false,
             qwen4_hc: None,
             qsa: None,
             ple: None,

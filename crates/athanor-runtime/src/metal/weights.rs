@@ -1,5 +1,6 @@
 use crate::backend::layer_candidates;
 use crate::engine::RuntimeError;
+use crate::hybrid_state::GdnLayerShape;
 use crate::qwen4::DenseQuantMode;
 use crate::unified::weights::{
     DecodedMatrix, effective_quant_mode, load_expert_triples, load_f32_candidates,
@@ -192,22 +193,96 @@ impl MetalFfnWeights {
     }
 }
 
+pub struct MetalGdnWeights {
+    pub gdn_layer_idx: usize,
+    pub qk_heads: u32,
+    pub v_heads: u32,
+    pub head_dim: u32,
+    pub conv_channels: u32,
+    pub in_proj_qkv: MetalLinear,
+    pub in_proj_z: MetalLinear,
+    pub in_proj_a: MetalLinear,
+    pub in_proj_b: MetalLinear,
+    pub conv1d_w: MetalBuffer,
+    pub a_log: MetalBuffer,
+    pub dt_bias: MetalBuffer,
+    pub norm_w: MetalBuffer,
+    pub out_proj: MetalLinear,
+}
+
+impl MetalGdnWeights {
+    pub fn byte_len(&self) -> usize {
+        self.in_proj_qkv.byte_len()
+            + self.in_proj_z.byte_len()
+            + self.in_proj_a.byte_len()
+            + self.in_proj_b.byte_len()
+            + self.conv1d_w.bytes
+            + self.a_log.bytes
+            + self.dt_bias.bytes
+            + self.norm_w.bytes
+            + self.out_proj.byte_len()
+    }
+}
+
+pub enum MetalTokenMixerWeights {
+    Attention {
+        kv_layer_idx: usize,
+        inv_freq_dev: MetalBuffer,
+        q_proj: MetalLinear,
+        q_gate_proj: Option<MetalLinear>,
+        k_proj: MetalLinear,
+        v_proj: Option<MetalLinear>,
+        o_proj: MetalLinear,
+        q_bias: Option<MetalBuffer>,
+        k_bias: Option<MetalBuffer>,
+        v_bias: Option<MetalBuffer>,
+        q_norm: Option<MetalBuffer>,
+        k_norm: Option<MetalBuffer>,
+    },
+    Gdn(MetalGdnWeights),
+}
+
+impl MetalTokenMixerWeights {
+    pub fn byte_len(&self) -> usize {
+        match self {
+            Self::Attention {
+                inv_freq_dev,
+                q_proj,
+                q_gate_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_bias,
+                k_bias,
+                v_bias,
+                q_norm,
+                k_norm,
+                ..
+            } => {
+                inv_freq_dev.bytes
+                    + q_proj.byte_len()
+                    + q_gate_proj.as_ref().map_or(0, MetalLinear::byte_len)
+                    + k_proj.byte_len()
+                    + v_proj.as_ref().map_or(0, MetalLinear::byte_len)
+                    + o_proj.byte_len()
+                    + q_bias.as_ref().map_or(0, |b| b.bytes)
+                    + k_bias.as_ref().map_or(0, |b| b.bytes)
+                    + v_bias.as_ref().map_or(0, |b| b.bytes)
+                    + q_norm.as_ref().map_or(0, |b| b.bytes)
+                    + k_norm.as_ref().map_or(0, |b| b.bytes)
+            }
+            Self::Gdn(gdn) => gdn.byte_len(),
+        }
+    }
+}
+
 pub struct MetalLayerWeights {
     pub attn_norm: MetalBuffer,
     pub post_attn_norm: Option<MetalBuffer>,
     pub ffn_norm: MetalBuffer,
     pub post_ffn_norm: Option<MetalBuffer>,
     pub layer_scalar: f32,
-    pub inv_freq_dev: MetalBuffer,
-    pub q_proj: MetalLinear,
-    pub k_proj: MetalLinear,
-    pub v_proj: Option<MetalLinear>,
-    pub o_proj: MetalLinear,
-    pub q_bias: Option<MetalBuffer>,
-    pub k_bias: Option<MetalBuffer>,
-    pub v_bias: Option<MetalBuffer>,
-    pub q_norm: Option<MetalBuffer>,
-    pub k_norm: Option<MetalBuffer>,
+    pub mixer: MetalTokenMixerWeights,
     pub ffn: MetalFfnWeights,
 }
 
@@ -217,16 +292,7 @@ impl MetalLayerWeights {
             + self.post_attn_norm.as_ref().map_or(0, |b| b.bytes)
             + self.ffn_norm.bytes
             + self.post_ffn_norm.as_ref().map_or(0, |b| b.bytes)
-            + self.inv_freq_dev.bytes
-            + self.q_proj.byte_len()
-            + self.k_proj.byte_len()
-            + self.v_proj.as_ref().map_or(0, MetalLinear::byte_len)
-            + self.o_proj.byte_len()
-            + self.q_bias.as_ref().map_or(0, |b| b.bytes)
-            + self.k_bias.as_ref().map_or(0, |b| b.bytes)
-            + self.v_bias.as_ref().map_or(0, |b| b.bytes)
-            + self.q_norm.as_ref().map_or(0, |b| b.bytes)
-            + self.k_norm.as_ref().map_or(0, |b| b.bytes)
+            + self.mixer.byte_len()
             + self.ffn.byte_len()
     }
 }
@@ -888,17 +954,10 @@ pub fn load_metal_unified_weights(
 
     let mut max_ffn_cols = embed_mat.cols().max(lm_head.cols() as usize);
     let mut layers = Vec::with_capacity(num_layers);
+    let mut kv_layer_idx = 0usize;
+    let mut gdn_layer_idx = 0usize;
 
     for (l, &kind) in cfg.layer_kinds.iter().enumerate() {
-        if matches!(kind, LayerKind::GatedDeltaNet { .. }) {
-            return Err(RuntimeError::InvalidArgument(format!(
-                "layer {l} uses GatedDeltaNet which is not supported in Stage 1 Metal backend"
-            )));
-        }
-        let spec = cfg.layer_attn_spec(l);
-        let q_dim = (spec.num_heads * spec.head_dim) as usize;
-        let kv_dim = (spec.num_kv_heads * spec.head_dim) as usize;
-
         let attn_norm_v = load_f32_candidates(
             source,
             &layer_candidates(l, &["attn_norm.weight"], &["input_layernorm.weight"]),
@@ -958,96 +1017,297 @@ pub fn load_metal_unified_weights(
         .and_then(|v| v.first().copied())
         .unwrap_or(1.0);
 
-        let inv_freq = cfg.compute_rope_inv_freq(l);
-        let inv_freq_dev = ctx.upload_pod(&inv_freq)?;
-
         let (attn_mode, ffn_mode) = nvfp4_layer_modes(mode, num_layers, l);
 
-        let (q_mat, k_mat, v_mat) = if let Some((_, qm)) = try_load_matrix_candidates(
-            source,
-            &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
-        )? {
-            let (_, km) = load_matrix_candidates(
+        let mixer = if matches!(kind, LayerKind::GatedDeltaNet { .. }) {
+            let shape = GdnLayerShape::from_layer_kind(l, kind).ok_or_else(|| {
+                RuntimeError::InvalidArgument(format!("layer {l} has invalid GDN layer shape"))
+            })?;
+            if shape.conv_width != 3 {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "layer {l} Metal GDN requires conv_width == 3 (conv_kernel 4), got {}",
+                    shape.conv_width
+                )));
+            }
+            if shape.state_dim == 0 || shape.state_dim > 128 {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "layer {l} Metal GDN state_dim {} outside 1..=128",
+                    shape.state_dim
+                )));
+            }
+            if shape.qk_heads == 0
+                || shape.value_heads == 0
+                || !shape.value_heads.is_multiple_of(shape.qk_heads)
+            {
+                return Err(RuntimeError::InvalidArgument(format!(
+                    "layer {l} Metal GDN requires positive v_heads divisible by qk_heads (got {} / {})",
+                    shape.value_heads, shape.qk_heads
+                )));
+            }
+
+            let v_dim = shape.value_heads * shape.state_dim;
+            let (qkv_mat, z_mat) = if let Some((_, qkv)) = try_load_matrix_candidates(
                 source,
-                &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
-            )?;
-            let vm = if spec.k_eq_v {
-                try_load_matrix_candidates(
+                &layer_candidates(
+                    l,
+                    &["attn_qkv.weight", "ssm_in.weight"],
+                    &["linear_attn.in_proj_qkv.weight"],
+                ),
+            )? {
+                let (_, z) = load_matrix_candidates(
                     source,
-                    &layer_candidates(l, &["attn_v.weight"], &["self_attn.v_proj.weight"]),
-                )?
-                .map(|(_, m)| m)
+                    &layer_candidates(l, &["attn_gate.weight"], &["linear_attn.in_proj_z.weight"]),
+                )?;
+                (qkv, z)
             } else {
-                Some(
-                    load_matrix_candidates(
+                let (_, qkvz) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &[], &["linear_attn.in_proj_qkvz.weight"]),
+                )?;
+                let qkv = qkvz.slice_rows(0, shape.conv_channels)?;
+                let z = qkvz.slice_rows(shape.conv_channels, v_dim)?;
+                (qkv, z)
+            };
+
+            let (b_mat, a_mat) = if let Some((_, ba)) = try_load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["ssm_ba.weight"], &["linear_attn.in_proj_ba.weight"]),
+            )? {
+                (
+                    ba.slice_rows(0, shape.value_heads)?,
+                    ba.slice_rows(shape.value_heads, shape.value_heads)?,
+                )
+            } else {
+                let (_, b) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["ssm_beta.weight"], &["linear_attn.in_proj_b.weight"]),
+                )?;
+                let (_, a) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["ssm_alpha.weight"], &["linear_attn.in_proj_a.weight"]),
+                )?;
+                (b, a)
+            };
+
+            let conv1d_w_vec = load_f32_candidates(
+                source,
+                &layer_candidates(l, &["ssm_conv1d.weight"], &["linear_attn.conv1d.weight"]),
+            )?;
+            let expected_conv = shape.conv_channels * 4;
+            if conv1d_w_vec.len() != expected_conv {
+                return Err(RuntimeError::InvalidPlan(format!(
+                    "layer {l} ssm_conv1d.weight len {} != expected {}",
+                    conv1d_w_vec.len(),
+                    expected_conv
+                )));
+            }
+
+            let mut a_log_vec = load_f32_candidates(
+                source,
+                &layer_candidates(l, &["ssm_a"], &["linear_attn.a_log"]),
+            )?;
+            if a_log_vec.len() != shape.value_heads {
+                return Err(RuntimeError::InvalidPlan(format!(
+                    "layer {l} ssm_a len {} != v_heads {}",
+                    a_log_vec.len(),
+                    shape.value_heads
+                )));
+            }
+            if matches!(cfg.model_type.as_str(), "qwen35" | "qwen35moe")
+                && a_log_vec.iter().all(|&v| v < 0.0)
+            {
+                for v in &mut a_log_vec {
+                    *v = (-*v).max(1e-30).ln();
+                }
+            }
+
+            let dt_bias_vec = load_f32_candidates(
+                source,
+                &layer_candidates(l, &["ssm_dt.bias"], &["linear_attn.dt_bias"]),
+            )?;
+            if dt_bias_vec.len() != shape.value_heads {
+                return Err(RuntimeError::InvalidPlan(format!(
+                    "layer {l} ssm_dt.bias len {} != v_heads {}",
+                    dt_bias_vec.len(),
+                    shape.value_heads
+                )));
+            }
+
+            let norm_w_vec = load_f32_candidates(
+                source,
+                &layer_candidates(l, &["ssm_norm.weight"], &["linear_attn.norm.weight"]),
+            )?;
+            if norm_w_vec.len() != shape.state_dim {
+                return Err(RuntimeError::InvalidPlan(format!(
+                    "layer {l} ssm_norm.weight len {} != state_dim {}",
+                    norm_w_vec.len(),
+                    shape.state_dim
+                )));
+            }
+
+            let (_, out_mat) = load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["ssm_out.weight"], &["linear_attn.out_proj.weight"]),
+            )?;
+
+            let gate_mode = DenseQuantMode::Bf16;
+            let in_proj_qkv = upload_metal_linear(ctx, qkv_mat, attn_mode)?;
+            let in_proj_z = upload_metal_linear(ctx, z_mat, attn_mode)?;
+            let in_proj_a = upload_metal_linear(ctx, a_mat, gate_mode)?;
+            let in_proj_b = upload_metal_linear(ctx, b_mat, gate_mode)?;
+            let out_proj = upload_metal_linear(ctx, out_mat, attn_mode)?;
+
+            max_ffn_cols = max_ffn_cols
+                .max(in_proj_qkv.cols() as usize)
+                .max(out_proj.cols() as usize);
+
+            let idx = gdn_layer_idx;
+            gdn_layer_idx += 1;
+            MetalTokenMixerWeights::Gdn(MetalGdnWeights {
+                gdn_layer_idx: idx,
+                qk_heads: shape.qk_heads as u32,
+                v_heads: shape.value_heads as u32,
+                head_dim: shape.state_dim as u32,
+                conv_channels: shape.conv_channels as u32,
+                in_proj_qkv,
+                in_proj_z,
+                in_proj_a,
+                in_proj_b,
+                conv1d_w: ctx.upload_pod(&conv1d_w_vec)?,
+                a_log: ctx.upload_pod(&a_log_vec)?,
+                dt_bias: ctx.upload_pod(&dt_bias_vec)?,
+                norm_w: ctx.upload_pod(&norm_w_vec)?,
+                out_proj,
+            })
+        } else {
+            let spec = cfg.layer_attn_spec(l);
+            let q_dim = (spec.num_heads * spec.head_dim) as usize;
+            let kv_dim = (spec.num_kv_heads * spec.head_dim) as usize;
+
+            let inv_freq = cfg.compute_rope_inv_freq(l);
+            let inv_freq_dev = ctx.upload_pod(&inv_freq)?;
+
+            let (q_mat_raw, k_mat, v_mat) = if let Some((_, qm)) = try_load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["attn_q.weight"], &["self_attn.q_proj.weight"]),
+            )? {
+                let (_, km) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_k.weight"], &["self_attn.k_proj.weight"]),
+                )?;
+                let vm = if spec.k_eq_v {
+                    try_load_matrix_candidates(
                         source,
                         &layer_candidates(l, &["attn_v.weight"], &["self_attn.v_proj.weight"]),
                     )?
-                    .1,
-                )
-            };
-            (qm, km, vm)
-        } else {
-            let (_, fused) = load_matrix_candidates(
-                source,
-                &layer_candidates(l, &["attn_qkv.weight"], &["self_attn.qkv_proj.weight"]),
-            )?;
-            let qm = fused.slice_rows(0, q_dim)?;
-            let km = fused.slice_rows(q_dim, kv_dim)?;
-            let vm = if spec.k_eq_v && fused.rows() < q_dim + 2 * kv_dim {
-                None
+                    .map(|(_, m)| m)
+                } else {
+                    Some(
+                        load_matrix_candidates(
+                            source,
+                            &layer_candidates(l, &["attn_v.weight"], &["self_attn.v_proj.weight"]),
+                        )?
+                        .1,
+                    )
+                };
+                (qm, km, vm)
             } else {
-                Some(fused.slice_rows(q_dim + kv_dim, kv_dim)?)
+                let (_, fused) = load_matrix_candidates(
+                    source,
+                    &layer_candidates(l, &["attn_qkv.weight"], &["self_attn.qkv_proj.weight"]),
+                )?;
+                let q_rows = if fused.rows() == q_dim * 2 + 2 * kv_dim {
+                    q_dim * 2
+                } else {
+                    q_dim
+                };
+                let qm = fused.slice_rows(0, q_rows)?;
+                let km = fused.slice_rows(q_rows, kv_dim)?;
+                let vm = if spec.k_eq_v && fused.rows() < q_rows + 2 * kv_dim {
+                    None
+                } else {
+                    Some(fused.slice_rows(q_rows + kv_dim, kv_dim)?)
+                };
+                (qm, km, vm)
             };
-            (qm, km, vm)
-        };
-        let (_, o_mat) = load_matrix_candidates(
-            source,
-            &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
-        )?;
+            let (q_mat, q_gate_mat) = if q_mat_raw.rows() == q_dim * 2 {
+                let (qh, gh) = q_mat_raw.split_interleaved_head_halves(
+                    spec.num_heads as usize,
+                    spec.head_dim as usize,
+                )?;
+                (qh, Some(gh))
+            } else {
+                (q_mat_raw, None)
+            };
+            let (_, o_mat) = load_matrix_candidates(
+                source,
+                &layer_candidates(l, &["attn_output.weight"], &["self_attn.o_proj.weight"]),
+            )?;
 
-        let q_proj = upload_metal_linear(ctx, q_mat, attn_mode)?;
-        let k_proj = upload_metal_linear(ctx, k_mat, attn_mode)?;
-        let v_proj = v_mat
-            .map(|vm| upload_metal_linear(ctx, vm, attn_mode))
+            let q_proj = upload_metal_linear(ctx, q_mat, attn_mode)?;
+            let q_gate_proj = q_gate_mat
+                .map(|gm| upload_metal_linear(ctx, gm, attn_mode))
+                .transpose()?;
+            let k_proj = upload_metal_linear(ctx, k_mat, attn_mode)?;
+            let v_proj = v_mat
+                .map(|vm| upload_metal_linear(ctx, vm, attn_mode))
+                .transpose()?;
+            let o_proj = upload_metal_linear(ctx, o_mat, attn_mode)?;
+
+            max_ffn_cols = max_ffn_cols
+                .max(q_proj.cols() as usize)
+                .max(q_gate_proj.as_ref().map_or(0, |g| g.cols() as usize))
+                .max(o_proj.cols() as usize);
+
+            let q_bias = try_load_f32_candidates(
+                source,
+                &layer_candidates(l, &["attn_q.bias"], &["self_attn.q_proj.bias"]),
+            )?
+            .map(|v| ctx.upload_pod(&v))
             .transpose()?;
-        let o_proj = upload_metal_linear(ctx, o_mat, attn_mode)?;
+            let k_bias = try_load_f32_candidates(
+                source,
+                &layer_candidates(l, &["attn_k.bias"], &["self_attn.k_proj.bias"]),
+            )?
+            .map(|v| ctx.upload_pod(&v))
+            .transpose()?;
+            let v_bias = try_load_f32_candidates(
+                source,
+                &layer_candidates(l, &["attn_v.bias"], &["self_attn.v_proj.bias"]),
+            )?
+            .map(|v| ctx.upload_pod(&v))
+            .transpose()?;
 
-        max_ffn_cols = max_ffn_cols
-            .max(q_proj.cols() as usize)
-            .max(o_proj.cols() as usize);
+            let q_norm = try_load_f32_candidates(
+                source,
+                &layer_candidates(l, &["attn_q_norm.weight"], &["self_attn.q_norm.weight"]),
+            )?
+            .map(|v| ctx.upload_pod(&v))
+            .transpose()?;
+            let k_norm = try_load_f32_candidates(
+                source,
+                &layer_candidates(l, &["attn_k_norm.weight"], &["self_attn.k_norm.weight"]),
+            )?
+            .map(|v| ctx.upload_pod(&v))
+            .transpose()?;
 
-        let q_bias = try_load_f32_candidates(
-            source,
-            &layer_candidates(l, &["attn_q.bias"], &["self_attn.q_proj.bias"]),
-        )?
-        .map(|v| ctx.upload_pod(&v))
-        .transpose()?;
-        let k_bias = try_load_f32_candidates(
-            source,
-            &layer_candidates(l, &["attn_k.bias"], &["self_attn.k_proj.bias"]),
-        )?
-        .map(|v| ctx.upload_pod(&v))
-        .transpose()?;
-        let v_bias = try_load_f32_candidates(
-            source,
-            &layer_candidates(l, &["attn_v.bias"], &["self_attn.v_proj.bias"]),
-        )?
-        .map(|v| ctx.upload_pod(&v))
-        .transpose()?;
-
-        let q_norm = try_load_f32_candidates(
-            source,
-            &layer_candidates(l, &["attn_q_norm.weight"], &["self_attn.q_norm.weight"]),
-        )?
-        .map(|v| ctx.upload_pod(&v))
-        .transpose()?;
-        let k_norm = try_load_f32_candidates(
-            source,
-            &layer_candidates(l, &["attn_k_norm.weight"], &["self_attn.k_norm.weight"]),
-        )?
-        .map(|v| ctx.upload_pod(&v))
-        .transpose()?;
+            let idx = kv_layer_idx;
+            kv_layer_idx += 1;
+            MetalTokenMixerWeights::Attention {
+                kv_layer_idx: idx,
+                inv_freq_dev,
+                q_proj,
+                q_gate_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+                q_bias,
+                k_bias,
+                v_bias,
+                q_norm,
+                k_norm,
+            }
+        };
 
         let ffn = if let Some(moe) = &cfg.moe {
             let ne = moe.num_experts as usize;
@@ -1161,16 +1421,7 @@ pub fn load_metal_unified_weights(
             ffn_norm,
             post_ffn_norm,
             layer_scalar,
-            inv_freq_dev,
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            q_bias,
-            k_bias,
-            v_bias,
-            q_norm,
-            k_norm,
+            mixer,
             ffn,
         });
     }

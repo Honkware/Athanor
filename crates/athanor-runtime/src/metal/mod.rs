@@ -13,9 +13,9 @@ use std::sync::Arc;
 pub use forward::{MetalScratch, UnifiedMetalEngine};
 pub use qwen4::{Qwen4MetalEngine, Qwen4MetalKernels};
 pub use weights::{
-    MetalExperts, MetalFfnWeights, MetalGatedPair, MetalLayerWeights, MetalLinear,
-    MetalMoeWeights, MetalUnifiedWeights, load_metal_unified_weights, quantize_bf16_to_fp8_host,
-    quantize_bf16_to_nvfp4_host,
+    MetalExperts, MetalFfnWeights, MetalGatedPair, MetalGdnWeights, MetalLayerWeights, MetalLinear,
+    MetalMoeWeights, MetalTokenMixerWeights, MetalUnifiedWeights, load_metal_unified_weights,
+    quantize_bf16_to_fp8_host, quantize_bf16_to_nvfp4_host,
 };
 
 pub fn resolve_auto_quant_metal(
@@ -63,6 +63,7 @@ pub struct MetalKernels {
     pub paged_gqa_flash_decode: MetalPipeline,
     pub paged_gqa_prefill_causal: MetalPipeline,
     pub logit_softcap_f32: MetalPipeline,
+    pub mul_sigmoid_inplace_bf16: MetalPipeline,
     pub moe_route_and_shared_gate: MetalPipeline,
     pub moe_up_act_bf16: MetalPipeline,
     pub moe_up_act_fp8: MetalPipeline,
@@ -116,6 +117,7 @@ impl MetalKernels {
             paged_gqa_flash_decode: m_tr.pipeline("paged_gqa_flash_decode")?,
             paged_gqa_prefill_causal: m_tr.pipeline("paged_gqa_prefill_causal")?,
             logit_softcap_f32: m_tr.pipeline("logit_softcap_f32")?,
+            mul_sigmoid_inplace_bf16: m_tr.pipeline("mul_sigmoid_inplace_bf16")?,
             moe_route_and_shared_gate: m_moe.pipeline("moe_route_and_shared_gate")?,
             moe_up_act_bf16: m_moe.pipeline("moe_up_act_bf16")?,
             moe_up_act_fp8: m_moe.pipeline("moe_up_act_fp8")?,
