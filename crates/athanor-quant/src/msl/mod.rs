@@ -316,6 +316,26 @@ constant float UE4M3_LUT[128] = {
     256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f
 };
 
+// Pre-scaled by 2^14 so E2M1 nibbles bit-packed into half (2^-14 scaled) decode in 4 ops/word.
+constant float UE4M3_LUT_2P14[128] = {
+    0.0f, 32.0f, 64.0f, 96.0f, 128.0f, 160.0f, 192.0f, 224.0f,
+    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 480.0f,
+    512.0f, 576.0f, 640.0f, 704.0f, 768.0f, 832.0f, 896.0f, 960.0f,
+    1024.0f, 1152.0f, 1280.0f, 1408.0f, 1536.0f, 1664.0f, 1792.0f, 1920.0f,
+    2048.0f, 2304.0f, 2560.0f, 2816.0f, 3072.0f, 3328.0f, 3584.0f, 3840.0f,
+    4096.0f, 4608.0f, 5120.0f, 5632.0f, 6144.0f, 6656.0f, 7168.0f, 7680.0f,
+    8192.0f, 9216.0f, 10240.0f, 11264.0f, 12288.0f, 13312.0f, 14336.0f, 15360.0f,
+    16384.0f, 18432.0f, 20480.0f, 22528.0f, 24576.0f, 26624.0f, 28672.0f, 30720.0f,
+    32768.0f, 36864.0f, 40960.0f, 45056.0f, 49152.0f, 53248.0f, 57344.0f, 61440.0f,
+    65536.0f, 73728.0f, 81920.0f, 90112.0f, 98304.0f, 106496.0f, 114688.0f, 122880.0f,
+    131072.0f, 147456.0f, 163840.0f, 180224.0f, 196608.0f, 212992.0f, 229376.0f, 245760.0f,
+    262144.0f, 294912.0f, 327680.0f, 360448.0f, 393216.0f, 425984.0f, 458752.0f, 491520.0f,
+    524288.0f, 589824.0f, 655360.0f, 720896.0f, 786432.0f, 851968.0f, 917504.0f, 983040.0f,
+    1048576.0f, 1179648.0f, 1310720.0f, 1441792.0f, 1572864.0f, 1703936.0f, 1835008.0f, 1966080.0f,
+    2097152.0f, 2359296.0f, 2621440.0f, 2883584.0f, 3145728.0f, 3407872.0f, 3670016.0f, 3932160.0f,
+    4194304.0f, 4718592.0f, 5242880.0f, 5767168.0f, 6291456.0f, 6815744.0f, 7340032.0f, 0.0f
+};
+
 inline float bf16_to_f32(ushort h) {
     return as_type<float>(uint(h) << 16);
 }
@@ -427,20 +447,48 @@ inline float dot_fp8_row_vec(
     return acc;
 }
 
-inline float dot_nvfp4_word_f32x4(uint word, float4 fx0, float4 fx1) {
-    float4 w0 = float4(
-        E2M1_LUT[word & 0xFu],
-        E2M1_LUT[(word >> 4) & 0xFu],
-        E2M1_LUT[(word >> 8) & 0xFu],
-        E2M1_LUT[(word >> 12) & 0xFu]
+inline float dot_nvfp4_w04_word_f2(
+    uint word,
+    float2 x04,
+    float2 x15,
+    float2 x26,
+    float2 x37
+) {
+    half2 w04 = as_type<half2>(((word & 0x00080008u) << 12u) | ((word & 0x00070007u) << 9u));
+    half2 w15 = as_type<half2>(((word & 0x00800080u) << 8u)  | ((word & 0x00700070u) << 5u));
+    half2 w26 = as_type<half2>(((word & 0x08000800u) << 4u)  | ((word & 0x07000700u) << 1u));
+    half2 w37 = as_type<half2>((word & 0x80008000u)          | ((word & 0x70007000u) >> 3u));
+    return dot(float2(w04), x04)
+         + dot(float2(w15), x15)
+         + dot(float2(w26), x26)
+         + dot(float2(w37), x37);
+}
+
+inline float dot_nvfp4_w04_blk(
+    uint2 wp,
+    uchar sc,
+    float2 x04_l, float2 x15_l, float2 x26_l, float2 x37_l,
+    float2 x04_h, float2 x15_h, float2 x26_h, float2 x37_h
+) {
+    float d = dot_nvfp4_w04_word_f2(wp.x, x04_l, x15_l, x26_l, x37_l)
+            + dot_nvfp4_w04_word_f2(wp.y, x04_h, x15_h, x26_h, x37_h);
+    return d * UE4M3_LUT_2P14[sc & 0x7Fu];
+}
+
+inline float dot_nvfp4_blk_f32x4(
+    uint2 wp,
+    uchar sc,
+    float4 fx0,
+    float4 fx1,
+    float4 fx2,
+    float4 fx3
+) {
+    return dot_nvfp4_w04_blk(
+        wp,
+        sc,
+        float2(fx0.x, fx1.x), float2(fx0.y, fx1.y), float2(fx0.z, fx1.z), float2(fx0.w, fx1.w),
+        float2(fx2.x, fx3.x), float2(fx2.y, fx3.y), float2(fx2.z, fx3.z), float2(fx2.w, fx3.w)
     );
-    float4 w1 = float4(
-        E2M1_LUT[(word >> 16) & 0xFu],
-        E2M1_LUT[(word >> 20) & 0xFu],
-        E2M1_LUT[(word >> 24) & 0xFu],
-        E2M1_LUT[(word >> 28) & 0xFu]
-    );
-    return dot(fx0, w0) + dot(fx1, w1);
 }
 
 inline float dot_nvfp4_blk_global(
@@ -448,9 +496,14 @@ inline float dot_nvfp4_blk_global(
     uchar sc,
     device const ushort4* x4
 ) {
-    float d = dot_nvfp4_word_f32x4(wp.x, bf16x4_to_f32x4(x4[0]), bf16x4_to_f32x4(x4[1]))
-        + dot_nvfp4_word_f32x4(wp.y, bf16x4_to_f32x4(x4[2]), bf16x4_to_f32x4(x4[3]));
-    return d * UE4M3_LUT[sc & 0x7Fu];
+    return dot_nvfp4_blk_f32x4(
+        wp,
+        sc,
+        bf16x4_to_f32x4(x4[0]),
+        bf16x4_to_f32x4(x4[1]),
+        bf16x4_to_f32x4(x4[2]),
+        bf16x4_to_f32x4(x4[3])
+    );
 }
 
 inline float dot_nvfp4_blk_tg(
@@ -458,9 +511,7 @@ inline float dot_nvfp4_blk_tg(
     uchar sc,
     threadgroup const float4* sx4
 ) {
-    float d = dot_nvfp4_word_f32x4(wp.x, sx4[0], sx4[1])
-        + dot_nvfp4_word_f32x4(wp.y, sx4[2], sx4[3]);
-    return d * UE4M3_LUT[sc & 0x7Fu];
+    return dot_nvfp4_blk_f32x4(wp, sc, sx4[0], sx4[1], sx4[2], sx4[3]);
 }
 
 inline void hadamard16_inplace(thread float v[16]) {

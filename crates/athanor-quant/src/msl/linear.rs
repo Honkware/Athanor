@@ -320,9 +320,10 @@ kernel void linear_fp8(
     }
 }
 
-// NVFP4 GEMV (t_count == 1): cols must be divisible by 16.
-// Non-Hadamard runs barrier-free with 8-byte uint2 loads; Hadamard uses 4096-elem (16 KB) tiles.
-// Grid: (ceil(rows / 8), 1, 1), Threadgroup: (256, 1, 1).
+// NVFP4 GEMV (t_count == 1): cols must be divisible by 16, pre-Hadamard inputs expected.
+// 4 simdgroups (128 threads): linear computes 2 rows/simdgroup (8 rows/TG),
+// gated computes 1 pair/simdgroup (4 rows/TG) with paired-nibble half2 decoding.
+// Grid: linear=(ceil(rows / 8), 1, 1), gated=(ceil(rows / 4), 1, 1), TG=(128, 1, 1).
 kernel void gemv_nvfp4(
     device const ushort* x [[buffer(0)]],
     device const uchar* w_packed [[buffer(1)]],
@@ -331,92 +332,183 @@ kernel void gemv_nvfp4(
     device ushort* out_bf16 [[buffer(4)]],
     device float* out_f32 [[buffer(5)]],
     constant MslLinearParams& p [[buffer(6)]],
-    uint tid [[thread_index_in_threadgroup]],
     uint tg_x [[threadgroup_position_in_grid]],
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float sx[4096];
-    uint row = tg_x * 8u + simd_id;
-    bool active = row < p.rows;
     bool gated = p.epilogue >= 2u;
-    uint row_up = row + p.rows;
     uint half_cols = p.cols >> 1;
     uint blk_cols = p.cols >> 4;
-    ulong w_base = active ? (ulong(row) * ulong(half_cols)) : ulong(0);
-    ulong s_base = active ? (ulong(row) * ulong(blk_cols)) : ulong(0);
-    ulong w_up_base = (active && gated) ? (ulong(row_up) * ulong(half_cols)) : ulong(0);
-    ulong s_up_base = (active && gated) ? (ulong(row_up) * ulong(blk_cols)) : ulong(0);
+    device const ushort4* x4 = reinterpret_cast<device const ushort4*>(x);
+    float sc0 = scale2[0];
 
-    float acc = 0.0f;
-    float acc_up = 0.0f;
+    if (!gated) {
+        uint r0 = (tg_x * 4u + simd_id) * 2u;
+        if (r0 >= p.rows) {
+            return;
+        }
+        bool has1 = (r0 + 1u) < p.rows;
+        uint r1 = has1 ? (r0 + 1u) : r0;
+        device const uint2* wp0 = reinterpret_cast<device const uint2*>(w_packed + ulong(r0) * ulong(half_cols));
+        device const uint2* wp1 = reinterpret_cast<device const uint2*>(w_packed + ulong(r1) * ulong(half_cols));
+        device const uchar* s0 = w_scales + ulong(r0) * ulong(blk_cols);
+        device const uchar* s1 = w_scales + ulong(r1) * ulong(blk_cols);
 
-    if (p.use_hadamard == 0u) {
-        if (active) {
-            device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
-            device const uint2* wpu = reinterpret_cast<device const uint2*>(w_packed + w_up_base);
-            device const ushort4* x4 = reinterpret_cast<device const ushort4*>(x);
-            for (uint gb = lane; gb < blk_cols; gb += 32u) {
-                uint2 pw = wp[gb];
-                uchar sc = w_scales[s_base + gb];
-                acc += dot_nvfp4_blk_global(pw, sc, x4 + (gb << 2));
-                if (gated) {
-                    uint2 pwu = wpu[gb];
-                    uchar scu = w_scales[s_up_base + gb];
-                    acc_up += dot_nvfp4_blk_global(pwu, scu, x4 + (gb << 2));
-                }
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        for (uint gb = lane; gb < blk_cols; gb += 32u) {
+            device const ushort4* xt = x4 + (gb << 2);
+            float4 fx0 = bf16x4_to_f32x4(xt[0]);
+            float4 fx1 = bf16x4_to_f32x4(xt[1]);
+            float4 fx2 = bf16x4_to_f32x4(xt[2]);
+            float4 fx3 = bf16x4_to_f32x4(xt[3]);
+            float2 x04_l = float2(fx0.x, fx1.x), x15_l = float2(fx0.y, fx1.y);
+            float2 x26_l = float2(fx0.z, fx1.z), x37_l = float2(fx0.w, fx1.w);
+            float2 x04_h = float2(fx2.x, fx3.x), x15_h = float2(fx2.y, fx3.y);
+            float2 x26_h = float2(fx2.z, fx3.z), x37_h = float2(fx2.w, fx3.w);
+            a0 += dot_nvfp4_w04_blk(wp0[gb], s0[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+            a1 += dot_nvfp4_w04_blk(wp1[gb], s1[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+        }
+        float sum0 = simd_sum(a0) * sc0;
+        float sum1 = simd_sum(a1) * sc0;
+        if (lane == 0u) {
+            write_linear_epilogue(p.epilogue, r0, sum0, 0.0f, out_bf16, out_f32);
+            if (has1) {
+                write_linear_epilogue(p.epilogue, r1, sum1, 0.0f, out_bf16, out_f32);
             }
         }
     } else {
-        device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
-        device const uint2* wpu = reinterpret_cast<device const uint2*>(w_packed + w_up_base);
-        device const ushort4* x4_base = reinterpret_cast<device const ushort4*>(x);
-        threadgroup float4* sx4_base = reinterpret_cast<threadgroup float4*>(sx);
+        uint row = tg_x * 4u + simd_id;
+        if (row >= p.rows) {
+            return;
+        }
+        uint row_up = row + p.rows;
+        device const uint2* wg = reinterpret_cast<device const uint2*>(w_packed + ulong(row) * ulong(half_cols));
+        device const uint2* wu = reinterpret_cast<device const uint2*>(w_packed + ulong(row_up) * ulong(half_cols));
+        device const uchar* sg = w_scales + ulong(row) * ulong(blk_cols);
+        device const uchar* su = w_scales + ulong(row_up) * ulong(blk_cols);
 
-        for (uint k0 = 0u; k0 < p.cols; k0 += 4096u) {
-            uint tile = min(4096u, p.cols - k0);
-            uint n_blks = tile >> 4;
-            uint blk0 = k0 >> 4;
-            if (tid < n_blks) {
-                float xv[16];
-                device const ushort4* xt = x4_base + ((blk0 + tid) << 2);
-                float4 a0 = bf16x4_to_f32x4(xt[0]);
-                float4 a1 = bf16x4_to_f32x4(xt[1]);
-                float4 a2 = bf16x4_to_f32x4(xt[2]);
-                float4 a3 = bf16x4_to_f32x4(xt[3]);
-                xv[0] = a0.x; xv[1] = a0.y; xv[2] = a0.z; xv[3] = a0.w;
-                xv[4] = a1.x; xv[5] = a1.y; xv[6] = a1.z; xv[7] = a1.w;
-                xv[8] = a2.x; xv[9] = a2.y; xv[10] = a2.z; xv[11] = a2.w;
-                xv[12] = a3.x; xv[13] = a3.y; xv[14] = a3.z; xv[15] = a3.w;
-                hadamard16_inplace(xv);
-                threadgroup float4* st = sx4_base + (tid << 2);
-                st[0] = float4(xv[0], xv[1], xv[2], xv[3]);
-                st[1] = float4(xv[4], xv[5], xv[6], xv[7]);
-                st[2] = float4(xv[8], xv[9], xv[10], xv[11]);
-                st[3] = float4(xv[12], xv[13], xv[14], xv[15]);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            if (active) {
-                for (uint b = lane; b < n_blks; b += 32u) {
-                    uint gb = blk0 + b;
-                    threadgroup const float4* st = sx4_base + (b << 2);
-                    acc += dot_nvfp4_blk_tg(wp[gb], w_scales[s_base + gb], st);
-                    if (gated) {
-                        acc_up += dot_nvfp4_blk_tg(wpu[gb], w_scales[s_up_base + gb], st);
-                    }
-                }
-            }
-            if (k0 + 4096u < p.cols) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+        float ag = 0.0f;
+        float au = 0.0f;
+        for (uint gb = lane; gb < blk_cols; gb += 32u) {
+            device const ushort4* xt = x4 + (gb << 2);
+            float4 fx0 = bf16x4_to_f32x4(xt[0]);
+            float4 fx1 = bf16x4_to_f32x4(xt[1]);
+            float4 fx2 = bf16x4_to_f32x4(xt[2]);
+            float4 fx3 = bf16x4_to_f32x4(xt[3]);
+            float2 x04_l = float2(fx0.x, fx1.x), x15_l = float2(fx0.y, fx1.y);
+            float2 x26_l = float2(fx0.z, fx1.z), x37_l = float2(fx0.w, fx1.w);
+            float2 x04_h = float2(fx2.x, fx3.x), x15_h = float2(fx2.y, fx3.y);
+            float2 x26_h = float2(fx2.z, fx3.z), x37_h = float2(fx2.w, fx3.w);
+            ag += dot_nvfp4_w04_blk(wg[gb], sg[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+            au += dot_nvfp4_w04_blk(wu[gb], su[gb], x04_l, x15_l, x26_l, x37_l, x04_h, x15_h, x26_h, x37_h);
+        }
+        float sum0 = simd_sum(ag) * sc0;
+        float sum1 = simd_sum(au) * scale2[1];
+        if (lane == 0u) {
+            write_linear_epilogue(p.epilogue, row, sum0, sum1, out_bf16, out_f32);
         }
     }
+}
 
-    if (active) {
-        float sc2_0 = scale2[0];
-        float sum0 = simd_sum(acc) * sc2_0;
-        float sum1 = gated ? (simd_sum(acc_up) * scale2[1]) : 0.0f;
+// NVFP4 GEMV with inline 16-elem Walsh-Hadamard fallback when pre-Hadamard input is unavailable.
+// Kept separate from gemv_nvfp4 so xv[16] registers never inflate the pre-Hadamard hot path.
+// Grid: linear=(ceil(rows / 8), 1, 1), gated=(ceil(rows / 4), 1, 1), TG=(128, 1, 1).
+kernel void gemv_nvfp4_had(
+    device const ushort* x [[buffer(0)]],
+    device const uchar* w_packed [[buffer(1)]],
+    device const uchar* w_scales [[buffer(2)]],
+    device const float* scale2 [[buffer(3)]],
+    device ushort* out_bf16 [[buffer(4)]],
+    device float* out_f32 [[buffer(5)]],
+    constant MslLinearParams& p [[buffer(6)]],
+    uint tg_x [[threadgroup_position_in_grid]],
+    uint simd_id [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    bool gated = p.epilogue >= 2u;
+    uint half_cols = p.cols >> 1;
+    uint blk_cols = p.cols >> 4;
+    device const ushort4* x4 = reinterpret_cast<device const ushort4*>(x);
+    float sc0 = scale2[0];
+
+    if (!gated) {
+        uint r0 = (tg_x * 4u + simd_id) * 2u;
+        if (r0 >= p.rows) {
+            return;
+        }
+        bool has1 = (r0 + 1u) < p.rows;
+        uint r1 = has1 ? (r0 + 1u) : r0;
+        device const uint2* wp0 = reinterpret_cast<device const uint2*>(w_packed + ulong(r0) * ulong(half_cols));
+        device const uint2* wp1 = reinterpret_cast<device const uint2*>(w_packed + ulong(r1) * ulong(half_cols));
+        device const uchar* s0 = w_scales + ulong(r0) * ulong(blk_cols);
+        device const uchar* s1 = w_scales + ulong(r1) * ulong(blk_cols);
+
+        float a0 = 0.0f;
+        float a1 = 0.0f;
+        for (uint gb = lane; gb < blk_cols; gb += 32u) {
+            device const ushort4* xt = x4 + (gb << 2);
+            float4 b0 = bf16x4_to_f32x4(xt[0]);
+            float4 b1 = bf16x4_to_f32x4(xt[1]);
+            float4 b2 = bf16x4_to_f32x4(xt[2]);
+            float4 b3 = bf16x4_to_f32x4(xt[3]);
+            if (p.use_hadamard != 0u) {
+                float xv[16] = {
+                    b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w,
+                    b2.x, b2.y, b2.z, b2.w, b3.x, b3.y, b3.z, b3.w
+                };
+                hadamard16_inplace(xv);
+                b0 = float4(xv[0], xv[1], xv[2], xv[3]);
+                b1 = float4(xv[4], xv[5], xv[6], xv[7]);
+                b2 = float4(xv[8], xv[9], xv[10], xv[11]);
+                b3 = float4(xv[12], xv[13], xv[14], xv[15]);
+            }
+            a0 += dot_nvfp4_blk_f32x4(wp0[gb], s0[gb], b0, b1, b2, b3);
+            a1 += dot_nvfp4_blk_f32x4(wp1[gb], s1[gb], b0, b1, b2, b3);
+        }
+        float sum0 = simd_sum(a0) * sc0;
+        float sum1 = simd_sum(a1) * sc0;
+        if (lane == 0u) {
+            write_linear_epilogue(p.epilogue, r0, sum0, 0.0f, out_bf16, out_f32);
+            if (has1) {
+                write_linear_epilogue(p.epilogue, r1, sum1, 0.0f, out_bf16, out_f32);
+            }
+        }
+    } else {
+        uint row = tg_x * 4u + simd_id;
+        if (row >= p.rows) {
+            return;
+        }
+        uint row_up = row + p.rows;
+        device const uint2* wg = reinterpret_cast<device const uint2*>(w_packed + ulong(row) * ulong(half_cols));
+        device const uint2* wu = reinterpret_cast<device const uint2*>(w_packed + ulong(row_up) * ulong(half_cols));
+        device const uchar* sg = w_scales + ulong(row) * ulong(blk_cols);
+        device const uchar* su = w_scales + ulong(row_up) * ulong(blk_cols);
+
+        float ag = 0.0f;
+        float au = 0.0f;
+        for (uint gb = lane; gb < blk_cols; gb += 32u) {
+            device const ushort4* xt = x4 + (gb << 2);
+            float4 b0 = bf16x4_to_f32x4(xt[0]);
+            float4 b1 = bf16x4_to_f32x4(xt[1]);
+            float4 b2 = bf16x4_to_f32x4(xt[2]);
+            float4 b3 = bf16x4_to_f32x4(xt[3]);
+            if (p.use_hadamard != 0u) {
+                float xv[16] = {
+                    b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w,
+                    b2.x, b2.y, b2.z, b2.w, b3.x, b3.y, b3.z, b3.w
+                };
+                hadamard16_inplace(xv);
+                b0 = float4(xv[0], xv[1], xv[2], xv[3]);
+                b1 = float4(xv[4], xv[5], xv[6], xv[7]);
+                b2 = float4(xv[8], xv[9], xv[10], xv[11]);
+                b3 = float4(xv[12], xv[13], xv[14], xv[15]);
+            }
+            ag += dot_nvfp4_blk_f32x4(wg[gb], sg[gb], b0, b1, b2, b3);
+            au += dot_nvfp4_blk_f32x4(wu[gb], su[gb], b0, b1, b2, b3);
+        }
+        float sum0 = simd_sum(ag) * sc0;
+        float sum1 = simd_sum(au) * scale2[1];
         if (lane == 0u) {
             write_linear_epilogue(p.epilogue, row, sum0, sum1, out_bf16, out_f32);
         }

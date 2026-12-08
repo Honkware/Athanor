@@ -220,6 +220,7 @@ pub struct MetalScratch {
     pub tok_dev: MetalBuffer,
     pub x_res: MetalBuffer,
     pub x_norm: MetalBuffer,
+    pub x_had: MetalBuffer,
     pub q_buf: MetalBuffer,
     pub q_gate_buf: MetalBuffer,
     pub k_buf: MetalBuffer,
@@ -300,10 +301,17 @@ impl MetalScratch {
             .map_or(1usize, |m| (m.moe_intermediate_size as usize).max(1));
         let vocab = cfg.vocab_size as usize;
 
+        let max_had_cols = hidden
+            .max(max_q_dim)
+            .max(max_inter)
+            .max(max_gdn_v_dim)
+            .max(16);
+
         let dummy = ctx.alloc_zeroed(16)?;
         let tok_dev = ctx.alloc_zeroed(t * 4)?;
         let x_res = ctx.alloc_zeroed(t * hidden * 2)?;
         let x_norm = ctx.alloc_zeroed(t * hidden * 2)?;
+        let x_had = ctx.alloc_zeroed(max_had_cols * 2)?;
         let q_buf = ctx.alloc_zeroed(t * max_q_dim * 2)?;
         let q_gate_buf = ctx.alloc_zeroed(t * max_q_dim * 2)?;
         let k_buf = ctx.alloc_zeroed(t * max_kv_dim * 2)?;
@@ -353,6 +361,7 @@ impl MetalScratch {
             + tok_dev.bytes
             + x_res.bytes
             + x_norm.bytes
+            + x_had.bytes
             + q_buf.bytes
             + q_gate_buf.bytes
             + k_buf.bytes
@@ -383,6 +392,7 @@ impl MetalScratch {
             tok_dev,
             x_res,
             x_norm,
+            x_had,
             q_buf,
             q_gate_buf,
             k_buf,
@@ -417,13 +427,43 @@ pub(crate) fn tg_1d(width: usize) -> MtlSize {
     MtlSize::new(width, 1, 1)
 }
 
+#[inline]
+fn linear_uses_hadamard(mat: &MetalLinear) -> bool {
+    matches!(mat, MetalLinear::Nvfp4 { use_hadamard: 1, .. })
+}
+
+#[inline]
+fn gated_pair_uses_hadamard(pair: &MetalGatedPair) -> bool {
+    matches!(pair, MetalGatedPair::Nvfp4 { use_hadamard: 1, .. })
+}
+
+fn encode_hadamard16_bf16(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    x_in: &MetalBuffer,
+    x_out: &MetalBuffer,
+    elem_count: usize,
+) {
+    let p = MslSoftcapParams {
+        n: elem_count as u32,
+        softcap: 0.0,
+    };
+    enc.set_pipeline(&kernels.hadamard16_bf16);
+    enc.set_buffer(0, x_in, 0);
+    enc.set_buffer(1, x_out, 0);
+    enc.set_bytes(2, &p);
+    let n_blks = elem_count.div_ceil(16);
+    enc.dispatch_threadgroups(MtlSize::grid_1d(n_blks.div_ceil(256)), tg_1d(256));
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_linear(
+fn encode_linear_prehad(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
     mat: &MetalLinear,
     x: &MetalBuffer,
+    x_had: Option<&MetalBuffer>,
     x_offset: usize,
     out_bf16: &MetalBuffer,
     out_f32: &MetalBuffer,
@@ -492,40 +532,71 @@ pub(crate) fn encode_linear(
             use_hadamard,
             ..
         } => {
-            let pso = if t_count == 1 {
-                &kernels.gemv_nvfp4
+            let use_prehad = t_count == 1 && *use_hadamard != 0 && x_offset == 0 && x_had.is_some();
+            let (in_buf, had_flag) = if use_prehad {
+                (x_had.unwrap(), 0u32)
             } else {
-                &kernels.linear_nvfp4
+                (x, *use_hadamard)
+            };
+            let (pso, grid, tg) = if t_count == 1 {
+                let rpt = if epilogue >= 2 { 4 } else { 8 };
+                let pso = if had_flag == 0 {
+                    &kernels.gemv_nvfp4
+                } else {
+                    &kernels.gemv_nvfp4_had
+                };
+                (pso, MtlSize::grid_1d((rows as usize).div_ceil(rpt)), tg_1d(128))
+            } else {
+                (&kernels.linear_nvfp4, grid, tg_1d(256))
             };
             let params = MslLinearParams {
                 t_count: t_u,
                 rows,
                 cols,
                 epilogue,
-                use_hadamard: *use_hadamard,
+                use_hadamard: had_flag,
                 _pad0: 0,
             };
             enc.set_pipeline(pso);
-            enc.set_buffer(0, x, x_offset);
+            enc.set_buffer(0, in_buf, x_offset);
             enc.set_buffer(1, packed, 0);
             enc.set_buffer(2, scales, 0);
             enc.set_buffer(3, scale2, 0);
             enc.set_buffer(4, out_bf16, 0);
             enc.set_buffer(5, out_f32, 0);
             enc.set_bytes(6, &params);
-            enc.dispatch_threadgroups(grid, tg_1d(256));
+            enc.dispatch_threadgroups(grid, tg);
         }
     }
     let _ = dummy;
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_gated_pair(
+pub(crate) fn encode_linear(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    dummy: &MetalBuffer,
+    mat: &MetalLinear,
+    x: &MetalBuffer,
+    x_offset: usize,
+    out_bf16: &MetalBuffer,
+    out_f32: &MetalBuffer,
+    t_count: usize,
+    epilogue: u32,
+) {
+    encode_linear_prehad(
+        enc, kernels, dummy, mat, x, None, x_offset, out_bf16, out_f32, t_count, epilogue,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_gated_pair_prehad(
     enc: &mut MetalComputeEncoder<'_>,
     kernels: &MetalKernels,
     dummy: &MetalBuffer,
     pair: &MetalGatedPair,
     x: &MetalBuffer,
+    x_had: Option<&MetalBuffer>,
     out_bf16: &MetalBuffer,
     t_count: usize,
     epilogue: u32,
@@ -595,30 +666,57 @@ pub(crate) fn encode_gated_pair(
             use_hadamard,
             ..
         } => {
-            let pso = if t_count == 1 {
-                &kernels.gemv_nvfp4
+            let use_prehad = t_count == 1 && *use_hadamard != 0 && x_had.is_some();
+            let (in_buf, had_flag) = if use_prehad {
+                (x_had.unwrap(), 0u32)
             } else {
-                &kernels.linear_nvfp4
+                (x, *use_hadamard)
+            };
+            let (pso, grid, tg) = if t_count == 1 {
+                let pso = if had_flag == 0 {
+                    &kernels.gemv_nvfp4
+                } else {
+                    &kernels.gemv_nvfp4_had
+                };
+                (pso, MtlSize::grid_1d((inter as usize).div_ceil(4)), tg_1d(128))
+            } else {
+                (&kernels.linear_nvfp4, grid, tg_1d(256))
             };
             let params = MslLinearParams {
                 t_count: t_u,
                 rows: inter,
                 cols,
                 epilogue,
-                use_hadamard: *use_hadamard,
+                use_hadamard: had_flag,
                 _pad0: 0,
             };
             enc.set_pipeline(pso);
-            enc.set_buffer(0, x, 0);
+            enc.set_buffer(0, in_buf, 0);
             enc.set_buffer(1, packed, 0);
             enc.set_buffer(2, scales, 0);
             enc.set_buffer(3, scale2, 0);
             enc.set_buffer(4, out_bf16, 0);
             enc.set_buffer(5, dummy, 0);
             enc.set_bytes(6, &params);
-            enc.dispatch_threadgroups(grid, tg_1d(256));
+            enc.dispatch_threadgroups(grid, tg);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_gated_pair(
+    enc: &mut MetalComputeEncoder<'_>,
+    kernels: &MetalKernels,
+    dummy: &MetalBuffer,
+    pair: &MetalGatedPair,
+    x: &MetalBuffer,
+    out_bf16: &MetalBuffer,
+    t_count: usize,
+    epilogue: u32,
+) {
+    encode_gated_pair_prehad(
+        enc, kernels, dummy, pair, x, None, out_bf16, t_count, epilogue,
+    );
 }
 
 fn encode_moe_ffn(
@@ -763,22 +861,33 @@ fn encode_moe_ffn(
     let has_shared = moe.shared_gate_up.is_some() && moe.shared_down.is_some();
     if let (Some(sh_gu), Some(sh_dn)) = (&moe.shared_gate_up, &moe.shared_down) {
         let epilogue = if act_kind == 0 { 2 } else { 3 };
-        encode_gated_pair(
+        let sh_gu_had = (t_count == 1 && gated_pair_uses_hadamard(sh_gu)).then(|| {
+            encode_hadamard16_bf16(enc, kernels, &scratch.x_norm, &scratch.x_had, hidden);
+            &scratch.x_had
+        });
+        encode_gated_pair_prehad(
             enc,
             kernels,
             &scratch.dummy,
             sh_gu,
             &scratch.x_norm,
+            sh_gu_had,
             &scratch.ffn_h,
             t_count,
             epilogue,
         );
-        encode_linear(
+        let sh_dn_had = (t_count == 1 && linear_uses_hadamard(sh_dn)).then(|| {
+            let cols = sh_dn.cols() as usize;
+            encode_hadamard16_bf16(enc, kernels, &scratch.ffn_h, &scratch.x_had, cols);
+            &scratch.x_had
+        });
+        encode_linear_prehad(
             enc,
             kernels,
             &scratch.dummy,
             sh_dn,
             &scratch.ffn_h,
+            sh_dn_had,
             0,
             &scratch.shared_y,
             &scratch.dummy,
@@ -1677,12 +1786,28 @@ impl UnifiedMetalEngine {
                     k_norm,
                 } => {
                     let spec = self.config.layer_attn_spec(l);
-                    encode_linear(
+                    let need_qkv_had = t_count == 1
+                        && (linear_uses_hadamard(q_proj)
+                            || q_gate_proj.as_ref().is_some_and(linear_uses_hadamard)
+                            || linear_uses_hadamard(k_proj)
+                            || v_proj.as_ref().is_some_and(linear_uses_hadamard));
+                    let x_norm_had = need_qkv_had.then(|| {
+                        encode_hadamard16_bf16(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.x_norm,
+                            &self.scratch.x_had,
+                            hidden,
+                        );
+                        &self.scratch.x_had
+                    });
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         q_proj,
                         &self.scratch.x_norm,
+                        x_norm_had,
                         0,
                         &self.scratch.q_buf,
                         &self.scratch.dummy,
@@ -1690,12 +1815,13 @@ impl UnifiedMetalEngine {
                         0,
                     );
                     if let Some(qg_proj) = q_gate_proj {
-                        encode_linear(
+                        encode_linear_prehad(
                             enc,
                             &self.kernels,
                             &self.scratch.dummy,
                             qg_proj,
                             &self.scratch.x_norm,
+                            x_norm_had,
                             0,
                             &self.scratch.q_gate_buf,
                             &self.scratch.dummy,
@@ -1703,12 +1829,13 @@ impl UnifiedMetalEngine {
                             0,
                         );
                     }
-                    encode_linear(
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         k_proj,
                         &self.scratch.x_norm,
+                        x_norm_had,
                         0,
                         &self.scratch.k_buf,
                         &self.scratch.dummy,
@@ -1716,12 +1843,13 @@ impl UnifiedMetalEngine {
                         0,
                     );
                     if let Some(vp) = v_proj {
-                        encode_linear(
+                        encode_linear_prehad(
                             enc,
                             &self.kernels,
                             &self.scratch.dummy,
                             vp,
                             &self.scratch.x_norm,
+                            x_norm_had,
                             0,
                             &self.scratch.v_buf,
                             &self.scratch.dummy,
@@ -1819,12 +1947,24 @@ impl UnifiedMetalEngine {
                         );
                     }
 
-                    encode_linear(
+                    let o_had = (t_count == 1 && linear_uses_hadamard(o_proj)).then(|| {
+                        let cols = o_proj.cols() as usize;
+                        encode_hadamard16_bf16(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.attn_out,
+                            &self.scratch.x_had,
+                            cols,
+                        );
+                        &self.scratch.x_had
+                    });
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         o_proj,
                         &self.scratch.attn_out,
+                        o_had,
                         0,
                         &self.scratch.branch_out,
                         &self.scratch.dummy,
@@ -1838,48 +1978,67 @@ impl UnifiedMetalEngine {
                     };
                     let gdn_st = &self.gdn_pool.slots[slot].layers[gdn.gdn_layer_idx];
 
-                    encode_linear(
+                    let need_gdn_had = t_count == 1
+                        && (linear_uses_hadamard(&gdn.in_proj_qkv)
+                            || linear_uses_hadamard(&gdn.in_proj_z)
+                            || linear_uses_hadamard(&gdn.in_proj_a)
+                            || linear_uses_hadamard(&gdn.in_proj_b));
+                    let x_norm_had = need_gdn_had.then(|| {
+                        encode_hadamard16_bf16(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.x_norm,
+                            &self.scratch.x_had,
+                            hidden,
+                        );
+                        &self.scratch.x_had
+                    });
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         &gdn.in_proj_qkv,
                         &self.scratch.x_norm,
+                        x_norm_had,
                         0,
                         &self.scratch.gdn_qkv,
                         &self.scratch.dummy,
                         t_count,
                         0,
                     );
-                    encode_linear(
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         &gdn.in_proj_z,
                         &self.scratch.x_norm,
+                        x_norm_had,
                         0,
                         &self.scratch.gdn_z,
                         &self.scratch.dummy,
                         t_count,
                         0,
                     );
-                    encode_linear(
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         &gdn.in_proj_a,
                         &self.scratch.x_norm,
+                        x_norm_had,
                         0,
                         &self.scratch.gdn_a,
                         &self.scratch.dummy,
                         t_count,
                         0,
                     );
-                    encode_linear(
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         &gdn.in_proj_b,
                         &self.scratch.x_norm,
+                        x_norm_had,
                         0,
                         &self.scratch.gdn_b,
                         &self.scratch.dummy,
@@ -1942,12 +2101,24 @@ impl UnifiedMetalEngine {
                         tg_1d(256),
                     );
 
-                    encode_linear(
+                    let out_had = (t_count == 1 && linear_uses_hadamard(&gdn.out_proj)).then(|| {
+                        let cols = gdn.out_proj.cols() as usize;
+                        encode_hadamard16_bf16(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.gdn_y,
+                            &self.scratch.x_had,
+                            cols,
+                        );
+                        &self.scratch.x_had
+                    });
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         &gdn.out_proj,
                         &self.scratch.gdn_y,
+                        out_had,
                         0,
                         &self.scratch.branch_out,
                         &self.scratch.dummy,
@@ -1998,22 +2169,45 @@ impl UnifiedMetalEngine {
 
             match &lw.ffn {
                 MetalFfnWeights::Dense { gate_up, down } => {
-                    encode_gated_pair(
+                    let gu_had = (t_count == 1 && gated_pair_uses_hadamard(gate_up)).then(|| {
+                        encode_hadamard16_bf16(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.x_norm,
+                            &self.scratch.x_had,
+                            hidden,
+                        );
+                        &self.scratch.x_had
+                    });
+                    encode_gated_pair_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         gate_up,
                         &self.scratch.x_norm,
+                        gu_had,
                         &self.scratch.ffn_h,
                         t_count,
                         gated_epilogue,
                     );
-                    encode_linear(
+                    let dn_had = (t_count == 1 && linear_uses_hadamard(down)).then(|| {
+                        let cols = down.cols() as usize;
+                        encode_hadamard16_bf16(
+                            enc,
+                            &self.kernels,
+                            &self.scratch.ffn_h,
+                            &self.scratch.x_had,
+                            cols,
+                        );
+                        &self.scratch.x_had
+                    });
+                    encode_linear_prehad(
                         enc,
                         &self.kernels,
                         &self.scratch.dummy,
                         down,
                         &self.scratch.ffn_h,
+                        dn_had,
                         0,
                         &self.scratch.branch_out,
                         &self.scratch.dummy,

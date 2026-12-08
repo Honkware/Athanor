@@ -47,6 +47,7 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "gemv_fp8",
                 "linear_fp8",
                 "gemv_nvfp4",
+                "gemv_nvfp4_had",
                 "linear_nvfp4",
             ],
         ),
@@ -62,6 +63,7 @@ fn msl_unified_modules_emit_cleanly_and_expose_all_kernels() {
                 "paged_gqa_prefill_causal",
                 "logit_softcap_f32",
                 "mul_sigmoid_inplace_bf16",
+                "hadamard16_bf16",
             ],
         ),
         (
@@ -206,7 +208,7 @@ fn qwen4_msl_module_matches_static_oracle_and_exports_all_kernels() {
         assert_eq!(src.matches('(').count(), src.matches(')').count(), "{mod_name} unbalanced parens");
         total_kernels += src.matches("kernel void ").count();
     }
-    assert_eq!(total_kernels, 49);
+    assert_eq!(total_kernels, 51);
 }
 
 #[test]

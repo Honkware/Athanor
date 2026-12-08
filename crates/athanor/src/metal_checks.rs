@@ -4,7 +4,8 @@ use athanor_quant::msl::{
     MslQwen4GdnRecParams, MslQwen4GrDownParams, MslQwen4GrInjectParams, MslQwen4GrNormParams,
     MslQwen4GrUpParams, MslQwen4PleConvParams, MslQwen4PleDequantParams, MslQwen4PleGateParams,
     MslQwen4QsaAttnParams, MslQwen4QsaIdxParams, MslQwen4QsaMergeParams, MslQwen4QsaPrepParams,
-    MslQwen4QsaTopkParams, build_all_qwen4_msl_modules, build_all_unified_msl_modules,
+    MslQwen4QsaTopkParams, MslSoftcapParams, build_all_qwen4_msl_modules,
+    build_all_unified_msl_modules,
 };
 use athanor_quant::{MetalContext, MtlSize};
 use athanor_runtime::metal::{
@@ -157,6 +158,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "gemv_fp8",
                 "linear_fp8",
                 "gemv_nvfp4",
+                "gemv_nvfp4_had",
                 "linear_nvfp4",
             ]
             .as_slice(),
@@ -173,6 +175,7 @@ fn cell_msl_static_oracle() -> Result<(), String> {
                 "paged_gqa_prefill_causal",
                 "logit_softcap_f32",
                 "mul_sigmoid_inplace_bf16",
+                "hadamard16_bf16",
             ]
             .as_slice(),
         ),
@@ -224,8 +227,8 @@ fn cell_msl_static_oracle() -> Result<(), String> {
             total_kernels += 1;
         }
     }
-    if total_kernels != 30 {
-        return Err(format!("expected 30 MSL kernels, verified {total_kernels}"));
+    if total_kernels != 32 {
+        return Err(format!("expected 32 MSL kernels, verified {total_kernels}"));
     }
 
     let qwen4_modules = build_all_qwen4_msl_modules();
@@ -242,9 +245,9 @@ fn cell_msl_static_oracle() -> Result<(), String> {
         }
         qwen4_total_kernels += src.matches("kernel void ").count();
     }
-    if qwen4_total_kernels != 49 {
+    if qwen4_total_kernels != 51 {
         return Err(format!(
-            "expected 49 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
+            "expected 51 total Qwen4 MSL kernels, verified {qwen4_total_kernels}"
         ));
     }
     Ok(())
@@ -461,7 +464,9 @@ fn cell_linear_parity() -> Result<(), String> {
         compare_vectors("linear_fp8", &got, &ref_t4, 0.995, None)?;
     }
 
-    // NVFP4 gemv (with/without Hadamard) + linear (with Hadamard).
+    // NVFP4 gemv (pre-Hadamard + fallback had + non-Hadamard + gated tail) + linear (with Hadamard).
+    let x_had_dev = ctx.alloc_zeroed(cols * 2).map_err(|e| e.to_string())?;
+    let tg_nv = MtlSize::grid_1d(128);
     for use_had in [true, false] {
         let (packed, scales, scale2) = quantize_bf16_to_nvfp4_host(&w_bf16, rows, cols, use_had);
         let p_dev = ctx.upload_bytes(&packed).map_err(|e| e.to_string())?;
@@ -480,15 +485,27 @@ fn cell_linear_parity() -> Result<(), String> {
         let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
         {
             let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            if use_had {
+                let hp = MslSoftcapParams {
+                    n: cols as u32,
+                    softcap: 0.0,
+                };
+                enc.set_pipeline(&kernels.hadamard16_bf16);
+                enc.set_buffer(0, &x_dev, 0);
+                enc.set_buffer(1, &x_had_dev, 0);
+                enc.set_bytes(2, &hp);
+                enc.dispatch_threadgroups(MtlSize::grid_1d((cols / 16).div_ceil(256)), tg);
+            }
+            let p_nohad = MslLinearParams { use_hadamard: 0, ..p_t1 };
             enc.set_pipeline(&kernels.gemv_nvfp4);
-            enc.set_buffer(0, &x_dev, 0);
+            enc.set_buffer(0, if use_had { &x_had_dev } else { &x_dev }, 0);
             enc.set_buffer(1, &p_dev, 0);
             enc.set_buffer(2, &s_dev, 0);
             enc.set_buffer(3, &s2_dev, 0);
             enc.set_buffer(4, &out_bf16, 0);
             enc.set_buffer(5, &out_f32, 0);
-            enc.set_bytes(6, &p_t1);
-            enc.dispatch_threadgroups(MtlSize::grid_1d(rows.div_ceil(8)), tg);
+            enc.set_bytes(6, &p_nohad);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(rows.div_ceil(8)), tg_nv);
             enc.end();
         }
         cmd.commit_and_wait().map_err(|e| e.to_string())?;
@@ -496,7 +513,7 @@ fn cell_linear_parity() -> Result<(), String> {
         out_bf16.read_pod(0, &mut got_b).map_err(|e| e.to_string())?;
         let got: Vec<f32> = got_b.iter().map(|&b| bf16_bits_to_f32(b)).collect();
         compare_vectors(
-            if use_had { "gemv_nvfp4_had" } else { "gemv_nvfp4_nohad" },
+            if use_had { "gemv_nvfp4_prehad" } else { "gemv_nvfp4_nohad" },
             &got,
             &ref_t1,
             0.97,
@@ -504,6 +521,26 @@ fn cell_linear_parity() -> Result<(), String> {
         )?;
 
         if use_had {
+            let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+            {
+                let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+                enc.set_pipeline(&kernels.gemv_nvfp4_had);
+                enc.set_buffer(0, &x_dev, 0);
+                enc.set_buffer(1, &p_dev, 0);
+                enc.set_buffer(2, &s_dev, 0);
+                enc.set_buffer(3, &s2_dev, 0);
+                enc.set_buffer(4, &out_bf16, 0);
+                enc.set_buffer(5, &out_f32, 0);
+                enc.set_bytes(6, &p_t1);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(rows.div_ceil(8)), tg_nv);
+                enc.end();
+            }
+            cmd.commit_and_wait().map_err(|e| e.to_string())?;
+            let mut got_b = vec![0u16; rows];
+            out_bf16.read_pod(0, &mut got_b).map_err(|e| e.to_string())?;
+            let got: Vec<f32> = got_b.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+            compare_vectors("gemv_nvfp4_had", &got, &ref_t1, 0.97, None)?;
+
             let p_t4 = MslLinearParams { t_count: t_max as u32, ..p_t1 };
             let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
             {
@@ -525,6 +562,132 @@ fn cell_linear_parity() -> Result<(), String> {
             let got: Vec<f32> = got_b.iter().map(|&b| bf16_bits_to_f32(b)).collect();
             compare_vectors("linear_nvfp4_had", &got, &ref_t4, 0.97, None)?;
         }
+    }
+
+    // Exact E2M1 nibble-0..15 (incl +/-0.5) & gated tail-row check on gemv_nvfp4.
+    {
+        let nib_rows = 19usize;
+        let nib_cols = 4096usize;
+        let blks = nib_cols / 16;
+        let x_nibs: Vec<u16> = (0..nib_cols)
+            .map(|i| f32_to_bf16_bits(((i as f32) * 0.17).sin() * 0.002))
+            .collect();
+        let x_nibs_f: Vec<f32> = x_nibs.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        let mut wp = vec![0u8; nib_rows * 2 * (nib_cols / 2)];
+        let mut ws = vec![0u8; nib_rows * 2 * blks];
+        const E2M1: [f32; 16] = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0,
+            -6.0,
+        ];
+        let mut ref_lin = vec![0.0f32; nib_rows];
+        for r in 0..(nib_rows * 2) {
+            let mut row_acc = 0.0f32;
+            for b in 0..blks {
+                let mut lo = 0u32;
+                let mut hi = 0u32;
+                for i in 0..8 {
+                    let n0 = (r + b * 3 + i) & 0xF;
+                    let n1 = (r * 5 + b + i + 1) & 0xF;
+                    lo |= (n0 as u32) << (i * 4);
+                    hi |= (n1 as u32) << (i * 4);
+                }
+                if r == 0 && b == 0 {
+                    lo = 0x7654_3210;
+                    hi = 0xFEDC_BA98;
+                }
+                let sc = ((r * 7 + b * 11) % 127) as u8;
+                let p_off = (r * blks + b) * 8;
+                wp[p_off..p_off + 4].copy_from_slice(&lo.to_le_bytes());
+                wp[p_off + 4..p_off + 8].copy_from_slice(&hi.to_le_bytes());
+                ws[r * blks + b] = sc;
+                let mut blk_acc = 0.0f32;
+                for i in 0..8 {
+                    blk_acc += E2M1[((lo >> (i * 4)) & 0xF) as usize] * x_nibs_f[b * 16 + i];
+                    blk_acc += E2M1[((hi >> (i * 4)) & 0xF) as usize] * x_nibs_f[b * 16 + 8 + i];
+                }
+                row_acc += blk_acc * athanor_quant::blocks::UE4M3_LUT[(sc & 0x7F) as usize];
+            }
+            if r < nib_rows {
+                ref_lin[r] = row_acc * 0.5;
+            }
+        }
+        let xn_dev = ctx.upload_pod(&x_nibs).map_err(|e| e.to_string())?;
+        let wp_dev = ctx.upload_bytes(&wp).map_err(|e| e.to_string())?;
+        let ws_dev = ctx.upload_bytes(&ws).map_err(|e| e.to_string())?;
+        let s2_dev = ctx.upload_pod(&[0.5f32, 0.5f32]).map_err(|e| e.to_string())?;
+        let out_n = ctx.alloc_zeroed(nib_rows * 2).map_err(|e| e.to_string())?;
+        let p_lin = MslLinearParams {
+            t_count: 1,
+            rows: nib_rows as u32,
+            cols: nib_cols as u32,
+            epilogue: 0,
+            use_hadamard: 0,
+            _pad0: 0,
+        };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.gemv_nvfp4);
+            enc.set_buffer(0, &xn_dev, 0);
+            enc.set_buffer(1, &wp_dev, 0);
+            enc.set_buffer(2, &ws_dev, 0);
+            enc.set_buffer(3, &s2_dev, 0);
+            enc.set_buffer(4, &out_n, 0);
+            enc.set_buffer(5, &out_f32, 0);
+            enc.set_bytes(6, &p_lin);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(nib_rows.div_ceil(8)), tg_nv);
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+        let mut got_n = vec![0u16; nib_rows];
+        out_n.read_pod(0, &mut got_n).map_err(|e| e.to_string())?;
+        let got: Vec<f32> = got_n.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        compare_vectors("gemv_nvfp4_e2m1_tail", &got, &ref_lin, 0.99999, Some(0.25))?;
+
+        let mut ref_gat = vec![0.0f32; nib_rows];
+        for r in 0..nib_rows {
+            let mut g_acc = 0.0f32;
+            let mut u_acc = 0.0f32;
+            for b in 0..blks {
+                let mut g_blk = 0.0f32;
+                let mut u_blk = 0.0f32;
+                let gp = (r * blks + b) * 8;
+                let up = ((r + nib_rows) * blks + b) * 8;
+                for i in 0..8 {
+                    let gb = wp[gp + i];
+                    let ub = wp[up + i];
+                    g_blk += E2M1[(gb & 0xF) as usize] * x_nibs_f[b * 16 + i * 2]
+                        + E2M1[(gb >> 4) as usize] * x_nibs_f[b * 16 + i * 2 + 1];
+                    u_blk += E2M1[(ub & 0xF) as usize] * x_nibs_f[b * 16 + i * 2]
+                        + E2M1[(ub >> 4) as usize] * x_nibs_f[b * 16 + i * 2 + 1];
+                }
+                g_acc += g_blk * athanor_quant::blocks::UE4M3_LUT[(ws[r * blks + b] & 0x7F) as usize];
+                u_acc += u_blk
+                    * athanor_quant::blocks::UE4M3_LUT[(ws[(r + nib_rows) * blks + b] & 0x7F) as usize];
+            }
+            let gv = g_acc * 0.5;
+            let uv = u_acc * 0.5;
+            ref_gat[r] = (gv / (1.0 + (-gv).exp())) * uv;
+        }
+        let p_gat = MslLinearParams { epilogue: 2, ..p_lin };
+        let mut cmd = ctx.command_buffer().map_err(|e| e.to_string())?;
+        {
+            let mut enc = cmd.compute_encoder().map_err(|e| e.to_string())?;
+            enc.set_pipeline(&kernels.gemv_nvfp4);
+            enc.set_buffer(0, &xn_dev, 0);
+            enc.set_buffer(1, &wp_dev, 0);
+            enc.set_buffer(2, &ws_dev, 0);
+            enc.set_buffer(3, &s2_dev, 0);
+            enc.set_buffer(4, &out_n, 0);
+            enc.set_buffer(5, &out_f32, 0);
+            enc.set_bytes(6, &p_gat);
+            enc.dispatch_threadgroups(MtlSize::grid_1d(nib_rows.div_ceil(4)), tg_nv);
+            enc.end();
+        }
+        cmd.commit_and_wait().map_err(|e| e.to_string())?;
+        out_n.read_pod(0, &mut got_n).map_err(|e| e.to_string())?;
+        let got_g: Vec<f32> = got_n.iter().map(|&b| bf16_bits_to_f32(b)).collect();
+        compare_vectors("gemv_nvfp4_e2m1_gated_tail", &got_g, &ref_gat, 0.99999, Some(0.25))?;
     }
 
     Ok(())

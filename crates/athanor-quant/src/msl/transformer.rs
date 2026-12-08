@@ -468,6 +468,36 @@ kernel void mul_sigmoid_inplace_bf16(
     float g = sigmoid_clamped_f32(bf16_to_f32(gate[idx]));
     y[idx] = f32_to_bf16(v * g);
 }
+
+// Blockwise 16-element orthogonal Walsh-Hadamard transform over BF16 activations (n divisible by 16).
+// Grid: (ceil((n / 16) / 256), 1, 1), Threadgroup: (256, 1, 1).
+kernel void hadamard16_bf16(
+    device const ushort* x_in [[buffer(0)]],
+    device ushort* x_out [[buffer(1)]],
+    constant MslSoftcapParams& p [[buffer(2)]],
+    uint blk [[thread_position_in_grid]]
+) {
+    uint base_el = blk * 16u;
+    if (base_el + 15u >= p.n) {
+        return;
+    }
+    device const ushort4* in4 = reinterpret_cast<device const ushort4*>(x_in + base_el);
+    device ushort4* out4 = reinterpret_cast<device ushort4*>(x_out + base_el);
+    float xv[16];
+    float4 a0 = bf16x4_to_f32x4(in4[0]);
+    float4 a1 = bf16x4_to_f32x4(in4[1]);
+    float4 a2 = bf16x4_to_f32x4(in4[2]);
+    float4 a3 = bf16x4_to_f32x4(in4[3]);
+    xv[0] = a0.x; xv[1] = a0.y; xv[2] = a0.z; xv[3] = a0.w;
+    xv[4] = a1.x; xv[5] = a1.y; xv[6] = a1.z; xv[7] = a1.w;
+    xv[8] = a2.x; xv[9] = a2.y; xv[10] = a2.z; xv[11] = a2.w;
+    xv[12] = a3.x; xv[13] = a3.y; xv[14] = a3.z; xv[15] = a3.w;
+    hadamard16_inplace(xv);
+    out4[0] = ushort4(f32_to_bf16(xv[0]), f32_to_bf16(xv[1]), f32_to_bf16(xv[2]), f32_to_bf16(xv[3]));
+    out4[1] = ushort4(f32_to_bf16(xv[4]), f32_to_bf16(xv[5]), f32_to_bf16(xv[6]), f32_to_bf16(xv[7]));
+    out4[2] = ushort4(f32_to_bf16(xv[8]), f32_to_bf16(xv[9]), f32_to_bf16(xv[10]), f32_to_bf16(xv[11]));
+    out4[3] = ushort4(f32_to_bf16(xv[12]), f32_to_bf16(xv[13]), f32_to_bf16(xv[14]), f32_to_bf16(xv[15]));
+}
 "#,
     );
     s
@@ -784,22 +814,15 @@ kernel void moe_up_act_nvfp4(
         if (active) {
             uint n_blks = tile >> 4;
             uint blk0 = k0 >> 4;
+            device const uint2* wp_g = reinterpret_cast<device const uint2*>(gate_up_packed + gw_base);
+            device const uint2* wp_u = reinterpret_cast<device const uint2*>(gate_up_packed + uw_base);
+            threadgroup const float4* sx4 = reinterpret_cast<threadgroup const float4*>(sx);
             for (uint b = lane; b < n_blks; b += 32u) {
                 uint gb = blk0 + b;
-                uint s_off = b << 4;
-                ulong pb = ulong(gb) * ulong(8);
-                float dg = 0.0f;
-                float du = 0.0f;
-                for (uint i = 0u; i < 8u; ++i) {
-                    uchar gb8 = gate_up_packed[gw_base + pb + ulong(i)];
-                    uchar ub8 = gate_up_packed[uw_base + pb + ulong(i)];
-                    float x0 = sx[s_off + i * 2u];
-                    float x1 = sx[s_off + i * 2u + 1u];
-                    dg += E2M1_LUT[gb8 & 0xFu] * x0 + E2M1_LUT[gb8 >> 4] * x1;
-                    du += E2M1_LUT[ub8 & 0xFu] * x0 + E2M1_LUT[ub8 >> 4] * x1;
-                }
-                cg += dg * ue4m3_to_f32(gate_up_scales[gs_base + ulong(gb)]);
-                cu += du * ue4m3_to_f32(gate_up_scales[us_base + ulong(gb)]);
+                threadgroup const float4* sb = sx4 + (b << 2);
+                float4 fx0 = sb[0], fx1 = sb[1], fx2 = sb[2], fx3 = sb[3];
+                cg += dot_nvfp4_blk_f32x4(wp_g[gb], gate_up_scales[gs_base + ulong(gb)], fx0, fx1, fx2, fx3);
+                cu += dot_nvfp4_blk_f32x4(wp_u[gb], gate_up_scales[us_base + ulong(gb)], fx0, fx1, fx2, fx3);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -958,17 +981,11 @@ kernel void moe_down_combine_nvfp4(
         if (active) {
             uint n_blks = tile >> 4;
             uint blk0 = k0 >> 4;
+            device const uint2* wp_d = reinterpret_cast<device const uint2*>(down_packed + dw_base);
+            threadgroup const float4* sx4 = reinterpret_cast<threadgroup const float4*>(sx);
             for (uint b = lane; b < n_blks; b += 32u) {
                 uint gb = blk0 + b;
-                uint s_off = b << 4;
-                ulong pb = ulong(gb) * ulong(8);
-                float d0 = 0.0f;
-                for (uint i = 0u; i < 8u; ++i) {
-                    uchar db = down_packed[dw_base + pb + ulong(i)];
-                    d0 += E2M1_LUT[db & 0xFu] * sx[s_off + i * 2u]
-                        + E2M1_LUT[db >> 4] * sx[s_off + i * 2u + 1u];
-                }
-                acc += d0 * ue4m3_to_f32(down_scales[ds_base + ulong(gb)]);
+                acc += dot_nvfp4_blk_tg(wp_d[gb], down_scales[ds_base + ulong(gb)], sx4 + (b << 2));
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1083,73 +1100,52 @@ kernel void lm_head_logits_nvfp4(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float sx[4096];
     uint row = tg_id.x * 8u + simd_id;
     uint t_idx = tg_id.y;
-    if (t_idx >= p.t_count) {
+    if (t_idx >= p.t_count || row >= p.vocab) {
         return;
     }
-    bool active = row < p.vocab;
     uint half_cols = p.h_dim >> 1;
     uint blk_cols = p.h_dim >> 4;
     ulong h_base = ulong(t_idx) * ulong(p.h_dim);
-    ulong w_base = active ? (ulong(row) * ulong(half_cols)) : ulong(0);
-    ulong s_base = active ? (ulong(row) * ulong(blk_cols)) : ulong(0);
+    ulong w_base = ulong(row) * ulong(half_cols);
+    ulong s_base = ulong(row) * ulong(blk_cols);
 
+    device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
+    device const ushort4* x4 = reinterpret_cast<device const ushort4*>(h + h_base);
     float acc = 0.0f;
     if (p.use_hadamard == 0u) {
-        if (active) {
-            device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
-            device const ushort4* x4 = reinterpret_cast<device const ushort4*>(h + h_base);
-            for (uint gb = lane; gb < blk_cols; gb += 32u) {
-                acc += dot_nvfp4_blk_global(wp[gb], w_scales[s_base + gb], x4 + (gb << 2));
-            }
+        for (uint gb = lane; gb < blk_cols; gb += 32u) {
+            acc += dot_nvfp4_blk_global(wp[gb], w_scales[s_base + gb], x4 + (gb << 2));
         }
     } else {
-        device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
-        device const ushort4* x4_base = reinterpret_cast<device const ushort4*>(h + h_base);
-        threadgroup float4* sx4_base = reinterpret_cast<threadgroup float4*>(sx);
-        for (uint k0 = 0u; k0 < p.h_dim; k0 += 4096u) {
-            uint tile = min(4096u, p.h_dim - k0);
-            uint n_blks = tile >> 4;
-            uint blk0 = k0 >> 4;
-            if (tid < n_blks) {
-                float xv[16];
-                device const ushort4* xt = x4_base + ((blk0 + tid) << 2);
-                float4 a0 = bf16x4_to_f32x4(xt[0]);
-                float4 a1 = bf16x4_to_f32x4(xt[1]);
-                float4 a2 = bf16x4_to_f32x4(xt[2]);
-                float4 a3 = bf16x4_to_f32x4(xt[3]);
-                xv[0] = a0.x; xv[1] = a0.y; xv[2] = a0.z; xv[3] = a0.w;
-                xv[4] = a1.x; xv[5] = a1.y; xv[6] = a1.z; xv[7] = a1.w;
-                xv[8] = a2.x; xv[9] = a2.y; xv[10] = a2.z; xv[11] = a2.w;
-                xv[12] = a3.x; xv[13] = a3.y; xv[14] = a3.z; xv[15] = a3.w;
-                hadamard16_inplace(xv);
-                threadgroup float4* st = sx4_base + (tid << 2);
-                st[0] = float4(xv[0], xv[1], xv[2], xv[3]);
-                st[1] = float4(xv[4], xv[5], xv[6], xv[7]);
-                st[2] = float4(xv[8], xv[9], xv[10], xv[11]);
-                st[3] = float4(xv[12], xv[13], xv[14], xv[15]);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (active) {
-                for (uint b = lane; b < n_blks; b += 32u) {
-                    acc += dot_nvfp4_blk_tg(wp[blk0 + b], w_scales[s_base + blk0 + b], sx4_base + (b << 2));
-                }
-            }
-            if (k0 + 4096u < p.h_dim) {
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-            }
+        for (uint gb = lane; gb < blk_cols; gb += 32u) {
+            device const ushort4* xt = x4 + (gb << 2);
+            float4 a0 = bf16x4_to_f32x4(xt[0]);
+            float4 a1 = bf16x4_to_f32x4(xt[1]);
+            float4 a2 = bf16x4_to_f32x4(xt[2]);
+            float4 a3 = bf16x4_to_f32x4(xt[3]);
+            float xv[16] = {
+                a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w
+            };
+            hadamard16_inplace(xv);
+            acc += dot_nvfp4_blk_f32x4(
+                wp[gb],
+                w_scales[s_base + gb],
+                float4(xv[0], xv[1], xv[2], xv[3]),
+                float4(xv[4], xv[5], xv[6], xv[7]),
+                float4(xv[8], xv[9], xv[10], xv[11]),
+                float4(xv[12], xv[13], xv[14], xv[15])
+            );
         }
     }
-    if (active) {
-        float score = simd_sum(acc) * p.tensor_scale;
-        if (p.softcap > 0.0f) {
-            score = p.softcap * tanh_clamped_f32(score / p.softcap);
-        }
-        if (lane == 0u) {
-            out_logits[ulong(t_idx) * ulong(p.vocab) + ulong(row)] = score;
-        }
+    float score = simd_sum(acc) * p.tensor_scale;
+    if (p.softcap > 0.0f) {
+        score = p.softcap * tanh_clamped_f32(score / p.softcap);
+    }
+    if (lane == 0u) {
+        out_logits[ulong(t_idx) * ulong(p.vocab) + ulong(row)] = score;
     }
 }
 
@@ -1343,7 +1339,6 @@ kernel void lm_head_topk_stage1_nvfp4(
     uint simd_id [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    threadgroup float sx[4096];
     threadgroup float sm_scores[128];
     threadgroup uint sm_ids[128];
     threadgroup float sm_f[8];
@@ -1368,82 +1363,40 @@ kernel void lm_head_topk_stage1_nvfp4(
     ulong h_base = ulong(t_idx) * ulong(p.h_dim);
     uint max_rounds = (p.vocab + row_stride - 1u) / max(row_stride, 1u);
     device const ushort4* x4_base = reinterpret_cast<device const ushort4*>(h + h_base);
-    threadgroup float4* sx4_base = reinterpret_cast<threadgroup float4*>(sx);
-
-    if (p.use_hadamard != 0u && p.h_dim <= 4096u) {
-        if (tid < blk_cols) {
-            float xv[16];
-            device const ushort4* xt = x4_base + (tid << 2);
-            float4 a0 = bf16x4_to_f32x4(xt[0]);
-            float4 a1 = bf16x4_to_f32x4(xt[1]);
-            float4 a2 = bf16x4_to_f32x4(xt[2]);
-            float4 a3 = bf16x4_to_f32x4(xt[3]);
-            xv[0] = a0.x; xv[1] = a0.y; xv[2] = a0.z; xv[3] = a0.w;
-            xv[4] = a1.x; xv[5] = a1.y; xv[6] = a1.z; xv[7] = a1.w;
-            xv[8] = a2.x; xv[9] = a2.y; xv[10] = a2.z; xv[11] = a2.w;
-            xv[12] = a3.x; xv[13] = a3.y; xv[14] = a3.z; xv[15] = a3.w;
-            hadamard16_inplace(xv);
-            threadgroup float4* st = sx4_base + (tid << 2);
-            st[0] = float4(xv[0], xv[1], xv[2], xv[3]);
-            st[1] = float4(xv[4], xv[5], xv[6], xv[7]);
-            st[2] = float4(xv[8], xv[9], xv[10], xv[11]);
-            st[3] = float4(xv[12], xv[13], xv[14], xv[15]);
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
 
     for (uint round = 0u; round < max_rounds; ++round) {
         uint row = (round * p.n_parts + part_id) * 8u + simd_id;
-        bool active = row < p.vocab;
-        ulong w_base = active ? (ulong(row) * ulong(half_cols)) : ulong(0);
-        ulong s_base = active ? (ulong(row) * ulong(blk_cols)) : ulong(0);
-        device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
-        float acc = 0.0f;
-        if (p.use_hadamard == 0u) {
-            if (active) {
+        if (row < p.vocab) {
+            ulong w_base = ulong(row) * ulong(half_cols);
+            ulong s_base = ulong(row) * ulong(blk_cols);
+            device const uint2* wp = reinterpret_cast<device const uint2*>(w_packed + w_base);
+            float acc = 0.0f;
+            if (p.use_hadamard == 0u) {
                 for (uint gb = lane; gb < blk_cols; gb += 32u) {
                     acc += dot_nvfp4_blk_global(wp[gb], w_scales[s_base + gb], x4_base + (gb << 2));
                 }
-            }
-        } else if (p.h_dim <= 4096u) {
-            if (active) {
+            } else {
                 for (uint gb = lane; gb < blk_cols; gb += 32u) {
-                    acc += dot_nvfp4_blk_tg(wp[gb], w_scales[s_base + gb], sx4_base + (gb << 2));
-                }
-            }
-        } else {
-            for (uint k0 = 0u; k0 < p.h_dim; k0 += 4096u) {
-                uint tile = min(4096u, p.h_dim - k0);
-                uint n_blks = tile >> 4;
-                uint blk0 = k0 >> 4;
-                if (tid < n_blks) {
-                    float xv[16];
-                    device const ushort4* xt = x4_base + ((blk0 + tid) << 2);
+                    device const ushort4* xt = x4_base + (gb << 2);
                     float4 a0 = bf16x4_to_f32x4(xt[0]);
                     float4 a1 = bf16x4_to_f32x4(xt[1]);
                     float4 a2 = bf16x4_to_f32x4(xt[2]);
                     float4 a3 = bf16x4_to_f32x4(xt[3]);
-                    xv[0] = a0.x; xv[1] = a0.y; xv[2] = a0.z; xv[3] = a0.w;
-                    xv[4] = a1.x; xv[5] = a1.y; xv[6] = a1.z; xv[7] = a1.w;
-                    xv[8] = a2.x; xv[9] = a2.y; xv[10] = a2.z; xv[11] = a2.w;
-                    xv[12] = a3.x; xv[13] = a3.y; xv[14] = a3.z; xv[15] = a3.w;
+                    float xv[16] = {
+                        a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w,
+                        a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w
+                    };
                     hadamard16_inplace(xv);
-                    threadgroup float4* st = sx4_base + (tid << 2);
-                    st[0] = float4(xv[0], xv[1], xv[2], xv[3]);
-                    st[1] = float4(xv[4], xv[5], xv[6], xv[7]);
-                    st[2] = float4(xv[8], xv[9], xv[10], xv[11]);
-                    st[3] = float4(xv[12], xv[13], xv[14], xv[15]);
+                    acc += dot_nvfp4_blk_f32x4(
+                        wp[gb],
+                        w_scales[s_base + gb],
+                        float4(xv[0], xv[1], xv[2], xv[3]),
+                        float4(xv[4], xv[5], xv[6], xv[7]),
+                        float4(xv[8], xv[9], xv[10], xv[11]),
+                        float4(xv[12], xv[13], xv[14], xv[15])
+                    );
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (active) {
-                    for (uint b = lane; b < n_blks; b += 32u) {
-                        acc += dot_nvfp4_blk_tg(wp[blk0 + b], w_scales[s_base + blk0 + b], sx4_base + (b << 2));
-                    }
-                }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
             }
-        }
-        if (active) {
             float sc = simd_sum(acc) * p.tensor_scale;
             if (lane == 0u) {
                 topk16_insert(best_s, best_i, sc, row);
