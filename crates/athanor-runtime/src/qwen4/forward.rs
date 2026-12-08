@@ -1,10 +1,13 @@
 use crate::engine::RuntimeError;
 use crate::qwen4::dflash::DFlash2Module;
-use crate::qwen4::sampling::sample_logits;
+use crate::sampling::{
+    TopKAdjustedOutcome, sample_logits, sample_topk_candidates_with_adjustments,
+};
 use crate::qwen4::weights::{AttnBranchWeights, QuantLinear, QuantSwiGlu, Qwen4Kernels, Qwen4Weights};
 use crate::qwen4::{
-    CapturedRoundGraph, LmHeadMode, QWEN4_QSA_SPLITS, QWEN4_T_MAX, Qwen4Dims, Qwen4Engine,
-    Qwen4Options, Qwen4Profile, Qwen4RunStats, Qwen4SamplingParams, SpecMode,
+    CapturedRoundGraph, LmHeadMode, QWEN4_GPU_TOPK, QWEN4_MAX_TOPK_PARTS, QWEN4_QSA_SPLITS,
+    QWEN4_T_MAX, Qwen4Dims, Qwen4Engine, Qwen4Options, Qwen4Profile, Qwen4RunStats,
+    Qwen4SamplingParams, SpecMode,
 };
 use athanor_quant::ple::{NgramHistory, PLE_TOKEN_BYTES};
 use athanor_quant::ptx::LinearEpilogue;
@@ -108,6 +111,10 @@ pub struct Qwen4State {
     pub surv_counts: CudaBuffer,
     pub surv_ids: CudaBuffer,
     pub target_argmax: CudaBuffer,
+    pub lm_topk_part_scores: CudaBuffer,
+    pub lm_topk_part_ids: CudaBuffer,
+    pub lm_topk_out_scores: CudaBuffer,
+    pub lm_topk_out_ids: CudaBuffer,
     pub emitted_tokens: CudaBuffer,
     pub scb_accept: CudaBuffer,
     pub scb_next_tok: CudaBuffer,
@@ -116,6 +123,9 @@ pub struct Qwen4State {
     pub tmp_tap: CudaBuffer,
     pub ple_pinned: CudaPinnedBuf,
     pub scb_pinned: CudaPinnedBuf,
+    pub tok_in_pinned: CudaPinnedBuf,
+    pub topk_scores_pinned: CudaPinnedBuf,
+    pub topk_ids_pinned: CudaPinnedBuf,
     pub ple_history: NgramHistory,
     pub stream_aux: CudaStream,
     pub stream_dflash: CudaStream,
@@ -207,6 +217,9 @@ impl Qwen4State {
         let split_elems = QWEN4_T_MAX * dims.num_heads * QWEN4_QSA_SPLITS;
         let ple_pinned = ctx.alloc_pinned(QWEN4_T_MAX * PLE_TOKEN_BYTES)?;
         let scb_pinned = ctx.alloc_pinned(64 * 4)?;
+        let tok_in_pinned = ctx.alloc_pinned(4)?;
+        let topk_scores_pinned = ctx.alloc_pinned(QWEN4_GPU_TOPK * 4)?;
+        let topk_ids_pinned = ctx.alloc_pinned(QWEN4_GPU_TOPK * 4)?;
 
         let mut st = Self {
             gdn_state_arena,
@@ -291,6 +304,10 @@ impl Qwen4State {
             surv_counts: ctx.alloc(QWEN4_T_MAX * 4)?,
             surv_ids: ctx.alloc(QWEN4_T_MAX * QWEN4_MAX_LM_SURV * 4)?,
             target_argmax: ctx.alloc(QWEN4_T_MAX * 4)?,
+            lm_topk_part_scores: ctx.alloc(QWEN4_MAX_TOPK_PARTS * 16 * 4)?,
+            lm_topk_part_ids: ctx.alloc(QWEN4_MAX_TOPK_PARTS * 16 * 4)?,
+            lm_topk_out_scores: ctx.alloc(QWEN4_GPU_TOPK * 4)?,
+            lm_topk_out_ids: ctx.alloc(QWEN4_GPU_TOPK * 4)?,
             emitted_tokens: ctx.alloc(QWEN4_T_MAX * 4)?,
             scb_accept: ctx.alloc(4)?,
             scb_next_tok: ctx.alloc(4)?,
@@ -299,6 +316,9 @@ impl Qwen4State {
             tmp_tap: ctx.alloc(QWEN4_T_MAX * dims.hidden_size * 2)?,
             ple_pinned,
             scb_pinned,
+            tok_in_pinned,
+            topk_scores_pinned,
+            topk_ids_pinned,
             ple_history: NgramHistory::new(dims.eos_token_id as i32),
             stream_aux: ctx.new_stream()?,
             stream_dflash: ctx.new_stream()?,
@@ -383,6 +403,10 @@ impl Qwen4State {
             + self.surv_counts.bytes
             + self.surv_ids.bytes
             + self.target_argmax.bytes
+            + self.lm_topk_part_scores.bytes
+            + self.lm_topk_part_ids.bytes
+            + self.lm_topk_out_scores.bytes
+            + self.lm_topk_out_ids.bytes
             + self.emitted_tokens.bytes
             + self.scb_accept.bytes
             + self.scb_next_tok.bytes
@@ -1075,6 +1099,7 @@ impl Qwen4Engine {
         start_pos: u32,
         scb_pos_ptr: u64,
         overlap_ingest: bool,
+        run_lm_head: bool,
         mut prof: Option<&mut Qwen4Profile>,
     ) -> Result<bool, RuntimeError> {
         let t_u = t_count as u32;
@@ -1440,25 +1465,27 @@ impl Qwen4Engine {
             }
         }
 
-        if let Some((ref s, _)) = ev_stage0 {
-            s.record(stream)?;
-        }
-        Self::launch_lm_head(stream, kernels, weights, state, dims, opts, t_count, pdl)?;
-        if let Some((ref s, ref e)) = ev_stage0
-            && let Some(ref mut p) = prof
-        {
-            e.record(stream)?;
-            e.sync()?;
-            p.lm_head_ms += s.elapsed_ms(e)? as f64;
-            let mut cnts = vec![0u32; t_count];
-            state.surv_counts.dtoh_async(&mut cnts, stream)?;
-            stream.sync()?;
-            let mean_surv = cnts
-                .iter()
-                .map(|&c| (c as usize).min(dims.vocab_size) as f64)
-                .sum::<f64>()
-                / (t_count.max(1) as f64);
-            p.hypercone_surviving_pct += 100.0 * mean_surv / (dims.vocab_size.max(1) as f64);
+        if run_lm_head {
+            if let Some((ref s, _)) = ev_stage0 {
+                s.record(stream)?;
+            }
+            Self::launch_lm_head(stream, kernels, weights, state, dims, opts, t_count, pdl)?;
+            if let Some((ref s, ref e)) = ev_stage0
+                && let Some(ref mut p) = prof
+            {
+                e.record(stream)?;
+                e.sync()?;
+                p.lm_head_ms += s.elapsed_ms(e)? as f64;
+                let mut cnts = vec![0u32; t_count];
+                state.surv_counts.dtoh_async(&mut cnts, stream)?;
+                stream.sync()?;
+                let mean_surv = cnts
+                    .iter()
+                    .map(|&c| (c as usize).min(dims.vocab_size) as f64)
+                    .sum::<f64>()
+                    / (t_count.max(1) as f64);
+                p.hypercone_surviving_pct += 100.0 * mean_surv / (dims.vocab_size.max(1) as f64);
+            }
         }
         Ok(ingest_launched)
     }
@@ -3425,7 +3452,9 @@ impl Qwen4Engine {
         }
 
         let mut last_pred = 0u32;
-        for chunk in prompt_ids.chunks(QWEN4_T_MAX) {
+        let total_chunks = prompt_ids.len().div_ceil(QWEN4_T_MAX);
+        for (chunk_idx, chunk) in prompt_ids.chunks(QWEN4_T_MAX).enumerate() {
+            let is_last_chunk = chunk_idx + 1 == total_chunks;
             self.gather_ple_to_pinned(chunk, true)?;
             if self.ple_store.is_some() {
                 // SAFETY: ple_pinned holds at least chunk.len() * PLE_TOKEN_BYTES bytes.
@@ -3454,6 +3483,7 @@ impl Qwen4Engine {
                 self.seq_pos as u32,
                 0,
                 false,
+                is_last_chunk,
                 None,
             )?;
             if let Some(ref df) = self.dflash
@@ -3469,10 +3499,14 @@ impl Qwen4Engine {
                     pdl,
                 )?;
             }
-            let mut out_args = vec![0u32; chunk.len()];
-            self.state.target_argmax.dtoh_async(&mut out_args, &self.stream)?;
-            self.stream.sync()?;
-            last_pred = out_args[chunk.len() - 1];
+            if is_last_chunk {
+                let mut out_args = vec![0u32; chunk.len()];
+                self.state.target_argmax.dtoh_async(&mut out_args, &self.stream)?;
+                self.stream.sync()?;
+                last_pred = out_args[chunk.len() - 1];
+            } else {
+                self.stream.sync()?;
+            }
             self.seq_pos += chunk.len();
         }
 
@@ -3483,6 +3517,7 @@ impl Qwen4Engine {
         self.stream.sync()?;
         self.last_prefix_tokens.extend_from_slice(prompt_ids);
         self.last_prefix_pred = Some(last_pred);
+        self.scb_next_tok_cached = Some(last_pred);
         Ok(last_pred)
     }
 
@@ -3526,6 +3561,7 @@ impl Qwen4Engine {
             0,
             state.scb_pos.dev_ptr(),
             false,
+            true,
             prof.as_deref_mut(),
         )?;
         if let Some(df) = dflash
@@ -3541,13 +3577,242 @@ impl Qwen4Engine {
                 pdl,
             )?;
         }
-        Self::launch_verify_greedy_and_roll(stream, kernels, state, 1)?;
+        Self::launch_verify_greedy_and_roll(
+            stream,
+            kernels,
+            state,
+            state.target_argmax.dev_ptr(),
+            1,
+        )?;
         // SAFETY: scb_pinned holds 256 bytes; offset 4 receives u32 next_tok after verify.
         unsafe {
             stream.dtoh_ptr_async(
                 state.scb_pinned.as_mut_slice()[4..8].as_mut_ptr().cast(),
                 state.scb_next_tok.dev_ptr(),
                 4,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_lm_head_topk_row(
+        ctx: &CudaDriverContext,
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        weights: &Qwen4Weights,
+        state: &Qwen4State,
+        dims: &Qwen4Dims,
+        row_idx: usize,
+        nvfp4_scale: f32,
+        pdl: bool,
+        mut prof: Option<&mut Qwen4Profile>,
+    ) -> Result<(), RuntimeError> {
+        let ev = if prof.is_some() {
+            Some((ctx.new_event(false)?, ctx.new_event(false)?))
+        } else {
+            None
+        };
+        if let Some((ref s, _)) = ev {
+            s.record(stream)?;
+        }
+
+        let mut h_p = state.final_h.slice_ptr(row_idx * dims.hidden_size * 2);
+        let mut ps_p = state.lm_topk_part_scores.dev_ptr();
+        let mut pi_p = state.lm_topk_part_ids.dev_ptr();
+        let mut os_p = state.lm_topk_out_scores.dev_ptr();
+        let mut oi_p = state.lm_topk_out_ids.dev_ptr();
+        let mut t_u = 1u32;
+        let mut v_u = dims.vocab_size as u32;
+        let mut h_u = dims.hidden_size as u32;
+        let mut n_parts = v_u.div_ceil(64).clamp(1, QWEN4_MAX_TOPK_PARTS as u32);
+
+        match &weights.lm_head {
+            QuantLinear::Bf16 { w, .. } => {
+                let mut w_p = w.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(h_p).cast(),
+                    std::ptr::addr_of_mut!(w_p).cast(),
+                    std::ptr::addr_of_mut!(ps_p).cast(),
+                    std::ptr::addr_of_mut!(pi_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                    std::ptr::addr_of_mut!(n_parts).cast(),
+                ];
+                // SAFETY: lm_head_topk_bf16 writes n_parts * 16 candidate scores/IDs.
+                unsafe {
+                    kernels.lm_head_topk_bf16.launch(
+                        (n_parts, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Nvfp4 { packed, scales, .. } => {
+                let mut wp_p = packed.dev_ptr();
+                let mut ws_p = scales.dev_ptr();
+                let mut sc2 = nvfp4_scale;
+                let mut params = [
+                    std::ptr::addr_of_mut!(h_p).cast(),
+                    std::ptr::addr_of_mut!(wp_p).cast(),
+                    std::ptr::addr_of_mut!(ws_p).cast(),
+                    std::ptr::addr_of_mut!(sc2).cast(),
+                    std::ptr::addr_of_mut!(ps_p).cast(),
+                    std::ptr::addr_of_mut!(pi_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                    std::ptr::addr_of_mut!(n_parts).cast(),
+                ];
+                // SAFETY: lm_head_topk_nvfp4 writes n_parts * 16 candidate scores/IDs.
+                unsafe {
+                    kernels.lm_head_topk_nvfp4.launch(
+                        (n_parts, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Fp8 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head must be bf16 or nvfp4".into(),
+                ));
+            }
+        }
+
+        let mut k_u = dims.vocab_size.min(QWEN4_GPU_TOPK) as u32;
+        let mut cap_mut = 0.0f32;
+        let mut red_params = [
+            std::ptr::addr_of_mut!(ps_p).cast(),
+            std::ptr::addr_of_mut!(pi_p).cast(),
+            std::ptr::addr_of_mut!(os_p).cast(),
+            std::ptr::addr_of_mut!(oi_p).cast(),
+            std::ptr::addr_of_mut!(t_u).cast(),
+            std::ptr::addr_of_mut!(n_parts).cast(),
+            std::ptr::addr_of_mut!(k_u).cast(),
+            std::ptr::addr_of_mut!(cap_mut).cast(),
+        ];
+        // SAFETY: lm_head_topk_reduce reduces n_parts * 16 entries into k_u outputs cleanly.
+        unsafe {
+            kernels.lm_head_topk_reduce.launch(
+                (1, 1, 1),
+                (256, 1, 1),
+                0,
+                stream,
+                pdl,
+                &mut red_params,
+            )?;
+        }
+
+        if let Some((ref s, ref e)) = ev
+            && let Some(ref mut p) = prof
+        {
+            e.record(stream)?;
+            e.sync()?;
+            p.lm_head_ms += s.elapsed_ms(e)? as f64;
+            p.hypercone_surviving_pct += 100.0;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_t1_topk_round(
+        ctx: &CudaDriverContext,
+        stream: &CudaStream,
+        kernels: &Qwen4Kernels,
+        weights: &Qwen4Weights,
+        state: &mut Qwen4State,
+        dflash: Option<&DFlash2Module>,
+        ple_store: Option<&HostPleStore>,
+        dims: &Qwen4Dims,
+        opts: &Qwen4Options,
+        nvfp4_scale: f32,
+        mut prof: Option<&mut Qwen4Profile>,
+    ) -> Result<(), RuntimeError> {
+        let pdl = opts.use_pdl && ctx.info.cc_major >= 9;
+        if ple_store.is_some() {
+            // SAFETY: ple_pinned hosts the current token's gathered FP8 PLE embedding.
+            unsafe {
+                stream.htod_ptr_async(
+                    state.ple_fp8_dev.dev_ptr(),
+                    state.ple_pinned.as_ptr(),
+                    PLE_TOKEN_BYTES,
+                )?;
+            }
+        }
+        // SAFETY: tok_in_pinned holds 4 bytes containing the current u32 token ID.
+        unsafe {
+            stream.htod_ptr_async(state.tok_ids_dev.dev_ptr(), state.tok_in_pinned.as_ptr(), 4)?;
+        }
+        Self::record_forward_batch(
+            ctx,
+            stream,
+            kernels,
+            weights,
+            state,
+            dflash,
+            ple_store,
+            dims,
+            opts,
+            1,
+            true,
+            0,
+            state.scb_pos.dev_ptr(),
+            false,
+            false,
+            prof.as_deref_mut(),
+        )?;
+        if let Some(df) = dflash
+            && opts.spec_mode != SpecMode::Off
+        {
+            df.ingest_context_taps(
+                stream,
+                kernels,
+                state.tap_buf.dev_ptr(),
+                1,
+                state.scb_pos.dev_ptr(),
+                0,
+                pdl,
+            )?;
+        }
+        Self::launch_lm_head_topk_row(
+            ctx,
+            stream,
+            kernels,
+            weights,
+            state,
+            dims,
+            0,
+            nvfp4_scale,
+            pdl,
+            prof.as_deref_mut(),
+        )?;
+        Self::launch_verify_greedy_and_roll(
+            stream,
+            kernels,
+            state,
+            state.lm_topk_out_ids.dev_ptr(),
+            1,
+        )?;
+        let k_eff = dims.vocab_size.min(QWEN4_GPU_TOPK);
+        // SAFETY: topk_scores_pinned and topk_ids_pinned hold at least QWEN4_GPU_TOPK * 4 bytes.
+        unsafe {
+            stream.dtoh_ptr_async(
+                state.topk_scores_pinned.as_mut_slice().as_mut_ptr().cast(),
+                state.lm_topk_out_scores.dev_ptr(),
+                k_eff * 4,
+            )?;
+            stream.dtoh_ptr_async(
+                state.topk_ids_pinned.as_mut_slice().as_mut_ptr().cast(),
+                state.lm_topk_out_ids.dev_ptr(),
+                k_eff * 4,
             )?;
         }
         Ok(())
@@ -3596,6 +3861,7 @@ impl Qwen4Engine {
             0,
             state.scb_pos.dev_ptr(),
             overlap_ingest,
+            true,
             prof.as_deref_mut(),
         )?;
 
@@ -3622,7 +3888,13 @@ impl Qwen4Engine {
                 pdl,
             )?;
         }
-        Self::launch_verify_greedy_and_roll(stream, kernels, state, block_size as u32)?;
+        Self::launch_verify_greedy_and_roll(
+            stream,
+            kernels,
+            state,
+            state.target_argmax.dev_ptr(),
+            block_size as u32,
+        )?;
         if let Some((ref s, ref e)) = ev_c
             && let Some(ref mut p) = prof
         {
@@ -3709,9 +3981,10 @@ impl Qwen4Engine {
         stream: &CudaStream,
         kernels: &Qwen4Kernels,
         state: &Qwen4State,
+        target_argmax_ptr: u64,
         t_count: u32,
     ) -> Result<(), RuntimeError> {
-        let mut targ_p = state.target_argmax.dev_ptr();
+        let mut targ_p = target_argmax_ptr;
         let mut drft_p = state.tok_ids_dev.dev_ptr();
         let mut emit_p = state.emitted_tokens.dev_ptr();
         let mut acc_p = state.scb_accept.dev_ptr();
@@ -3900,6 +4173,166 @@ impl Qwen4Engine {
         Ok(host_logits)
     }
 
+    fn ensure_lm_head_nvfp4_scale(&mut self) -> Result<f32, RuntimeError> {
+        match &self.weights.lm_head {
+            QuantLinear::Nvfp4 { scale2, .. } => match self.logits_nvfp4_scale {
+                Some(s) => Ok(s),
+                None => {
+                    let mut sc = [0.0f32; 1];
+                    scale2.dtoh_async(&mut sc, &self.stream)?;
+                    self.stream.sync()?;
+                    self.logits_nvfp4_scale = Some(sc[0]);
+                    Ok(sc[0])
+                }
+            },
+            _ => Ok(1.0),
+        }
+    }
+
+    pub fn compute_logits_row(&mut self, row_idx: usize) -> Result<Vec<f32>, RuntimeError> {
+        if row_idx >= QWEN4_T_MAX {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "compute_logits_row row_idx {row_idx} >= QWEN4_T_MAX {QWEN4_T_MAX}"
+            )));
+        }
+        self.ctx.make_current()?;
+        let vocab = self.dims.vocab_size;
+        let need_bytes = vocab * 4;
+        if self.logits_dev.as_ref().is_none_or(|b| b.bytes < need_bytes) {
+            self.logits_dev = Some(self.ctx.alloc(need_bytes)?);
+        }
+        let mut tensor_scale = self.ensure_lm_head_nvfp4_scale()?;
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        let mut out_logits_p = self.logits_dev.as_ref().expect("logits_dev allocated").dev_ptr();
+        let mut fh_p = self.state.final_h.slice_ptr(row_idx * self.dims.hidden_size * 2);
+        let mut t_u = 1u32;
+        let mut v_u = vocab as u32;
+        let mut h_u = self.dims.hidden_size as u32;
+        let gx = v_u.div_ceil(4);
+
+        match &self.weights.lm_head {
+            QuantLinear::Bf16 { w, .. } => {
+                let mut w_p = w.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(w_p).cast(),
+                    std::ptr::addr_of_mut!(out_logits_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: lm_head_logits_bf16 writes [1, vocab] f32 logits into logits_dev.
+                unsafe {
+                    self.kernels.lm_head_logits_bf16.launch(
+                        (gx, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Nvfp4 { packed, scales, .. } => {
+                let mut wp_p = packed.dev_ptr();
+                let mut ws_p = scales.dev_ptr();
+                let mut params = [
+                    std::ptr::addr_of_mut!(fh_p).cast(),
+                    std::ptr::addr_of_mut!(wp_p).cast(),
+                    std::ptr::addr_of_mut!(ws_p).cast(),
+                    std::ptr::addr_of_mut!(tensor_scale).cast(),
+                    std::ptr::addr_of_mut!(out_logits_p).cast(),
+                    std::ptr::addr_of_mut!(t_u).cast(),
+                    std::ptr::addr_of_mut!(v_u).cast(),
+                    std::ptr::addr_of_mut!(h_u).cast(),
+                ];
+                // SAFETY: lm_head_logits_nvfp4 writes [1, vocab] scaled f32 logits into logits_dev.
+                unsafe {
+                    self.kernels.lm_head_logits_nvfp4.launch(
+                        (gx, 1, 1),
+                        (128, 1, 1),
+                        0,
+                        &self.stream,
+                        pdl,
+                        &mut params,
+                    )?;
+                }
+            }
+            QuantLinear::Fp8 { .. } => {
+                return Err(RuntimeError::InvalidArgument(
+                    "lm_head must be bf16 or nvfp4".into(),
+                ));
+            }
+        }
+
+        let mut host_logits = vec![0.0f32; vocab];
+        self.logits_dev
+            .as_ref()
+            .expect("logits_dev allocated")
+            .dtoh_async(&mut host_logits, &self.stream)?;
+        self.stream.sync()?;
+        Ok(host_logits)
+    }
+
+    pub(crate) fn compute_topk_row(&mut self, row_idx: usize) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        if row_idx >= QWEN4_T_MAX {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "compute_topk_row row_idx {row_idx} >= QWEN4_T_MAX {QWEN4_T_MAX}"
+            )));
+        }
+        self.ctx.make_current()?;
+        let nvfp4_scale = self.ensure_lm_head_nvfp4_scale()?;
+        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
+        Self::launch_lm_head_topk_row(
+            &self.ctx,
+            &self.stream,
+            &self.kernels,
+            &self.weights,
+            &self.state,
+            &self.dims,
+            row_idx,
+            nvfp4_scale,
+            pdl,
+            None,
+        )?;
+        let k_eff = self.dims.vocab_size.min(QWEN4_GPU_TOPK);
+        // SAFETY: topk_scores_pinned and topk_ids_pinned hold at least QWEN4_GPU_TOPK * 4 bytes.
+        unsafe {
+            self.stream.dtoh_ptr_async(
+                self.state
+                    .topk_scores_pinned
+                    .as_mut_slice()
+                    .as_mut_ptr()
+                    .cast(),
+                self.state.lm_topk_out_scores.dev_ptr(),
+                k_eff * 4,
+            )?;
+            self.stream.dtoh_ptr_async(
+                self.state.topk_ids_pinned.as_mut_slice().as_mut_ptr().cast(),
+                self.state.lm_topk_out_ids.dev_ptr(),
+                k_eff * 4,
+            )?;
+        }
+        self.stream.sync()?;
+        let scores = self
+            .state
+            .topk_scores_pinned
+            .as_slice()
+            .chunks_exact(4)
+            .take(k_eff)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let ids = self
+            .state
+            .topk_ids_pinned
+            .as_slice()
+            .chunks_exact(4)
+            .take(k_eff)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        Ok((scores, ids))
+    }
+
     pub fn prefill_with_logits(&mut self, prompt_ids: &[u32]) -> Result<(u32, Vec<f32>), RuntimeError> {
         if prompt_ids.is_empty() {
             return Err(RuntimeError::InvalidArgument(
@@ -3909,16 +4342,15 @@ impl Qwen4Engine {
         self.reset()?;
         let pred = self.prefill(prompt_ids)?;
         let last_chunk_len = ((prompt_ids.len() - 1) % QWEN4_T_MAX) + 1;
-        let mut all_logits = self.compute_logits(last_chunk_len)?;
-        if last_chunk_len == 1 {
-            return Ok((pred, all_logits));
-        }
-        let vocab = self.dims.vocab_size;
-        let row_start = (last_chunk_len - 1) * vocab;
-        Ok((pred, all_logits.split_off(row_start)))
+        let logits = self.compute_logits_row(last_chunk_len - 1)?;
+        Ok((pred, logits))
     }
 
-    fn step_t1_inner(&mut self, token: u32) -> Result<u32, RuntimeError> {
+    pub(crate) fn decode_step_greedy_profiled(
+        &mut self,
+        token: u32,
+        mut prof: Option<&mut Qwen4Profile>,
+    ) -> Result<u32, RuntimeError> {
         self.ctx.make_current()?;
         if self.seq_pos + 1 >= self.opts.max_seq_len {
             return Err(RuntimeError::InvalidArgument(
@@ -3932,73 +4364,161 @@ impl Qwen4Engine {
             )));
         }
         self.gather_ple_to_pinned(&[token], true)?;
-        if self.ple_store.is_some() {
-            // SAFETY: ple_pinned holds at least PLE_TOKEN_BYTES bytes.
-            unsafe {
-                self.stream.htod_ptr_async(
-                    self.state.ple_fp8_dev.dev_ptr(),
-                    self.state.ple_pinned.as_ptr(),
-                    PLE_TOKEN_BYTES,
-                )?;
-            }
+        if self.scb_next_tok_cached != Some(token) {
+            self.state.scb_next_tok.htod_async(&[token], &self.stream)?;
         }
-        self.state.tok_ids_dev.htod_async(&[token], &self.stream)?;
-        let pdl = self.opts.use_pdl && self.ctx.info.cc_major >= 9;
-        Self::record_forward_batch(
-            &self.ctx,
-            &self.stream,
-            &self.kernels,
-            &self.weights,
-            &self.state,
-            self.dflash.as_ref(),
-            self.ple_store.as_ref(),
-            &self.dims,
-            &self.opts,
-            1,
-            true,
-            self.seq_pos as u32,
-            0,
-            false,
-            None,
-        )?;
-        if let Some(ref df) = self.dflash
-            && self.opts.spec_mode != SpecMode::Off
-        {
-            df.ingest_context_taps(
+        if self.opts.use_graphs && prof.is_none() {
+            if self.graphed_t1.is_none() {
+                self.stream.begin_capture()?;
+                Self::record_t1_round(
+                    &self.ctx,
+                    &self.stream,
+                    &self.kernels,
+                    &self.weights,
+                    &mut self.state,
+                    self.dflash.as_ref(),
+                    self.ple_store.as_ref(),
+                    &self.dims,
+                    &self.opts,
+                    None,
+                )?;
+                let exec = self.stream.end_capture_instantiate()?;
+                self.graphed_t1 = Some(CapturedRoundGraph { exec });
+            }
+            self.graphed_t1
+                .as_ref()
+                .expect("graphed_t1")
+                .exec
+                .launch(&self.stream)?;
+        } else {
+            Self::record_t1_round(
+                &self.ctx,
                 &self.stream,
                 &self.kernels,
-                self.state.tap_buf.dev_ptr(),
-                1,
-                0,
-                self.seq_pos as u32,
-                pdl,
+                &self.weights,
+                &mut self.state,
+                self.dflash.as_ref(),
+                self.ple_store.as_ref(),
+                &self.dims,
+                &self.opts,
+                prof.as_deref_mut(),
             )?;
         }
-        let mut out_arg = [0u32; 1];
-        self.state.target_argmax.dtoh_async(&mut out_arg, &self.stream)?;
         self.stream.sync()?;
-        let pred = out_arg[0];
+        let pred = u32::from_le_bytes(
+            self.state.scb_pinned.as_slice()[4..8]
+                .try_into()
+                .map_err(|_| QuantError::CodecError("scb read".into()))?,
+        );
         self.seq_pos += 1;
-        self.state.scb_next_tok.htod_async(&[pred], &self.stream)?;
-        self.state
-            .scb_pos
-            .htod_async(&[self.seq_pos as u32], &self.stream)?;
-        self.stream.sync()?;
+        self.scb_next_tok_cached = Some(pred);
+        if let Some(ref mut p) = prof {
+            p.steps += 1;
+            p.accepted_tokens += 1;
+        }
         Ok(pred)
     }
 
     pub fn decode_step_greedy(&mut self, token: u32) -> Result<u32, RuntimeError> {
-        self.step_t1_inner(token)
+        self.decode_step_greedy_profiled(token, None)
+    }
+
+    pub(crate) fn decode_step_topk_profiled(
+        &mut self,
+        token: u32,
+        mut prof: Option<&mut Qwen4Profile>,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        self.ctx.make_current()?;
+        if self.seq_pos + 1 >= self.opts.max_seq_len {
+            return Err(RuntimeError::InvalidArgument(
+                "decode exceeds max_seq_len".into(),
+            ));
+        }
+        if (token as usize) >= self.dims.vocab_size {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "token {token} >= vocab_size {}",
+                self.dims.vocab_size
+            )));
+        }
+        let nvfp4_scale = self.ensure_lm_head_nvfp4_scale()?;
+        self.gather_ple_to_pinned(&[token], true)?;
+        self.state.tok_in_pinned.as_mut_slice()[..4].copy_from_slice(&token.to_le_bytes());
+
+        if self.opts.use_graphs && prof.is_none() {
+            if self.graphed_t1_topk.is_none() {
+                self.stream.begin_capture()?;
+                Self::record_t1_topk_round(
+                    &self.ctx,
+                    &self.stream,
+                    &self.kernels,
+                    &self.weights,
+                    &mut self.state,
+                    self.dflash.as_ref(),
+                    self.ple_store.as_ref(),
+                    &self.dims,
+                    &self.opts,
+                    nvfp4_scale,
+                    None,
+                )?;
+                let exec = self.stream.end_capture_instantiate()?;
+                self.graphed_t1_topk = Some(CapturedRoundGraph { exec });
+            }
+            self.graphed_t1_topk
+                .as_ref()
+                .expect("graphed_t1_topk")
+                .exec
+                .launch(&self.stream)?;
+        } else {
+            Self::record_t1_topk_round(
+                &self.ctx,
+                &self.stream,
+                &self.kernels,
+                &self.weights,
+                &mut self.state,
+                self.dflash.as_ref(),
+                self.ple_store.as_ref(),
+                &self.dims,
+                &self.opts,
+                nvfp4_scale,
+                prof.as_deref_mut(),
+            )?;
+        }
+        self.stream.sync()?;
+        self.seq_pos += 1;
+
+        let k_eff = self.dims.vocab_size.min(QWEN4_GPU_TOPK);
+        let scores: Vec<f32> = self
+            .state
+            .topk_scores_pinned
+            .as_slice()
+            .chunks_exact(4)
+            .take(k_eff)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        let ids: Vec<u32> = self
+            .state
+            .topk_ids_pinned
+            .as_slice()
+            .chunks_exact(4)
+            .take(k_eff)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        self.scb_next_tok_cached = ids.first().copied();
+        if let Some(ref mut p) = prof {
+            p.steps += 1;
+            p.accepted_tokens += 1;
+        }
+        Ok((scores, ids))
     }
 
     pub fn decode_step_with_logits(&mut self, token: u32) -> Result<(u32, Vec<f32>), RuntimeError> {
-        let pred = self.step_t1_inner(token)?;
-        let logits = self.compute_logits(1)?;
+        let pred = self.decode_step_greedy(token)?;
+        let logits = self.compute_logits_row(0)?;
         Ok((pred, logits))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_run_stats(
+    pub(crate) fn build_run_stats(
         &self,
         prompt_tokens: usize,
         generated_tokens: usize,
@@ -4186,6 +4706,7 @@ impl Qwen4Engine {
                             .try_into()
                             .map_err(|_| QuantError::CodecError("scb read".into()))?,
                     );
+                    self.scb_next_tok_cached = Some(next_tok);
                     self.seq_pos += 1;
                     generated.push(next_tok);
                     acc_rounds += 1;
@@ -4272,6 +4793,7 @@ impl Qwen4Engine {
                     };
                     let acc = (rd_u32(0) as usize).clamp(1, block_size);
                     next_tok = rd_u32(4);
+                    self.scb_next_tok_cached = Some(next_tok);
 
                     let consumed_ple: Vec<i32> =
                         cur_draft_buf[..acc].iter().map(|&v| v as i32).collect();
@@ -4338,8 +4860,8 @@ impl Qwen4Engine {
             ));
         }
 
-        // Exact T=1 logit path keeps GDN recurrence and 9-frame PLE state synchronized when
-        // sampling or schema constraints diverge from greedy argmax.
+        // Graphed greedy and top-K paths preserve exact GDN recurrence and 9-frame PLE state while
+        // falling back to single-row full logits only on bitmasks or tail-exceeding adjustments.
         enum MaskChoice {
             None,
             AllAllowed,
@@ -4347,20 +4869,20 @@ impl Qwen4Engine {
             Bitmask,
         }
 
+        let mut prof = self.opts.profile.then(Qwen4Profile::default);
+        self.reset()?;
         let t0 = Instant::now();
-        let (_, mut logits) = self.prefill_with_logits(prompt_ids)?;
-        let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mut greedy_pred = self.prefill(prompt_ids)?;
 
         let mut generated = Vec::with_capacity(max_new_tokens);
         let eos = self.dims.eos_token_id;
         let vocab = self.dims.vocab_size;
         let mut bitmask = automaton.as_ref().map(|_| TokenBitmask::new(vocab));
         let mut rng = SplitMix64(sampling.seed);
-        let use_penalty = sampling.repetition_penalty.is_finite()
-            && sampling.repetition_penalty > 0.0
-            && sampling.repetition_penalty != 1.0;
-        let mut recent = if use_penalty {
-            let tail = prompt_ids.len().saturating_sub(64);
+        let track_recent = sampling.has_token_penalties() || sampling.has_dry();
+        let mut recent = if track_recent {
+            let keep = sampling.dry_penalty_last_n.max(64);
+            let tail = prompt_ids.len().saturating_sub(keep);
             prompt_ids[tail..].to_vec()
         } else {
             Vec::new()
@@ -4368,7 +4890,16 @@ impl Qwen4Engine {
 
         let mut acc_rounds = 0usize;
         let mut acc_tokens = 0usize;
-        let t_dec = Instant::now();
+        let mut cur_row = (prompt_ids.len() - 1) % QWEN4_T_MAX;
+        let mut step_topk: Option<(Vec<f32>, Vec<u32>)> = None;
+        let mut step_logits: Option<Vec<f32>> = None;
+        let mut ttft_ms = 0.0_f64;
+        let mut t_dec: Option<Instant> = None;
+
+        let is_greedy_cfg =
+            !sampling.temperature.is_finite() || sampling.temperature <= 0.0 || sampling.top_k == 1;
+        let use_topk_graph =
+            !is_greedy_cfg && automaton.is_none() && sampling.top_k <= QWEN4_GPU_TOPK;
 
         for step in 0..max_new_tokens {
             if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -4397,28 +4928,88 @@ impl Qwen4Engine {
                     break;
                 }
                 let cur_tok = *generated.last().expect("step > 0 implies generated non-empty");
-                let (_, next_logits) = self.decode_step_with_logits(cur_tok)?;
-                logits = next_logits;
+                cur_row = 0;
+                step_topk = None;
+                step_logits = None;
+                if use_topk_graph && !matches!(mask_choice, MaskChoice::Forced(_)) {
+                    let (scores, ids) = self.decode_step_topk_profiled(cur_tok, prof.as_mut())?;
+                    greedy_pred = ids.first().copied().unwrap_or(0);
+                    step_topk = Some((scores, ids));
+                } else {
+                    greedy_pred = self.decode_step_greedy_profiled(cur_tok, prof.as_mut())?;
+                }
                 acc_rounds += 1;
                 acc_tokens += 1;
             }
 
             let chosen_opt = match mask_choice {
-                MaskChoice::None | MaskChoice::AllAllowed => {
-                    sample_logits(&logits, None, None, &recent, sampling, &mut rng)
-                }
-                MaskChoice::Forced(tok) => {
-                    sample_logits(&logits, None, Some(&[tok]), &recent, sampling, &mut rng)
-                }
+                MaskChoice::Forced(tok) => ((tok as usize) < vocab).then_some(tok),
                 MaskChoice::Bitmask => {
                     let mask_buf = bitmask.as_ref().expect("bitmask initialized");
-                    sample_logits(&logits, Some(mask_buf), None, &recent, sampling, &mut rng)
+                    if step_logits.is_none() {
+                        step_logits = Some(self.compute_logits_row(cur_row)?);
+                    }
+                    sample_logits(
+                        step_logits.as_ref().expect("step_logits populated"),
+                        Some(mask_buf),
+                        None,
+                        &recent,
+                        sampling,
+                        &mut rng,
+                    )
+                }
+                MaskChoice::None | MaskChoice::AllAllowed => {
+                    if is_greedy_cfg
+                        && sampling.greedy_argmax_unaffected(greedy_pred, &recent, None)
+                    {
+                        Some(greedy_pred)
+                    } else {
+                        let mut topk_pick = None;
+                        if sampling.top_k <= QWEN4_GPU_TOPK {
+                            if step_topk.is_none() {
+                                step_topk = Some(self.compute_topk_row(cur_row)?);
+                            }
+                            if let Some((ref scores, ref ids)) = step_topk
+                                && let TopKAdjustedOutcome::Picked(t) =
+                                    sample_topk_candidates_with_adjustments(
+                                        scores,
+                                        ids,
+                                        vocab,
+                                        &recent,
+                                        sampling,
+                                        None,
+                                        &mut rng,
+                                    )
+                            {
+                                topk_pick = Some(t);
+                            }
+                        }
+                        if let Some(t) = topk_pick {
+                            Some(t)
+                        } else {
+                            if step_logits.is_none() {
+                                step_logits = Some(self.compute_logits_row(cur_row)?);
+                            }
+                            sample_logits(
+                                step_logits.as_ref().expect("step_logits populated"),
+                                None,
+                                None,
+                                &recent,
+                                sampling,
+                                &mut rng,
+                            )
+                        }
+                    }
                 }
             };
 
             let Some(chosen) = chosen_opt else {
                 break;
             };
+            if step == 0 {
+                ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                t_dec = Some(Instant::now());
+            }
             if let Some(auto) = automaton.as_deref_mut() {
                 let accepted = auto
                     .try_accept_token(chosen)
@@ -4429,7 +5020,7 @@ impl Qwen4Engine {
             }
 
             generated.push(chosen);
-            if use_penalty {
+            if track_recent {
                 recent.push(chosen);
             }
             if !on_token(chosen) || (stop_on_eos && chosen == eos) {
@@ -4437,7 +5028,7 @@ impl Qwen4Engine {
             }
         }
 
-        let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+        let decode_ms = t_dec.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         let generated_tokens = generated.len();
         Ok((
             generated,
@@ -4449,7 +5040,7 @@ impl Qwen4Engine {
                 acc_rounds,
                 acc_tokens,
                 0,
-                None,
+                prof,
                 true,
             ),
         ))

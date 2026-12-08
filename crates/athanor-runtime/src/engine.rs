@@ -1,6 +1,9 @@
 use crate::backend::{BackendPreference, CpuReferenceBackend, DecodeBackend, StepArgs};
 use crate::loop_guard::{GuardAction, LoopEvent, LoopGuard};
-use crate::sampling::{SamplingParams, sample_logits_with_bias};
+use crate::sampling::{
+    SamplingParams, TopKAdjustedOutcome, sample_logits_with_bias,
+    sample_topk_candidates_with_adjustments,
+};
 use crate::trace::TraceRecorder;
 use athanor_ir::model::{ArchitectureKind, DType, GgufMetaValue, LayerKind, ModelConfig};
 use athanor_ir::plan::{ContextBucket, DecodePlan, build_decode_plan};
@@ -1197,9 +1200,32 @@ fn run_qwen4_with_guard<F>(
 where
     F: FnMut(u32) -> bool,
 {
+    if max_new_tokens == 0 || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let events = guard
+            .as_deref()
+            .map(|g| g.events().to_vec())
+            .unwrap_or_default();
+        return Ok((
+            Vec::new(),
+            q.build_run_stats(prompt_ids.len(), 0, 0.0, 0.0, 0, 0, 0, None, false),
+            StreamGuardReport {
+                events,
+                repetition_stopped: false,
+            },
+        ));
+    }
+
+    enum GuardMaskChoice {
+        None,
+        AllAllowed,
+        Forced(u32),
+        Bitmask,
+    }
+
+    let mut prof = q.opts.profile.then(crate::qwen4::Qwen4Profile::default);
+    q.reset()?;
     let t0 = Instant::now();
-    let (mut greedy_pred, mut logits) = q.prefill_with_logits(prompt_ids)?;
-    let ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut greedy_pred = q.prefill(prompt_ids)?;
 
     let eos = q.dims.eos_token_id;
     let vocab = q.dims.vocab_size;
@@ -1216,8 +1242,16 @@ where
 
     let mut generated = Vec::with_capacity(max_new_tokens);
     let mut repetition_stopped = false;
-    let decode_start = Instant::now();
     let mut acc_rounds = 0usize;
+    let mut cur_row = (prompt_ids.len() - 1) % crate::qwen4::QWEN4_T_MAX;
+    let mut step_topk: Option<(Vec<f32>, Vec<u32>)> = None;
+    let mut step_logits: Option<Vec<f32>> = None;
+    let mut ttft_ms = 0.0_f64;
+    let mut decode_start: Option<Instant> = None;
+
+    let is_greedy_cfg =
+        !sampling.temperature.is_finite() || sampling.temperature <= 0.0 || sampling.top_k == 1;
+    let use_topk_graph = !is_greedy_cfg && sampling.top_k <= crate::qwen4::QWEN4_GPU_TOPK;
 
     for step in 0..max_new_tokens {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -1232,28 +1266,29 @@ where
             && (!defer_schema_until_answer
                 || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
 
-        let mut active_bias = None;
-        if let Some(action) = guard_action {
-            match action {
-                GuardAction::BiasToken { token, bias } => active_bias = Some((token, bias)),
-                GuardAction::ForceToken(_) | GuardAction::Continue | GuardAction::StopRepetition => {}
-            }
-        }
-        let need_full = schema_active
-            || sampling.needs_full_logits(&history, active_bias)
-            || (sampling.temperature.is_finite() && sampling.temperature > 0.0);
+        let active_bias = match guard_action {
+            Some(GuardAction::BiasToken { token, bias }) => Some((token, bias)),
+            Some(GuardAction::ForceToken(_) | GuardAction::Continue | GuardAction::StopRepetition)
+            | None => None,
+        };
 
         if step > 0 {
             if q.seq_pos + 1 >= q.opts.max_seq_len {
                 break;
             }
             let prev = *generated.last().expect("step > 0 implies generated");
-            if need_full {
-                let (p, next_logits) = q.decode_step_with_logits(prev)?;
-                greedy_pred = p;
-                logits = next_logits;
+            cur_row = 0;
+            step_topk = None;
+            step_logits = None;
+            if use_topk_graph
+                && !schema_active
+                && !matches!(guard_action, Some(GuardAction::ForceToken(_)))
+            {
+                let (scores, ids) = q.decode_step_topk_profiled(prev, prof.as_mut())?;
+                greedy_pred = ids.first().copied().unwrap_or(0);
+                step_topk = Some((scores, ids));
             } else {
-                greedy_pred = q.decode_step_greedy(prev)?;
+                greedy_pred = q.decode_step_greedy_profiled(prev, prof.as_mut())?;
             }
             acc_rounds += 1;
         }
@@ -1268,17 +1303,28 @@ where
                 }
             }
             (ftok, false)
-        } else if schema_active && let Some(aut) = automaton.as_deref_mut() {
-            let bm = bitmask.as_mut().expect("bitmask allocated");
-            match aut
-                .compute_mask_into(bm)
-                .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
-            {
-                MaskResult::Terminated => break,
-                MaskResult::ForcedTokens(ff) => {
-                    let Some(&ftok) = ff.first() else {
-                        break;
-                    };
+        } else {
+            let mask_choice = if schema_active && let Some(aut) = automaton.as_deref_mut() {
+                let bm = bitmask.as_mut().expect("bitmask allocated");
+                match aut
+                    .compute_mask_into(bm)
+                    .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
+                {
+                    MaskResult::Terminated => break,
+                    MaskResult::ForcedTokens(ff) => match ff.first().copied() {
+                        Some(ftok) => GuardMaskChoice::Forced(ftok),
+                        None => break,
+                    },
+                    MaskResult::AllAllowed => GuardMaskChoice::AllAllowed,
+                    MaskResult::Bitmask(_) => GuardMaskChoice::Bitmask,
+                }
+            } else {
+                GuardMaskChoice::None
+            };
+
+            match mask_choice {
+                GuardMaskChoice::Forced(ftok) => {
+                    let aut = automaton.as_deref_mut().expect("automaton active");
                     if !aut
                         .try_accept_token(ftok)
                         .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
@@ -1287,29 +1333,13 @@ where
                     }
                     (ftok, true)
                 }
-                MaskResult::AllAllowed => {
-                    let Some(chosen) = sample_logits_with_bias(
-                        &logits,
-                        None,
-                        None,
-                        &history,
-                        sampling,
-                        active_bias,
-                        &mut rng,
-                    ) else {
-                        break;
-                    };
-                    if !aut
-                        .try_accept_token(chosen)
-                        .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
-                    {
-                        break;
+                GuardMaskChoice::Bitmask => {
+                    let bm = bitmask.as_ref().expect("bitmask initialized");
+                    if step_logits.is_none() {
+                        step_logits = Some(q.compute_logits_row(cur_row)?);
                     }
-                    (chosen, false)
-                }
-                MaskResult::Bitmask(_) => {
                     let Some(chosen) = sample_logits_with_bias(
-                        &logits,
+                        step_logits.as_ref().expect("step_logits populated"),
                         Some(bm),
                         None,
                         &history,
@@ -1319,6 +1349,7 @@ where
                     ) else {
                         break;
                     };
+                    let aut = automaton.as_deref_mut().expect("automaton active");
                     if !aut
                         .try_accept_token(chosen)
                         .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
@@ -1327,23 +1358,69 @@ where
                     }
                     (chosen, false)
                 }
+                GuardMaskChoice::None | GuardMaskChoice::AllAllowed => {
+                    let chosen = if is_greedy_cfg
+                        && sampling.greedy_argmax_unaffected(greedy_pred, &history, active_bias)
+                    {
+                        greedy_pred
+                    } else {
+                        let mut topk_pick = None;
+                        if sampling.top_k <= crate::qwen4::QWEN4_GPU_TOPK {
+                            if step_topk.is_none() {
+                                step_topk = Some(q.compute_topk_row(cur_row)?);
+                            }
+                            if let Some((ref scores, ref ids)) = step_topk
+                                && let TopKAdjustedOutcome::Picked(t) =
+                                    sample_topk_candidates_with_adjustments(
+                                        scores,
+                                        ids,
+                                        vocab,
+                                        &history,
+                                        sampling,
+                                        active_bias,
+                                        &mut rng,
+                                    )
+                            {
+                                topk_pick = Some(t);
+                            }
+                        }
+                        if let Some(t) = topk_pick {
+                            t
+                        } else {
+                            if step_logits.is_none() {
+                                step_logits = Some(q.compute_logits_row(cur_row)?);
+                            }
+                            let Some(c) = sample_logits_with_bias(
+                                step_logits.as_ref().expect("step_logits populated"),
+                                None,
+                                None,
+                                &history,
+                                sampling,
+                                active_bias,
+                                &mut rng,
+                            ) else {
+                                break;
+                            };
+                            c
+                        }
+                    };
+                    if matches!(mask_choice, GuardMaskChoice::AllAllowed)
+                        && let Some(aut) = automaton.as_deref_mut()
+                        && !aut
+                            .try_accept_token(chosen)
+                            .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))?
+                    {
+                        break;
+                    }
+                    (chosen, false)
+                }
             }
-        } else if !need_full && (!sampling.temperature.is_finite() || sampling.temperature <= 0.0) {
-            (greedy_pred, false)
-        } else {
-            let Some(chosen) = sample_logits_with_bias(
-                &logits,
-                None,
-                None,
-                &history,
-                sampling,
-                active_bias,
-                &mut rng,
-            ) else {
-                break;
-            };
-            (chosen, false)
         };
+
+        if step == 0 {
+            ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            decode_start = Some(Instant::now());
+        }
 
         let is_eos = stop_on_eos && (tok == eos || tokenizer.eos_id() == Some(tok));
         generated.push(tok);
@@ -1378,42 +1455,18 @@ where
         }
     }
 
-    let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
-    let gen_dec = generated.len().saturating_sub(1);
-    let decode_tps = if decode_ms > 0.0 && gen_dec > 0 {
-        (gen_dec as f64) / (decode_ms / 1000.0)
-    } else {
-        0.0
-    };
-    let active_bpt = q.weights.active_bytes_per_token(&q.dims, &q.opts);
-    let effective_bw = decode_tps * (active_bpt as f64) / 1e9;
-    let (free_vram, total_vram) = q
-        .ctx
-        .mem_free_total()
-        .unwrap_or((0, q.weights.total_vram_bytes));
-    let stats = crate::qwen4::Qwen4RunStats {
-        prompt_tokens: prompt_ids.len(),
-        generated_tokens: generated.len(),
+    let decode_ms = decode_start.map_or(0.0, |d| d.elapsed().as_secs_f64() * 1000.0);
+    let stats = q.build_run_stats(
+        prompt_ids.len(),
+        generated.len(),
         ttft_ms,
         decode_ms,
-        decode_tps,
-        active_bytes_per_token: active_bpt,
-        effective_bw_gb_s: effective_bw,
-        vram_used_bytes: total_vram.saturating_sub(free_vram),
-        vram_total_bytes: total_vram,
-        device_name: q.ctx.info.name.clone(),
-        sm_count: q.ctx.info.sm_count,
-        measured_d2d_gb_s: q.measured_d2d_gb_s,
-        theoretical_bw_gb_s: q.ctx.info.theoretical_bw_gb_s(),
-        mean_accept_len: 1.0,
-        decode_rounds: acc_rounds.max(1),
-        true_round_ms: if acc_rounds > 0 {
-            decode_ms / (acc_rounds as f64)
-        } else {
-            0.0
-        },
-        profile: None,
-    };
+        acc_rounds,
+        generated.len().saturating_sub(1),
+        0,
+        prof,
+        true,
+    );
     let events = guard
         .as_deref()
         .map(|g| g.events().to_vec())

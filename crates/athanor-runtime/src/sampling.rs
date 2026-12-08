@@ -92,6 +92,55 @@ impl Qwen4SamplingParams {
             || logit_bias.is_some_and(|(_, b)| b.is_finite() && b != 0.0)
             || !compute_dry_penalties(recent_tokens, self).is_empty()
     }
+
+    pub fn greedy_argmax_unaffected(
+        &self,
+        argmax_tok: u32,
+        recent_tokens: &[u32],
+        logit_bias: Option<(u32, f64)>,
+    ) -> bool {
+        if let Some((btok, bias_val)) = logit_bias {
+            if !bias_val.is_finite() {
+                return false;
+            }
+            if bias_val > 0.0 && btok != argmax_tok {
+                return false;
+            }
+            if bias_val < 0.0 && btok == argmax_tok {
+                return false;
+            }
+        }
+        let argmax_recent = recent_tokens.contains(&argmax_tok);
+        let use_rep = self.repetition_penalty.is_finite()
+            && self.repetition_penalty > 0.0
+            && self.repetition_penalty != 1.0;
+        if use_rep {
+            if self.repetition_penalty < 1.0 && !recent_tokens.is_empty() {
+                return false;
+            }
+            if self.repetition_penalty > 1.0 && argmax_recent {
+                return false;
+            }
+        }
+        if !self.frequency_penalty.is_finite() || !self.presence_penalty.is_finite() {
+            return false;
+        }
+        if (self.frequency_penalty < 0.0 || self.presence_penalty < 0.0) && !recent_tokens.is_empty()
+        {
+            return false;
+        }
+        if (self.frequency_penalty > 0.0 || self.presence_penalty > 0.0) && argmax_recent {
+            return false;
+        }
+        if self.has_dry() {
+            for (t, p) in compute_dry_penalties(recent_tokens, self) {
+                if !p.is_finite() || p < 0.0 || (p > 0.0 && t == argmax_tok) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 }
 
 pub fn compute_dry_penalties(recent_tokens: &[u32], params: &SamplingParams) -> Vec<(u32, f64)> {
@@ -355,6 +404,56 @@ impl LogitAdjustments {
                 if !v.is_finite() {
                     return None;
                 }
+            }
+        }
+        if let Some((bias_tok, bias_val)) = self.logit_bias
+            && tok == bias_tok
+            && bias_val.is_finite()
+        {
+            v += bias_val;
+            if !v.is_finite() {
+                return None;
+            }
+        }
+        if v == 0.0 {
+            v = 0.0;
+        }
+        Some(v)
+    }
+
+    #[inline]
+    fn apply_unordered(&self, tok: u32, raw: f32) -> Option<f64> {
+        if !raw.is_finite() {
+            return None;
+        }
+        let mut v = raw as f64;
+        if !self.recent_counts.is_empty()
+            && let Ok(idx) = self.recent_counts.binary_search_by_key(&tok, |&(t, _)| t)
+        {
+            let count = self.recent_counts[idx].1;
+            if self.use_rep {
+                v = if v > 0.0 {
+                    v / self.rep_penalty
+                } else {
+                    v * self.rep_penalty
+                };
+                if !v.is_finite() {
+                    return None;
+                }
+            }
+            if self.freq_penalty != 0.0 || self.pres_penalty != 0.0 {
+                v -= self.freq_penalty * (count as f64) + self.pres_penalty;
+                if !v.is_finite() {
+                    return None;
+                }
+            }
+        }
+        if !self.dry_penalties.is_empty()
+            && let Ok(idx) = self.dry_penalties.binary_search_by_key(&tok, |&(t, _)| t)
+        {
+            v -= self.dry_penalties[idx].1;
+            if !v.is_finite() {
+                return None;
             }
         }
         if let Some((bias_tok, bias_val)) = self.logit_bias
@@ -1169,6 +1268,163 @@ pub fn sample_topk_candidates(
         }
     }
     last_nonzero
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopKAdjustedOutcome {
+    Picked(u32),
+    NeedFullLogits,
+}
+
+pub fn sample_topk_candidates_with_adjustments(
+    scores: &[f32],
+    ids: &[u32],
+    vocab_size: usize,
+    recent_tokens: &[u32],
+    params: &SamplingParams,
+    logit_bias: Option<(u32, f64)>,
+    rng: &mut SplitMix64,
+) -> TopKAdjustedOutcome {
+    let k_avail = scores.len().min(ids.len());
+    if k_avail == 0 || vocab_size == 0 {
+        return TopKAdjustedOutcome::NeedFullLogits;
+    }
+    let covers_all = k_avail >= vocab_size;
+    if !covers_all && params.top_k > k_avail {
+        return TopKAdjustedOutcome::NeedFullLogits;
+    }
+
+    let adj = LogitAdjustments::build(recent_tokens, vocab_size, params, logit_bias);
+    if !covers_all {
+        if let Some((btok, b)) = logit_bias
+            && (!b.is_finite() || (b > 0.0 && !ids[..k_avail].contains(&btok)))
+        {
+            return TopKAdjustedOutcome::NeedFullLogits;
+        }
+        if ((adj.use_rep && adj.rep_penalty < 1.0)
+            || adj.freq_penalty < 0.0
+            || adj.pres_penalty < 0.0)
+            && !adj.recent_counts.is_empty()
+        {
+            return TopKAdjustedOutcome::NeedFullLogits;
+        }
+        if adj
+            .dry_penalties
+            .iter()
+            .any(|&(_, p)| !p.is_finite() || p < 0.0)
+        {
+            return TopKAdjustedOutcome::NeedFullLogits;
+        }
+    }
+
+    let mut tail_floor = f64::INFINITY;
+    let mut valid: Vec<(u32, f64)> = Vec::with_capacity(k_avail);
+    for i in 0..k_avail {
+        let tok = ids[i];
+        let raw = scores[i];
+        if tok == u32::MAX || (tok as usize) >= vocab_size || !raw.is_finite() {
+            continue;
+        }
+        let raw_f64 = raw as f64;
+        if raw_f64 < tail_floor {
+            tail_floor = raw_f64;
+        }
+        if let Some(v) = adj.apply_unordered(tok, raw) {
+            valid.push((tok, v));
+        }
+    }
+    if valid.is_empty() {
+        return TopKAdjustedOutcome::NeedFullLogits;
+    }
+
+    let cmp_desc = |(a_tok, a_val): &(u32, f64), (b_tok, b_val): &(u32, f64)| -> Ordering {
+        b_val
+            .partial_cmp(a_val)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| a_tok.cmp(b_tok))
+    };
+
+    valid.sort_unstable_by(cmp_desc);
+    if !covers_all && valid[0].1 < tail_floor {
+        return TopKAdjustedOutcome::NeedFullLogits;
+    }
+
+    if !params.temperature.is_finite() || params.temperature <= 0.0 || params.top_k == 1 {
+        return TopKAdjustedOutcome::Picked(valid[0].0);
+    }
+
+    let inv_temp = 1.0_f64 / (params.temperature as f64);
+    for (_, val) in &mut valid {
+        let scaled = *val * inv_temp;
+        *val = if scaled == 0.0 { 0.0 } else { scaled };
+    }
+    valid.retain(|(_, s)| s.is_finite());
+    if valid.is_empty() {
+        return TopKAdjustedOutcome::NeedFullLogits;
+    }
+    valid.sort_unstable_by(cmp_desc);
+
+    if params.top_k > 0 && params.top_k < valid.len() {
+        valid.truncate(params.top_k);
+    }
+
+    if params.min_p.is_finite() && params.min_p > 0.0 {
+        let cutoff = valid[0].1 + (params.min_p as f64).ln();
+        let keep = valid.iter().take_while(|&&(_, s)| s >= cutoff).count().max(1);
+        valid.truncate(keep);
+    }
+
+    let top_p = if params.top_p.is_finite() {
+        params.top_p as f64
+    } else {
+        1.0
+    };
+    if top_p <= 0.0 {
+        return TopKAdjustedOutcome::Picked(valid[0].0);
+    }
+
+    let max_s = valid[0].1;
+    let mut sum_exp = 0.0_f64;
+    for (_, s) in &mut valid {
+        let e = (*s - max_s).exp();
+        *s = e;
+        sum_exp += e;
+    }
+    if sum_exp <= 0.0 || !sum_exp.is_finite() {
+        return TopKAdjustedOutcome::Picked(valid[0].0);
+    }
+
+    if top_p < 1.0 {
+        let inv_sum = 1.0 / sum_exp;
+        let mut cum = 0.0_f64;
+        let mut keep_len = 0usize;
+        for &(_, e) in &valid {
+            keep_len += 1;
+            cum += e * inv_sum;
+            if cum >= top_p {
+                break;
+            }
+        }
+        valid.truncate(keep_len);
+        sum_exp = valid.iter().map(|&(_, e)| e).sum();
+        if sum_exp <= 0.0 || !sum_exp.is_finite() {
+            return TopKAdjustedOutcome::Picked(valid[0].0);
+        }
+    }
+
+    let target = rng.next_f64_unit() * sum_exp;
+    let mut cdf = 0.0_f64;
+    let mut last_nonzero = valid[0].0;
+    for &(tok, p) in &valid {
+        if p > 0.0 {
+            last_nonzero = tok;
+            cdf += p;
+            if cdf > target {
+                return TopKAdjustedOutcome::Picked(tok);
+            }
+        }
+    }
+    TopKAdjustedOutcome::Picked(last_nonzero)
 }
 
 #[cfg(test)]
@@ -2398,5 +2654,269 @@ mod tests {
         assert_eq!(pens.len(), 1);
         assert_eq!(pens[0].0, 12);
         assert!((pens[0].1 - (0.8_f32 as f64)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn oracle_greedy_argmax_unaffected_matches_full_logits() {
+        let mut rng = SplitMix64(0x6AED_4001_9988_7766);
+        for case in 0..450u32 {
+            let vocab = 16 + ((rng.next_u64() as usize) % 113);
+            let logits: Vec<f32> = (0..vocab)
+                .map(|_| {
+                    let u = rng.next_f64_unit() as f32;
+                    u * 12.0 - 6.0
+                })
+                .collect();
+            let mut r_raw = SplitMix64(1);
+            let argmax_tok =
+                sample_logits(&logits, None, None, &[], &SamplingParams::default(), &mut r_raw)
+                    .unwrap();
+
+            let hist_len = (rng.next_u64() as usize) % 36;
+            let mut history: Vec<u32> = (0..hist_len)
+                .map(|_| (rng.next_u64() as usize % vocab) as u32)
+                .collect();
+            if case % 5 == 0 && hist_len >= 4 {
+                let pat = [1u32, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2];
+                history.extend_from_slice(&pat);
+            }
+
+            let rep = [0.75_f32, 1.0, 1.35][(rng.next_u64() as usize) % 3];
+            let freq = [-0.2_f32, 0.0, 0.25][(rng.next_u64() as usize) % 3];
+            let pres = [-0.2_f32, 0.0, 0.4][(rng.next_u64() as usize) % 3];
+            let mut params = match case % 3 {
+                0 => SamplingParams::default(),
+                1 => SamplingParams::interactive_default(),
+                _ => SamplingParams {
+                    dry_multiplier: 0.8,
+                    dry_allowed_length: 2,
+                    ..Default::default()
+                },
+            };
+            params.repetition_penalty = rep;
+            params.frequency_penalty = freq;
+            params.presence_penalty = pres;
+
+            let other = (argmax_tok + 1) % (vocab as u32);
+            let bias = match case % 5 {
+                0 => None,
+                1 => Some((other, 3.0)),
+                2 => Some((other, -3.0)),
+                3 => Some((argmax_tok, 2.0)),
+                _ => Some((argmax_tok, -2.0)),
+            };
+
+            if params.greedy_argmax_unaffected(argmax_tok, &history, bias) {
+                let mut r_full = SplitMix64(1);
+                let full_pick = sample_logits_with_bias(
+                    &logits,
+                    None,
+                    None,
+                    &history,
+                    &params,
+                    bias,
+                    &mut r_full,
+                )
+                .unwrap();
+                assert_eq!(
+                    argmax_tok, full_pick,
+                    "case {case}: greedy_argmax_unaffected certified true but full_logits picked {full_pick}"
+                );
+            }
+        }
+
+        // Targeted contract cases for true vs false certification.
+        let mut dry_p = SamplingParams::interactive_default();
+        dry_p.repetition_penalty = 1.25;
+        dry_p.frequency_penalty = 0.2;
+        dry_p.presence_penalty = 0.3;
+        let dry_hist = [5u32, 6, 7, 20, 5, 6, 7, 21, 5, 6, 7, 22, 5, 6];
+        assert!(dry_p.greedy_argmax_unaffected(1, &dry_hist, None));
+        assert!(dry_p.greedy_argmax_unaffected(1, &dry_hist, Some((1, 1.5))));
+        assert!(dry_p.greedy_argmax_unaffected(1, &dry_hist, Some((2, -1.5))));
+        assert!(!dry_p.greedy_argmax_unaffected(1, &dry_hist, Some((2, 1.5))));
+        assert!(!dry_p.greedy_argmax_unaffected(1, &dry_hist, Some((1, -1.5))));
+        assert!(!dry_p.greedy_argmax_unaffected(1, &dry_hist, Some((1, f64::NAN))));
+        assert!(!dry_p.greedy_argmax_unaffected(5, &dry_hist, None));
+        assert!(!dry_p.greedy_argmax_unaffected(7, &dry_hist, None));
+
+        let mut rev_rep = SamplingParams::default();
+        rev_rep.repetition_penalty = 0.8;
+        assert!(!rev_rep.greedy_argmax_unaffected(1, &[2, 3], None));
+        let mut neg_freq = SamplingParams::default();
+        neg_freq.frequency_penalty = -0.1;
+        assert!(!neg_freq.greedy_argmax_unaffected(1, &[2, 3], None));
+    }
+
+    #[test]
+    fn oracle_sample_topk_candidates_with_adjustments_matches_full_logits() {
+        let mut rng = SplitMix64(0x709A_C0DE_1234_5678);
+
+        let extract_topk = |logits: &[f32], k: usize| -> (Vec<f32>, Vec<u32>) {
+            let mut pairs: Vec<(u32, f32)> = logits
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, v)| (i as u32, v))
+                .collect();
+            pairs.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            pairs.truncate(k);
+            (
+                pairs.iter().map(|p| p.1).collect(),
+                pairs.iter().map(|p| p.0).collect(),
+            )
+        };
+
+        // (a) Full coverage (vocab <= 128): DRY-C + penalties + bias + sampling parity across 32 seeds.
+        let vocab_a = 96usize;
+        let logits_a: Vec<f32> = (0..vocab_a)
+            .map(|i| ((rng.next_f64_unit() * 8.0) - 4.0) as f32 + if i == 11 { 3.5 } else { 0.0 })
+            .collect();
+        let (scores_a, ids_a) = extract_topk(&logits_a, vocab_a);
+        let hist_a = [11u32, 12, 13, 40, 11, 12, 13, 41, 11, 12, 13, 42, 11, 12];
+        let mut params_a = SamplingParams::interactive_default();
+        params_a.temperature = 0.6;
+        params_a.top_p = 0.9;
+        params_a.min_p = 0.05;
+        params_a.repetition_penalty = 1.15;
+        params_a.frequency_penalty = 0.1;
+        params_a.presence_penalty = 0.2;
+        let bias_a = Some((13u32, -0.5));
+        for seed in 1..=32u64 {
+            let mut r0 = SplitMix64(seed);
+            let mut r1 = SplitMix64(seed);
+            let out = sample_topk_candidates_with_adjustments(
+                &scores_a,
+                &ids_a,
+                vocab_a,
+                &hist_a,
+                &params_a,
+                bias_a,
+                &mut r0,
+            );
+            let full = sample_logits_with_bias(
+                &logits_a,
+                None,
+                None,
+                &hist_a,
+                &params_a,
+                bias_a,
+                &mut r1,
+            )
+            .unwrap();
+            assert_eq!(out, TopKAdjustedOutcome::Picked(full));
+            assert_eq!(r0.next_u64(), r1.next_u64());
+        }
+
+        // (b) vocab = 1024, k = 128 greedy: Picked parity + NeedFullLogits when omitted token can win.
+        let vocab_b = 1024usize;
+        let k_b = 128usize;
+        let logits_b: Vec<f32> = (0..vocab_b)
+            .map(|i| {
+                let tier = 5.0 - (i as f32) * 0.02;
+                let jitter = (rng.next_f64_unit() * 0.2) as f32;
+                tier + jitter
+            })
+            .collect();
+        let (scores_b, ids_b) = extract_topk(&logits_b, k_b);
+        let mut params_b = SamplingParams::interactive_default();
+        params_b.temperature = 0.0;
+        params_b.repetition_penalty = 1.25;
+        params_b.presence_penalty = 0.4;
+        let hist_b = [
+            ids_b[0], ids_b[1], ids_b[2], 900, ids_b[0], ids_b[1], ids_b[2], 901, ids_b[0],
+            ids_b[1], ids_b[2], 902, ids_b[0], ids_b[1],
+        ];
+        let mut r0 = SplitMix64(7);
+        let mut r1 = SplitMix64(7);
+        let greedy_out = sample_topk_candidates_with_adjustments(
+            &scores_b,
+            &ids_b,
+            vocab_b,
+            &hist_b,
+            &params_b,
+            Some((ids_b[0], -0.2)),
+            &mut r0,
+        );
+        let greedy_full = sample_logits_with_bias(
+            &logits_b,
+            None,
+            None,
+            &hist_b,
+            &params_b,
+            Some((ids_b[0], -0.2)),
+            &mut r1,
+        )
+        .unwrap();
+        assert_eq!(greedy_out, TopKAdjustedOutcome::Picked(greedy_full));
+
+        let omitted_tok = (0..vocab_b as u32)
+            .find(|t| !ids_b.contains(t))
+            .expect("omitted vocab token");
+        assert_eq!(
+            sample_topk_candidates_with_adjustments(
+                &scores_b,
+                &ids_b,
+                vocab_b,
+                &hist_b,
+                &params_b,
+                Some((omitted_tok, 5.0)),
+                &mut r0,
+            ),
+            TopKAdjustedOutcome::NeedFullLogits
+        );
+
+        let all_penalized: Vec<u32> = ids_b.clone();
+        let mut heavy_p = SamplingParams::default();
+        heavy_p.repetition_penalty = 2.0;
+        heavy_p.presence_penalty = 50.0;
+        assert_eq!(
+            sample_topk_candidates_with_adjustments(
+                &scores_b,
+                &ids_b,
+                vocab_b,
+                &all_penalized,
+                &heavy_p,
+                None,
+                &mut r0,
+            ),
+            TopKAdjustedOutcome::NeedFullLogits
+        );
+
+        // (c) vocab = 1024, k = 128 sampled with top_k = 32 and min_p = 0.05.
+        let mut params_c = SamplingParams::default();
+        params_c.temperature = 0.6;
+        params_c.top_k = 32;
+        params_c.min_p = 0.05;
+        params_c.top_p = 0.95;
+        for seed in 1..=32u64 {
+            let mut rc0 = SplitMix64(seed);
+            let mut rc1 = SplitMix64(seed);
+            let out_c = sample_topk_candidates_with_adjustments(
+                &scores_b,
+                &ids_b,
+                vocab_b,
+                &[],
+                &params_c,
+                None,
+                &mut rc0,
+            );
+            let full_c = sample_logits_with_bias(
+                &logits_b,
+                None,
+                None,
+                &[],
+                &params_c,
+                None,
+                &mut rc1,
+            )
+            .unwrap();
+            assert_eq!(out_c, TopKAdjustedOutcome::Picked(full_c));
+            assert_eq!(rc0.next_u64(), rc1.next_u64());
+        }
     }
 }

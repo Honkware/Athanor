@@ -28,6 +28,8 @@ pub const QWEN4_HC_STREAMS: usize = 4;
 pub const QWEN4_DEFAULT_HOT_VOCAB: usize = 4096;
 pub const QWEN4_DEFAULT_CONES: usize = 512;
 pub const QWEN4_QSA_SPLITS: usize = 16;
+pub const QWEN4_GPU_TOPK: usize = 128;
+pub const QWEN4_MAX_TOPK_PARTS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DenseQuantMode {
@@ -318,11 +320,13 @@ pub struct Qwen4Engine {
     pub measured_d2d_gb_s: f64,
     pub seq_pos: usize,
     pub graphed_t1: Option<CapturedRoundGraph>,
+    pub graphed_t1_topk: Option<CapturedRoundGraph>,
     pub graphed_spec: HashMap<usize, CapturedRoundGraph>,
     pub logits_dev: Option<CudaBuffer>,
     pub logits_nvfp4_scale: Option<f32>,
     pub last_prefix_tokens: Vec<u32>,
     pub last_prefix_pred: Option<u32>,
+    pub scb_next_tok_cached: Option<u32>,
     pub ctx: Arc<CudaDriverContext>,
 }
 
@@ -365,11 +369,13 @@ impl Qwen4Engine {
             measured_d2d_gb_s,
             seq_pos: 0,
             graphed_t1: None,
+            graphed_t1_topk: None,
             graphed_spec: HashMap::new(),
             logits_dev: None,
             logits_nvfp4_scale: None,
             last_prefix_tokens: Vec::new(),
             last_prefix_pred: None,
+            scb_next_tok_cached: None,
             ctx,
         })
     }
@@ -398,6 +404,7 @@ impl Qwen4Engine {
         self.seq_pos = 0;
         self.last_prefix_tokens.clear();
         self.last_prefix_pred = None;
+        self.scb_next_tok_cached = None;
         self.arbiter = BayesianVoiArbiter::default();
         self.state.reset(&self.ctx, &self.stream, &self.dims)?;
         if let Some(df) = &mut self.dflash {
@@ -416,6 +423,7 @@ impl Qwen4Engine {
         spec_mode: SpecMode,
     ) -> Result<(), RuntimeError> {
         self.graphed_t1 = None;
+        self.graphed_t1_topk = None;
         self.graphed_spec.clear();
         let gdn_changed = self.opts.gdn_state != gdn_state;
         self.opts.use_graphs = use_graphs;
