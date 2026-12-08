@@ -2761,7 +2761,7 @@ impl UnifiedEngine {
     }
 }
 
-fn decode_guard_piece<'a>(
+pub(crate) fn decode_guard_piece<'a>(
     tok: u32,
     tokenizer: Option<&'a Tokenizer>,
     tail: &mut [u8; 8],

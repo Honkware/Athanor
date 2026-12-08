@@ -3,6 +3,7 @@ pub mod backend;
 pub mod engine;
 pub mod hybrid_state;
 pub mod loop_guard;
+pub mod metal;
 pub mod moe_residency;
 pub mod overlap;
 pub mod prefix_cache;
@@ -18,6 +19,7 @@ pub use loop_guard::{
     GuardAction, LoopEvent, LoopGuard, LoopGuardConfig, ThinkingTags, detect_thinking_tags,
     prompt_opens_thinking,
 };
+pub use metal::UnifiedMetalEngine;
 pub use prefix_cache::{PrefixMatch, PrefixSnapshotStore};
 pub use qwen4::{
     DenseQuantMode, GdnStateMode, KvCacheMode, LmHeadMode, Qwen4Engine, Qwen4Options, Qwen4Profile,

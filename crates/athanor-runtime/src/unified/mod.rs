@@ -65,7 +65,7 @@ impl Default for UnifiedOptions {
     }
 }
 
-fn estimate_model_param_count(cfg: &ModelConfig) -> u64 {
+pub(crate) fn estimate_model_param_count(cfg: &ModelConfig) -> u64 {
     let vocab = cfg.vocab_size as u64;
     let hidden = cfg.hidden_size as u64;
     let mut params = vocab * hidden;
@@ -96,7 +96,7 @@ fn estimate_model_param_count(cfg: &ModelConfig) -> u64 {
     params
 }
 
-fn estimate_kv_cache_bytes(cfg: &ModelConfig, seq_tokens: usize) -> u64 {
+pub(crate) fn estimate_kv_cache_bytes(cfg: &ModelConfig, seq_tokens: usize) -> u64 {
     let mut per_tok_bytes = 0u64;
     for l in 0..cfg.num_layers as usize {
         let spec = cfg.layer_attn_spec(l);

@@ -636,7 +636,7 @@ impl EngineSlot for LiveModelLoader {
                 LoadedModel::synthetic_tiny_with_backend(*arch, hw, self.backend)
             }
             (_, Some(path))
-                if self.backend != BackendPreference::Cpu
+                if !matches!(self.backend, BackendPreference::Cpu | BackendPreference::Metal)
                     && crate::qwen4_cli::is_qwen4_model_dir(path)
                     && (self.backend == BackendPreference::Cuda
                         || (hw.cards.iter().any(|c| c.total_vram_bytes > 0)

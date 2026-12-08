@@ -12,7 +12,7 @@ use athanor_quant::checkpoint::{
     DEFAULT_GGUF_ALIGNMENT, GGUF_MAGIC, GgmlType, GgufArchive, SafetensorsArchive, TensorSource,
     write_gguf_file_with_arrays, write_safetensors_file,
 };
-use athanor_quant::probe_cuda_device;
+use athanor_quant::{probe_cuda_device, probe_metal_device};
 use athanor_quant::tokenizer::Tokenizer;
 use athanor_sched::radix::{
     KV_PAGE_TOKENS, PhysicalPagePool, PrefixToken, RadixState, RetainedPayload,
@@ -52,6 +52,8 @@ pub enum RuntimeError {
     MissingTensor(String),
     #[error("cuda backend unavailable: {0}")]
     CudaUnavailable(String),
+    #[error("metal backend unavailable: {0}")]
+    MetalUnavailable(String),
     #[error("causal hazard detected: {0}")]
     CausalHazard(String),
     #[error("sequence state error: {0}")]
@@ -83,6 +85,7 @@ enum ExecutionBackend {
     Cpu(CpuReferenceBackend),
     Qwen4(Box<crate::qwen4::Qwen4Engine>),
     Ptx(Box<crate::unified::UnifiedEngine>),
+    Metal(Box<crate::metal::UnifiedMetalEngine>),
 }
 
 pub struct LoadedModel {
@@ -164,9 +167,26 @@ impl LoadedModel {
                 "no CUDA device available for PTX backend".into(),
             ));
         }
+        if pref == BackendPreference::Metal
+            && usize::try_from(unified_opts.device_ordinal)
+                .ok()
+                .and_then(probe_metal_device)
+                .is_none()
+        {
+            return Err(RuntimeError::MetalUnavailable(
+                "no Metal device available for MSL backend".into(),
+            ));
+        }
+        if pref == BackendPreference::Metal
+            && (cfg.gdn_layer_count() > 0 || cfg.is_qwen4_moe())
+        {
+            return Err(RuntimeError::MetalUnavailable(
+                "Metal backend Stage 1 does not yet support Qwen4/GDN architectures (planned for Stage 2)".into(),
+            ));
+        }
 
         let want_ptx = match pref {
-            BackendPreference::Cpu => false,
+            BackendPreference::Cpu | BackendPreference::Metal => false,
             BackendPreference::Cuda => true,
             BackendPreference::Auto => {
                 hw.cards.iter().any(|c| c.total_vram_bytes > 0)
@@ -190,6 +210,42 @@ impl LoadedModel {
                 vram_plan,
                 decode_plan,
                 backend: ExecutionBackend::Ptx(Box::new(engine)),
+                radix_pool,
+                radix,
+                trace: TraceRecorder::new(),
+                gguf_chat_template: None,
+            });
+        }
+
+        let want_metal = match pref {
+            BackendPreference::Cpu | BackendPreference::Cuda => false,
+            BackendPreference::Metal => true,
+            BackendPreference::Auto => {
+                hw.cards.iter().any(|c| c.total_vram_bytes > 0)
+                    && usize::try_from(unified_opts.device_ordinal)
+                        .ok()
+                        .and_then(probe_metal_device)
+                        .is_some()
+            }
+        } && cfg.gdn_layer_count() == 0
+            && !cfg.is_qwen4_moe();
+
+        if want_metal {
+            let mut opts = unified_opts;
+            opts.max_slots = requested_slots;
+            let engine =
+                crate::metal::UnifiedMetalEngine::open_from_source(source, cfg.clone(), opts)?;
+            let decode_plan =
+                build_decode_plan(&cfg, 1, requested_slots as u32, pages_per_slot as u32);
+            let total_pages = (pages_per_slot * requested_slots).max(16);
+            let radix_pool = PhysicalPagePool::new(total_pages);
+            let radix = RadixState::new((total_pages * 2).max(16), false)?;
+            return Ok(Self {
+                config: cfg,
+                tokenizer: tok,
+                vram_plan,
+                decode_plan,
+                backend: ExecutionBackend::Metal(Box::new(engine)),
                 radix_pool,
                 radix,
                 trace: TraceRecorder::new(),
@@ -336,8 +392,27 @@ impl LoadedModel {
             path.parent().unwrap_or_else(|| Path::new("."))
         };
         if pref != BackendPreference::Cpu && base_dir.join("config.json").is_file() {
+            if pref == BackendPreference::Metal {
+                if usize::try_from(unified_opts.device_ordinal)
+                    .ok()
+                    .and_then(probe_metal_device)
+                    .is_none()
+                {
+                    return Err(RuntimeError::MetalUnavailable(
+                        "no Metal device available for MSL backend".into(),
+                    ));
+                }
+                if let Ok(cfg) = load_config_from_dir(base_dir)
+                    && (cfg.is_qwen4_moe() || cfg.gdn_layer_count() > 0)
+                {
+                    return Err(RuntimeError::MetalUnavailable(
+                        "Metal backend Stage 1 does not yet support Qwen4/GDN architectures (planned for Stage 2)"
+                            .into(),
+                    ));
+                }
+            }
             let want_cuda = match pref {
-                BackendPreference::Cpu => false,
+                BackendPreference::Cpu | BackendPreference::Metal => false,
                 BackendPreference::Cuda => true,
                 BackendPreference::Auto => {
                     hw.cards.iter().any(|c| c.total_vram_bytes > 0)
@@ -407,10 +482,15 @@ impl LoadedModel {
         matches!(self.backend, ExecutionBackend::Ptx(_))
     }
 
+    pub fn is_metal(&self) -> bool {
+        matches!(self.backend, ExecutionBackend::Metal(_))
+    }
+
     pub fn max_slots(&self) -> usize {
         match &self.backend {
             ExecutionBackend::Qwen4(_) => 1,
             ExecutionBackend::Ptx(eng) => eng.max_slots(),
+            ExecutionBackend::Metal(eng) => eng.max_slots(),
             ExecutionBackend::Cpu(_) => self.vram_plan.max_concurrent_slots.clamp(1, 32) as usize,
         }
     }
@@ -418,7 +498,7 @@ impl LoadedModel {
     pub fn supports_gpu_stream(&self) -> bool {
         matches!(
             self.backend,
-            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_)
+            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) | ExecutionBackend::Metal(_)
         )
     }
 
@@ -455,6 +535,16 @@ impl LoadedModel {
                 )?))
             }
             ExecutionBackend::Ptx(eng) => Ok(Some(eng.generate_stream(
+                slot as usize,
+                prompt_ids,
+                max_new_tokens,
+                stop_on_eos,
+                sampling,
+                automaton,
+                cancel,
+                on_token,
+            )?)),
+            ExecutionBackend::Metal(eng) => Ok(Some(eng.generate_stream(
                 slot as usize,
                 prompt_ids,
                 max_new_tokens,
@@ -551,6 +641,33 @@ impl LoadedModel {
                     },
                 )))
             }
+            ExecutionBackend::Metal(eng) => {
+                let (toks, stats, repetition_stopped) = eng.generate_stream_with_guard(
+                    slot as usize,
+                    prompt_ids,
+                    max_new_tokens,
+                    stop_on_eos,
+                    sampling,
+                    automaton,
+                    defer_schema_until_answer,
+                    guard.as_deref_mut(),
+                    Some(&self.tokenizer),
+                    cancel,
+                    on_token,
+                )?;
+                let events = guard
+                    .as_deref()
+                    .map(|g| g.events().to_vec())
+                    .unwrap_or_default();
+                Ok(Some((
+                    toks,
+                    stats,
+                    StreamGuardReport {
+                        events,
+                        repetition_stopped,
+                    },
+                )))
+            }
             ExecutionBackend::Cpu(_) => Ok(None),
         }
     }
@@ -586,6 +703,7 @@ impl LoadedModel {
             ExecutionBackend::Cpu(cpu) => cpu.backend_name(),
             ExecutionBackend::Qwen4(_) => "cuda-qwen4",
             ExecutionBackend::Ptx(_) => "cuda-ptx",
+            ExecutionBackend::Metal(_) => "metal-msl",
         }
     }
 
@@ -594,6 +712,7 @@ impl LoadedModel {
             ExecutionBackend::Cpu(_) => "f32",
             ExecutionBackend::Qwen4(_) => "nvfp4",
             ExecutionBackend::Ptx(eng) => eng.quant_mode(),
+            ExecutionBackend::Metal(eng) => eng.quant_mode(),
         }
     }
 
@@ -607,14 +726,18 @@ impl LoadedModel {
     pub fn cpu_backend(&self) -> Option<&CpuReferenceBackend> {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => Some(cpu),
-            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) => None,
+            ExecutionBackend::Qwen4(_)
+            | ExecutionBackend::Ptx(_)
+            | ExecutionBackend::Metal(_) => None,
         }
     }
 
     pub fn cpu_backend_mut(&mut self) -> Option<&mut CpuReferenceBackend> {
         match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => Some(cpu),
-            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) => None,
+            ExecutionBackend::Qwen4(_)
+            | ExecutionBackend::Ptx(_)
+            | ExecutionBackend::Metal(_) => None,
         }
     }
 
@@ -636,6 +759,7 @@ impl LoadedModel {
                 Ok(q.seq_pos)
             }
             ExecutionBackend::Ptx(eng) => eng.slot_seq_len(slot as usize),
+            ExecutionBackend::Metal(eng) => eng.slot_seq_len(slot as usize),
         }
     }
 
@@ -651,6 +775,7 @@ impl LoadedModel {
                 q.reset()
             }
             ExecutionBackend::Ptx(eng) => eng.reset_slot(slot as usize),
+            ExecutionBackend::Metal(eng) => eng.reset_slot(slot as usize),
         }
     }
 
@@ -658,6 +783,7 @@ impl LoadedModel {
         match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.rewind_slot(slot as usize, new_len),
             ExecutionBackend::Ptx(eng) => eng.rewind_slot(slot as usize, new_len),
+            ExecutionBackend::Metal(eng) => eng.rewind_slot(slot as usize, new_len),
             ExecutionBackend::Qwen4(_) => Err(RuntimeError::StateError(
                 "cannot rewind slot on Qwen4 hybrid GatedDeltaNet backend".into(),
             )),
@@ -674,6 +800,7 @@ impl LoadedModel {
         }
         match &mut self.backend {
             ExecutionBackend::Ptx(eng) => eng.verify_tokens_with_logits(slot as usize, tokens),
+            ExecutionBackend::Metal(eng) => eng.verify_tokens_with_logits(slot as usize, tokens),
             ExecutionBackend::Cpu(_) => {
                 let mut out = Vec::with_capacity(tokens.len());
                 for &tok in tokens {
@@ -708,6 +835,7 @@ impl LoadedModel {
         }
         match &mut self.backend {
             ExecutionBackend::Ptx(eng) => eng.verify_tokens_greedy(slot as usize, tokens),
+            ExecutionBackend::Metal(eng) => eng.verify_tokens_greedy(slot as usize, tokens),
             ExecutionBackend::Cpu(_) => {
                 let mut out = Vec::with_capacity(tokens.len());
                 for &tok in tokens {
@@ -746,7 +874,9 @@ impl LoadedModel {
     pub fn hidden_states(&self, tokens: &[u32]) -> Result<Vec<f32>, RuntimeError> {
         match &self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.hidden_states(tokens),
-            ExecutionBackend::Qwen4(_) | ExecutionBackend::Ptx(_) => {
+            ExecutionBackend::Qwen4(_)
+            | ExecutionBackend::Ptx(_)
+            | ExecutionBackend::Metal(_) => {
                 let _ = tokens;
                 Err(RuntimeError::InvalidArgument(
                     "hidden_states extraction is not supported on GPU backends".into(),
@@ -759,6 +889,7 @@ impl LoadedModel {
         match &mut self.backend {
             ExecutionBackend::Cpu(cpu) => cpu.hidden_states(tokens),
             ExecutionBackend::Ptx(eng) => eng.hidden_states(tokens),
+            ExecutionBackend::Metal(eng) => eng.hidden_states(tokens),
             ExecutionBackend::Qwen4(_) => {
                 let _ = tokens;
                 Err(RuntimeError::InvalidArgument(
@@ -847,6 +978,12 @@ impl LoadedModel {
                 total_compute = t0.elapsed().as_nanos() as u64;
                 (next_tok, logits)
             }
+            ExecutionBackend::Metal(eng) => {
+                let t0 = Instant::now();
+                let (next_tok, logits) = eng.prefill_with_logits(slot as usize, tokens)?;
+                total_compute = t0.elapsed().as_nanos() as u64;
+                (next_tok, logits)
+            }
         };
 
         self.register_prefill_prefix(slot, tokens);
@@ -912,6 +1049,12 @@ impl LoadedModel {
                 next_tok
             }
             ExecutionBackend::Ptx(eng) => {
+                let t0 = Instant::now();
+                let next_tok = eng.prefill_greedy(slot as usize, tokens)?;
+                total_compute = t0.elapsed().as_nanos() as u64;
+                next_tok
+            }
+            ExecutionBackend::Metal(eng) => {
                 let t0 = Instant::now();
                 let next_tok = eng.prefill_greedy(slot as usize, tokens)?;
                 total_compute = t0.elapsed().as_nanos() as u64;
@@ -997,6 +1140,19 @@ impl LoadedModel {
                     },
                 ))
             }
+            ExecutionBackend::Metal(eng) => {
+                let t0 = Instant::now();
+                let next_tok = eng.decode_step_into(slot as usize, token, out_logits)?;
+                let compute_ns = t0.elapsed().as_nanos() as u64;
+                Ok((
+                    next_tok,
+                    StepTimingsNs {
+                        host_submit_ns: 0,
+                        compute_ns,
+                        gpu_compute_ns: None,
+                    },
+                ))
+            }
         }
     }
 
@@ -1053,6 +1209,19 @@ impl LoadedModel {
                 ))
             }
             ExecutionBackend::Ptx(eng) => {
+                let t0 = Instant::now();
+                let next_tok = eng.decode_step_greedy(slot as usize, token)?;
+                let compute_ns = t0.elapsed().as_nanos() as u64;
+                Ok((
+                    next_tok,
+                    StepTimingsNs {
+                        host_submit_ns: 0,
+                        compute_ns,
+                        gpu_compute_ns: None,
+                    },
+                ))
+            }
+            ExecutionBackend::Metal(eng) => {
                 let t0 = Instant::now();
                 let next_tok = eng.decode_step_greedy(slot as usize, token)?;
                 let compute_ns = t0.elapsed().as_nanos() as u64;
@@ -2495,6 +2664,99 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir); // ignore: best-effort temp test directory cleanup
+    }
+
+    #[test]
+    fn open_path_routes_metal_strictly_by_preference_and_device() {
+        let dense_dir = unique_tmp_dir("metal_route_dense");
+        let dense_cfg = r#"{
+            "model_type": "qwen3",
+            "hidden_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+            "intermediate_size": 256,
+            "vocab_size": 256,
+            "rms_norm_eps": 1e-6
+        }"#;
+        fs::write(dense_dir.join("config.json"), dense_cfg).unwrap();
+
+        let hw_cpu = SyntheticHardwareProbe::with_single_card(0, 8, (0, 0))
+            .probe()
+            .unwrap();
+
+        let err_metal =
+            match LoadedModel::open_path_with_backend(&dense_dir, &hw_cpu, BackendPreference::Metal)
+            {
+                Err(e) => e,
+                Ok(_) => panic!("expected error opening incomplete dense model dir on Metal"),
+            };
+        if athanor_quant::probe_metal_device(0).is_none() {
+            assert!(
+                matches!(err_metal, RuntimeError::MetalUnavailable(_)),
+                "Metal preference without Metal device must return MetalUnavailable, got: {err_metal}"
+            );
+        } else {
+            assert!(
+                !matches!(err_metal, RuntimeError::CudaUnavailable(_)),
+                "Metal preference on Metal host must not report CudaUnavailable: {err_metal}"
+            );
+        }
+
+        let err_auto =
+            match LoadedModel::open_path_with_backend(&dense_dir, &hw_cpu, BackendPreference::Auto)
+            {
+                Err(e) => e,
+                Ok(_) => panic!("expected missing weights error on incomplete dense model dir"),
+            };
+        assert!(
+            !matches!(err_auto, RuntimeError::MetalUnavailable(_)),
+            "Auto preference must not return MetalUnavailable when weights are missing: {err_auto}"
+        );
+
+        let qwen4_dir = unique_tmp_dir("metal_route_qwen4");
+        let qwen4_cfg = r#"{
+            "model_type": "qwen4_moe",
+            "hidden_size": 2048,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "vocab_size": 512,
+            "rms_norm_eps": 1e-6,
+            "layer_types": ["linear_attention"],
+            "hc_count": 4,
+            "hc_lowrank": 32,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_compress_ratio": 4,
+            "indexer_budget": 2048,
+            "partial_rotary_factor": 0.25,
+            "linear_num_key_heads": 16,
+            "linear_num_value_heads": 32,
+            "linear_key_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 512
+        }"#;
+        fs::write(qwen4_dir.join("config.json"), qwen4_cfg).unwrap();
+
+        let err_qwen4_metal =
+            match LoadedModel::open_path_with_backend(&qwen4_dir, &hw_cpu, BackendPreference::Metal)
+            {
+                Err(e) => e,
+                Ok(_) => panic!("expected MetalUnavailable for Qwen4/GDN on Stage 1 Metal"),
+            };
+        assert!(
+            matches!(err_qwen4_metal, RuntimeError::MetalUnavailable(_)),
+            "Metal preference on qwen4_moe must return MetalUnavailable in Stage 1, got: {err_qwen4_metal}"
+        );
+
+        let _ = fs::remove_dir_all(&dense_dir); // ignore: best-effort temp test directory cleanup
+        let _ = fs::remove_dir_all(&qwen4_dir); // ignore: best-effort temp test directory cleanup
     }
 }
 

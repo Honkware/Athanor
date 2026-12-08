@@ -4,6 +4,7 @@ pub mod commands;
 pub mod config;
 pub mod draft_compat;
 pub mod lifecycle;
+pub mod metal_checks;
 pub mod metrics;
 pub mod ptx_checks;
 pub mod pull;

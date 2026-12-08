@@ -71,37 +71,113 @@ pub trait HardwareProbe: Send + Sync {
 /// Probes CPU, RAM, and DRM sysfs VRAM without linking libcuda.so.1 or libnvidia-ml.so.1.
 pub struct LinuxSysfsProbe;
 
+#[cfg(target_os = "macos")]
+fn probe_macos_host_hardware() -> (String, bool, bool, bool, u64, u64) {
+    use core::ffi::{CStr, c_char, c_void};
+
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *const c_void,
+            newlen: usize,
+        ) -> i32;
+    }
+
+    let mut memsize: u64 = 0;
+    let mut mem_len = std::mem::size_of::<u64>();
+    // SAFETY: `memsize` and `mem_len` point to valid initialized stack storage; name is NUL-terminated.
+    let rc_mem = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut memsize as *mut u64).cast(),
+            &mut mem_len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    let total_ram_bytes = if rc_mem == 0 { memsize } else { 0 };
+    // Conservative working-set availability headroom for unified memory systems.
+    let available_ram_bytes = total_ram_bytes.saturating_mul(3) / 4;
+
+    let mut brand_buf = [0u8; 256];
+    let mut brand_len = brand_buf.len() - 1;
+    // SAFETY: `brand_buf` has 255 writable bytes plus trailing NUL terminator guarantee.
+    let rc_brand = unsafe {
+        sysctlbyname(
+            c"machdep.cpu.brand_string".as_ptr(),
+            brand_buf.as_mut_ptr().cast(),
+            &mut brand_len,
+            std::ptr::null(),
+            0,
+        )
+    };
+    let cpu_brand = if rc_brand == 0 {
+        let end = brand_buf.iter().position(|&b| b == 0).unwrap_or(brand_len);
+        CStr::from_bytes_with_nul(&brand_buf[..=end.min(255)])
+            .map(|c| c.to_string_lossy().trim().to_string())
+            .unwrap_or_else(|_| String::from("Apple Silicon"))
+    } else {
+        String::from("Apple Silicon")
+    };
+
+    (
+        cpu_brand,
+        false,
+        false,
+        false,
+        total_ram_bytes,
+        available_ram_bytes,
+    )
+}
+
 impl HardwareProbe for LinuxSysfsProbe {
     fn probe(&self) -> Result<HostHardwareProfile, IrError> {
-        let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
-        let mut cpu_brand = String::from("unknown-cpu");
-        let mut avx2 = false;
-        let mut avx512f = false;
-        let mut fma = false;
-        for line in cpuinfo.lines() {
-            if let Some(val) = line.strip_prefix("model name")
-                && let Some((_, rest)) = val.split_once(':')
-            {
-                cpu_brand = rest.trim().to_string();
-            } else if let Some(val) = line.strip_prefix("flags")
-                && let Some((_, rest)) = val.split_once(':')
-            {
-                for flag in rest.split_whitespace() {
-                    match flag {
-                        "avx2" => avx2 = true,
-                        "avx512f" => avx512f = true,
-                        "fma" => fma = true,
-                        _ => {}
+        #[cfg(target_os = "macos")]
+        let (cpu_brand, avx2, avx512f, fma, total_ram_bytes, available_ram_bytes) =
+            probe_macos_host_hardware();
+
+        #[cfg(not(target_os = "macos"))]
+        let (cpu_brand, avx2, avx512f, fma, total_ram_bytes, available_ram_bytes) = {
+            let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+            let mut cpu_brand = String::from("unknown-cpu");
+            let mut avx2 = false;
+            let mut avx512f = false;
+            let mut fma = false;
+            for line in cpuinfo.lines() {
+                if let Some(val) = line.strip_prefix("model name")
+                    && let Some((_, rest)) = val.split_once(':')
+                {
+                    cpu_brand = rest.trim().to_string();
+                } else if let Some(val) = line.strip_prefix("flags")
+                    && let Some((_, rest)) = val.split_once(':')
+                {
+                    for flag in rest.split_whitespace() {
+                        match flag {
+                            "avx2" => avx2 = true,
+                            "avx512f" => avx512f = true,
+                            "fma" => fma = true,
+                            _ => {}
+                        }
                     }
                 }
             }
-        }
 
-        let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let total_ram_bytes = parse_meminfo_kb(&meminfo, "MemTotal:").unwrap_or(0) * 1024;
-        let available_ram_bytes = parse_meminfo_kb(&meminfo, "MemAvailable:")
-            .unwrap_or(total_ram_bytes / 1024)
-            * 1024;
+            let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+            let total_ram_bytes = parse_meminfo_kb(&meminfo, "MemTotal:").unwrap_or(0) * 1024;
+            let available_ram_bytes = parse_meminfo_kb(&meminfo, "MemAvailable:")
+                .unwrap_or(total_ram_bytes / 1024)
+                * 1024;
+            (
+                cpu_brand,
+                avx2,
+                avx512f,
+                fma,
+                total_ram_bytes,
+                available_ram_bytes,
+            )
+        };
 
         let mut cards = Vec::new();
         if let Ok(entries) = fs::read_dir("/sys/class/drm") {

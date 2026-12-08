@@ -3,6 +3,8 @@ pub mod checkpoint;
 pub mod cuda_driver;
 pub mod kv_codec;
 pub mod matmul;
+pub mod metal_driver;
+pub mod msl;
 pub mod ple;
 pub mod ptx;
 pub mod tokenizer;
@@ -30,6 +32,10 @@ pub use kv_codec::{
 pub use matmul::{
     Avx2Matmul, MatmulScratch, QuantizedMatmul, ScalarMatmul, default_matmul,
     dot_q4k_f32_with_scratch,
+};
+pub use metal_driver::{
+    MetalBuffer, MetalCommandBuffer, MetalComputeEncoder, MetalContext, MetalDeviceInfo,
+    MetalLibrary, MetalPipeline, MtlSize, metal_device_count, probe_metal_device,
 };
 pub use ple::{HostPleStore, NgramHistory, PLE_NGRAM_HEADS, PLE_SHARDS, PLE_TOKEN_BYTES, PleParams};
 pub use ptx::{PtxTarget, pack_bf16_mma_16x32};

@@ -8,6 +8,7 @@ use crate::draft_compat::{DrafterKind, validate_draft_compatibility};
 use crate::lifecycle::{
     ActiveModel, EngineSlot, LiveModelLoader, ModelTarget, block_on_async,
 };
+use crate::metal_checks::run_metal_checks;
 use crate::ptx_checks::run_ptx_checks;
 use crate::pull::{
     PullOptions, ResolveHfOptions, download_file, fetch_hf_metadata_only, hf_resolve_url,
@@ -33,7 +34,8 @@ use athanor_quant::kv_codec::{IsoQuantKvCodec, KvCodec};
 use athanor_quant::matmul::{MatmulScratch, QuantizedMatmul, ScalarMatmul, default_matmul};
 use athanor_quant::ptx::build_all_unified_modules;
 use athanor_quant::{
-    Avx2Matmul, GgufArchive, PtxTarget, cuda_device_count, probe_cuda_device,
+    Avx2Matmul, GgufArchive, PtxTarget, cuda_device_count, metal_device_count, probe_cuda_device,
+    probe_metal_device,
 };
 use athanor_runtime::sampling::{SamplingParams, sample_logits_with_bias};
 use athanor_runtime::{
@@ -97,6 +99,7 @@ pub enum CliBackend {
     Auto,
     Cpu,
     Cuda,
+    Metal,
 }
 
 impl CliBackend {
@@ -105,6 +108,7 @@ impl CliBackend {
             Self::Auto => BackendPreference::Auto,
             Self::Cpu => BackendPreference::Cpu,
             Self::Cuda => BackendPreference::Cuda,
+            Self::Metal => BackendPreference::Metal,
         }
     }
 }
@@ -138,6 +142,25 @@ pub fn probe_hardware(synthetic: bool) -> HostHardwareProfile {
         }
         if !hw.cards.is_empty() && hw.pcie_bandwidth_gbps <= 0.0 {
             hw.pcie_bandwidth_gbps = 24.0;
+        }
+    }
+    if hw.cards.is_empty() {
+        let count = metal_device_count();
+        for idx in 0..count {
+            if let Some(dev) = probe_metal_device(idx) {
+                let working_set = dev.recommended_max_working_set_bytes;
+                hw.cards.push(CardReading {
+                    index: idx,
+                    name: dev.name,
+                    total_vram_bytes: working_set,
+                    free_vram_bytes: working_set,
+                    compute_capability: None,
+                    card_class: CardClass::from_vram_bytes(working_set),
+                });
+            }
+        }
+        if !hw.cards.is_empty() && hw.pcie_bandwidth_gbps <= 0.0 {
+            hw.pcie_bandwidth_gbps = 400.0;
         }
     }
     hw
@@ -1209,6 +1232,8 @@ pub fn bench_cmd(
         _ => None,
     };
     if !use_synth
+        && matches!(backend, CliBackend::Auto | CliBackend::Cuda)
+        && (backend == CliBackend::Cuda || probe_cuda_device(0).is_some())
         && let Some(ref path) = resolved_path
         && is_qwen4_model_dir(path)
     {
@@ -1449,6 +1474,8 @@ pub fn parity_cmd(
     if !use_synth
         && !compare_cpu_gpu
         && reference_dir.is_none()
+        && matches!(backend, CliBackend::Auto | CliBackend::Cuda)
+        && (backend == CliBackend::Cuda || probe_cuda_device(0).is_some())
         && let Some(ref path) = resolved_path
         && is_qwen4_model_dir(path)
     {
@@ -1472,9 +1499,30 @@ pub fn parity_cmd(
     };
 
     if compare_cpu_gpu {
-        if probe_cuda_device(0).is_none() {
-            bail!("--compare-cpu-gpu requires an active CUDA GPU");
-        }
+        let gpu_backend = match backend {
+            CliBackend::Cuda => {
+                if probe_cuda_device(0).is_none() {
+                    bail!("--compare-cpu-gpu requires an active CUDA GPU");
+                }
+                CliBackend::Cuda
+            }
+            CliBackend::Metal => {
+                if probe_metal_device(0).is_none() {
+                    bail!("--compare-cpu-gpu requires an active Metal GPU");
+                }
+                CliBackend::Metal
+            }
+            CliBackend::Cpu => bail!("--compare-cpu-gpu cannot use --backend cpu"),
+            CliBackend::Auto => {
+                if probe_cuda_device(0).is_some() {
+                    CliBackend::Cuda
+                } else if probe_metal_device(0).is_some() {
+                    CliBackend::Metal
+                } else {
+                    bail!("--compare-cpu-gpu requires an active CUDA or Metal GPU");
+                }
+            }
+        };
         let mut cpu_model = load_model_for_cli_opts(
             spec.as_deref(),
             use_synth,
@@ -1488,7 +1536,7 @@ pub fn parity_cmd(
             spec.as_deref(),
             use_synth,
             &hw,
-            CliBackend::Cuda,
+            gpu_backend,
             &unified_opts,
             cli_opts.offline,
             cli_opts.refresh,
@@ -1680,8 +1728,10 @@ fn write_f32_le(path: &Path, vals: &[f32]) -> Result<()> {
 
 pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) -> Result<()> {
     let has_cuda_driver = athanor_quant::CudaDriverContext::open(0).is_ok();
+    let has_metal_driver = athanor_quant::MetalContext::open(0).is_ok();
     let mut manifest = vec![
         CellSpec { name: "ptx.static_oracle_all_targets".into(), required: true },
+        CellSpec { name: "msl.static_oracle".into(), required: true },
         CellSpec { name: "quant.q4k_r4_roundtrip".into(), required: true },
         CellSpec { name: "quant.iq4ks_r4_roundtrip".into(), required: true },
         CellSpec { name: "quant.nvfp4_matmul".into(), required: true },
@@ -1705,6 +1755,18 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
             "ptx.hypercone_exact_parity",
             "ptx.dflash2_block_parity",
             "ptx.transformer_parity",
+        ] {
+            manifest.push(CellSpec {
+                name: name.into(),
+                required: true,
+            });
+        }
+    }
+    if has_metal_driver {
+        for name in [
+            "metal.shader_compile_all",
+            "metal.linear_parity",
+            "metal.transformer_parity",
         ] {
             manifest.push(CellSpec {
                 name: name.into(),
@@ -1938,6 +2000,7 @@ pub fn kernel_check_cmd(fast: bool, only: Option<&str>, require_manifest: bool) 
     if has_cuda_driver {
         run_ptx_checks(&mut tracker, &matches_filter)?;
     }
+    run_metal_checks(&mut tracker, &matches_filter, has_metal_driver)?;
 
     let report = tracker.finish()?;
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2026,6 +2089,23 @@ pub fn doctor_cmd() -> Result<()> {
         }
     }
 
+    let mut metal_devices = Vec::new();
+    let metal_count = metal_device_count();
+    for idx in 0..metal_count {
+        if let Some(dev) = probe_metal_device(idx) {
+            metal_devices.push(json!({
+                "index": dev.ordinal,
+                "registry_id": dev.registry_id,
+                "name": dev.name,
+                "has_unified_memory": dev.has_unified_memory,
+                "recommended_max_working_set_gib": (dev.recommended_max_working_set_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+                "max_buffer_length_gib": (dev.max_buffer_length as f64) / (1024.0 * 1024.0 * 1024.0),
+                "max_threadgroup_memory_bytes": dev.max_threadgroup_memory_bytes,
+                "driver_mode": "pure-rust-libobjc",
+            }));
+        }
+    }
+
     let report = json!({
         "cpu_brand": hw.cpu_brand,
         "cpu_cores": hw.cpu_cores,
@@ -2038,12 +2118,18 @@ pub fn doctor_cmd() -> Result<()> {
         "available_ram_gib": (hw.available_ram_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
         "cards": hw.cards,
         "cuda_devices": cuda_devices,
+        "metal_devices": metal_devices,
         "ptx_runtime": {
             "mode": "pure-rust-ptx",
             "targets": ["sm_80", "sm_89", "sm_90a", "sm_120a"],
             "nvcc_required": false,
         },
-        "vram_ready": !hw.cards.is_empty() || !cuda_devices.is_empty(),
+        "msl_runtime": {
+            "mode": "pure-rust-msl",
+            "modules": ["msl_linear", "msl_transformer", "msl_moe_lmhead"],
+            "xcode_required": false,
+        },
+        "vram_ready": !hw.cards.is_empty() || !cuda_devices.is_empty() || !metal_devices.is_empty(),
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())

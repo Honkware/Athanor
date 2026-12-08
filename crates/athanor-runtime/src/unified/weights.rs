@@ -247,7 +247,7 @@ fn find_fp8_scale_tensor(source: &dyn TensorSource, name: &str) -> Option<(Tenso
     None
 }
 
-enum DecodedMatrix {
+pub(crate) enum DecodedMatrix {
     Bf16 {
         rows: usize,
         cols: usize,
@@ -262,19 +262,19 @@ enum DecodedMatrix {
 }
 
 impl DecodedMatrix {
-    fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         match self {
             Self::Bf16 { rows, .. } | Self::PreFp8 { rows, .. } => *rows,
         }
     }
 
-    fn cols(&self) -> usize {
+    pub(crate) fn cols(&self) -> usize {
         match self {
             Self::Bf16 { cols, .. } | Self::PreFp8 { cols, .. } => *cols,
         }
     }
 
-    fn to_bf16(&self) -> Vec<u16> {
+    pub(crate) fn to_bf16(&self) -> Vec<u16> {
         match self {
             Self::Bf16 { bf16, .. } => bf16.clone(),
             Self::PreFp8 {
@@ -295,14 +295,14 @@ impl DecodedMatrix {
         }
     }
 
-    fn into_bf16(self) -> Vec<u16> {
+    pub(crate) fn into_bf16(self) -> Vec<u16> {
         match self {
             Self::Bf16 { bf16, .. } => bf16,
             other => other.to_bf16(),
         }
     }
 
-    fn to_f32(&self) -> Vec<f32> {
+    pub(crate) fn to_f32(&self) -> Vec<f32> {
         match self {
             Self::Bf16 { bf16, .. } => bf16
                 .iter()
@@ -326,7 +326,7 @@ impl DecodedMatrix {
         }
     }
 
-    fn slice_rows(&self, start_row: usize, count: usize) -> Result<Self, RuntimeError> {
+    pub(crate) fn slice_rows(&self, start_row: usize, count: usize) -> Result<Self, RuntimeError> {
         let rows = self.rows();
         let cols = self.cols();
         if start_row.saturating_add(count) > rows {
@@ -353,7 +353,7 @@ impl DecodedMatrix {
     }
 }
 
-fn decode_tensor_matrix(
+pub(crate) fn decode_tensor_matrix(
     source: &dyn TensorSource,
     name: &str,
 ) -> Result<(TensorMeta, DecodedMatrix), RuntimeError> {
@@ -464,7 +464,7 @@ fn decode_tensor_matrix(
     ))
 }
 
-fn load_matrix_candidates(
+pub(crate) fn load_matrix_candidates(
     source: &dyn TensorSource,
     names: &[String],
 ) -> Result<(TensorMeta, DecodedMatrix), RuntimeError> {
@@ -476,7 +476,7 @@ fn load_matrix_candidates(
     Err(RuntimeError::MissingTensor(names.join(" | ")))
 }
 
-fn try_load_matrix_candidates(
+pub(crate) fn try_load_matrix_candidates(
     source: &dyn TensorSource,
     names: &[String],
 ) -> Result<Option<(TensorMeta, DecodedMatrix)>, RuntimeError> {
@@ -488,7 +488,7 @@ fn try_load_matrix_candidates(
     Ok(None)
 }
 
-fn load_f32_candidates(
+pub(crate) fn load_f32_candidates(
     source: &dyn TensorSource,
     names: &[String],
 ) -> Result<Vec<f32>, RuntimeError> {
@@ -496,7 +496,7 @@ fn load_f32_candidates(
     Ok(mat.to_f32())
 }
 
-fn try_load_f32_candidates(
+pub(crate) fn try_load_f32_candidates(
     source: &dyn TensorSource,
     names: &[String],
 ) -> Result<Option<Vec<f32>>, RuntimeError> {
@@ -506,7 +506,7 @@ fn try_load_f32_candidates(
     Ok(Some(mat.to_f32()))
 }
 
-fn f32_slice_to_bf16_bits(vals: &[f32]) -> Vec<u16> {
+pub(crate) fn f32_slice_to_bf16_bits(vals: &[f32]) -> Vec<u16> {
     vals.iter().map(|&v| f16_or_bf16_from_f32(v)).collect()
 }
 
@@ -516,7 +516,7 @@ fn f16_or_bf16_from_f32(v: f32) -> u16 {
     bf16::from_f32(v).to_bits()
 }
 
-fn effective_quant_mode(mode: DenseQuantMode, cols: usize) -> DenseQuantMode {
+pub(crate) fn effective_quant_mode(mode: DenseQuantMode, cols: usize) -> DenseQuantMode {
     match mode {
         DenseQuantMode::Bf16 => DenseQuantMode::Bf16,
         DenseQuantMode::Fp8 => {
@@ -538,7 +538,7 @@ fn effective_quant_mode(mode: DenseQuantMode, cols: usize) -> DenseQuantMode {
     }
 }
 
-fn nvfp4_lm_head_mode(
+pub(crate) fn nvfp4_lm_head_mode(
     mode: DenseQuantMode,
     num_layers: usize,
     vocab_size: usize,
@@ -555,7 +555,7 @@ fn nvfp4_lm_head_mode(
     }
 }
 
-fn nvfp4_layer_modes(
+pub(crate) fn nvfp4_layer_modes(
     mode: DenseQuantMode,
     num_layers: usize,
     layer_idx: usize,
@@ -775,7 +775,7 @@ fn upload_gated_pair(
     }
 }
 
-fn transpose_bf16_rows_cols(src: &[u16], src_rows: usize, src_cols: usize) -> Vec<u16> {
+pub(crate) fn transpose_bf16_rows_cols(src: &[u16], src_rows: usize, src_cols: usize) -> Vec<u16> {
     let mut dst = vec![0u16; src.len()];
     for r in 0..src_rows {
         let r_off = r * src_cols;
@@ -786,9 +786,9 @@ fn transpose_bf16_rows_cols(src: &[u16], src_rows: usize, src_cols: usize) -> Ve
     dst
 }
 
-type ExpertTripleBf16 = (Vec<u16>, Vec<u16>, Vec<u16>);
+pub(crate) type ExpertTripleBf16 = (Vec<u16>, Vec<u16>, Vec<u16>);
 
-fn load_expert_triples(
+pub(crate) fn load_expert_triples(
     source: &dyn TensorSource,
     layer: usize,
     ne: usize,

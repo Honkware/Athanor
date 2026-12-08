@@ -22,6 +22,7 @@ pub enum BackendPreference {
     Auto,
     Cpu,
     Cuda,
+    Metal,
 }
 
 #[derive(Clone, Copy, Debug)]
