@@ -297,8 +297,31 @@ constant float E2M1_LUT[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
+constant float UE4M3_LUT[128] = {
+    0.0f, 0.001953125f, 0.00390625f, 0.005859375f, 0.0078125f, 0.009765625f, 0.01171875f, 0.013671875f,
+    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
+    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
+    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
+    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
+    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
+    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
+    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
+    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
+    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
+    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
+    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
+    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
+    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
+    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f,
+    256.0f, 288.0f, 320.0f, 352.0f, 384.0f, 416.0f, 448.0f, 0.0f
+};
+
 inline float bf16_to_f32(ushort h) {
     return as_type<float>(uint(h) << 16);
+}
+
+inline float4 bf16x4_to_f32x4(ushort4 h) {
+    return as_type<float4>(uint4(h) << 16);
 }
 
 inline ushort f32_to_bf16(float x) {
@@ -311,30 +334,133 @@ inline ushort f32_to_bf16(float x) {
 }
 
 inline float ue4m3_to_f32(uchar b) {
-    uint code = uint(b) & 0x7Fu;
-    if (code == 0x7Fu) {
-        return 0.0f;
-    }
-    uint exp = (code >> 3) & 0xFu;
-    uint mant = code & 7u;
-    if (exp == 0u) {
-        return float(mant) * (1.0f / 512.0f);
-    }
-    return as_type<float>(((exp + 120u) << 23) | (mant << 20));
+    return UE4M3_LUT[b & 0x7Fu];
 }
 
 inline float e4m3_to_f32(uchar b) {
-    uint mag = uint(b) & 0x7Fu;
-    if (mag == 0x7Fu) {
-        return 0.0f;
+    return as_type<float>(as_type<uint>(UE4M3_LUT[b & 0x7Fu]) | ((uint(b) & 0x80u) << 24));
+}
+
+inline float4 e4m3x4_to_f32x4(uint word) {
+    return float4(
+        e4m3_to_f32(uchar(word & 0xFFu)),
+        e4m3_to_f32(uchar((word >> 8) & 0xFFu)),
+        e4m3_to_f32(uchar((word >> 16) & 0xFFu)),
+        e4m3_to_f32(uchar(word >> 24))
+    );
+}
+
+inline float dot_bf16_row_vec(
+    device const ushort* x,
+    device const ushort* w,
+    uint cols,
+    uint lane
+) {
+    if ((cols & 3u) == 0u) {
+        device const ushort4* x4 = reinterpret_cast<device const ushort4*>(x);
+        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(w);
+        uint n4 = cols >> 2;
+        float4 acc = float4(0.0f);
+        uint k = lane;
+        for (; k + 32u < n4; k += 64u) {
+            float4 fx0 = bf16x4_to_f32x4(x4[k]);
+            float4 fw0 = bf16x4_to_f32x4(w4[k]);
+            float4 fx1 = bf16x4_to_f32x4(x4[k + 32u]);
+            float4 fw1 = bf16x4_to_f32x4(w4[k + 32u]);
+            acc = fma(fx0, fw0, acc);
+            acc = fma(fx1, fw1, acc);
+        }
+        if (k < n4) {
+            acc = fma(bf16x4_to_f32x4(x4[k]), bf16x4_to_f32x4(w4[k]), acc);
+        }
+        return (acc.x + acc.y) + (acc.z + acc.w);
     }
-    uint exp = (mag >> 3) & 0xFu;
-    uint mant = mag & 7u;
-    float abs_v = (exp == 0u)
-        ? (float(mant) * (1.0f / 512.0f))
-        : as_type<float>(((exp + 120u) << 23) | (mant << 20));
-    uint sign_bit = (uint(b) & 0x80u) << 24;
-    return as_type<float>(as_type<uint>(abs_v) | sign_bit);
+    float acc = 0.0f;
+    for (uint k = lane; k < cols; k += 32u) {
+        acc = fma(bf16_to_f32(x[k]), bf16_to_f32(w[k]), acc);
+    }
+    return acc;
+}
+
+inline float dot_fp8_row_vec(
+    device const ushort* x,
+    device const uchar* w,
+    uint cols,
+    uint lane
+) {
+    if ((cols & 7u) == 0u) {
+        device const ushort4* x4 = reinterpret_cast<device const ushort4*>(x);
+        device const uint2* w8 = reinterpret_cast<device const uint2*>(w);
+        uint n8 = cols >> 3;
+        float4 acc = float4(0.0f);
+        for (uint k = lane; k < n8; k += 32u) {
+            uint2 pw = w8[k];
+            uint xk = k << 1;
+            float4 fx0 = bf16x4_to_f32x4(x4[xk]);
+            float4 fx1 = bf16x4_to_f32x4(x4[xk + 1u]);
+            acc = fma(fx0, e4m3x4_to_f32x4(pw.x), acc);
+            acc = fma(fx1, e4m3x4_to_f32x4(pw.y), acc);
+        }
+        return (acc.x + acc.y) + (acc.z + acc.w);
+    }
+    if ((cols & 3u) == 0u) {
+        device const ushort4* x4 = reinterpret_cast<device const ushort4*>(x);
+        device const uchar4* w4 = reinterpret_cast<device const uchar4*>(w);
+        uint n4 = cols >> 2;
+        float4 acc = float4(0.0f);
+        for (uint k = lane; k < n4; k += 32u) {
+            uchar4 bw = w4[k];
+            float4 fw = float4(
+                e4m3_to_f32(bw.x),
+                e4m3_to_f32(bw.y),
+                e4m3_to_f32(bw.z),
+                e4m3_to_f32(bw.w)
+            );
+            acc = fma(bf16x4_to_f32x4(x4[k]), fw, acc);
+        }
+        return (acc.x + acc.y) + (acc.z + acc.w);
+    }
+    float acc = 0.0f;
+    for (uint k = lane; k < cols; k += 32u) {
+        acc = fma(bf16_to_f32(x[k]), e4m3_to_f32(w[k]), acc);
+    }
+    return acc;
+}
+
+inline float dot_nvfp4_word_f32x4(uint word, float4 fx0, float4 fx1) {
+    float4 w0 = float4(
+        E2M1_LUT[word & 0xFu],
+        E2M1_LUT[(word >> 4) & 0xFu],
+        E2M1_LUT[(word >> 8) & 0xFu],
+        E2M1_LUT[(word >> 12) & 0xFu]
+    );
+    float4 w1 = float4(
+        E2M1_LUT[(word >> 16) & 0xFu],
+        E2M1_LUT[(word >> 20) & 0xFu],
+        E2M1_LUT[(word >> 24) & 0xFu],
+        E2M1_LUT[(word >> 28) & 0xFu]
+    );
+    return dot(fx0, w0) + dot(fx1, w1);
+}
+
+inline float dot_nvfp4_blk_global(
+    uint2 wp,
+    uchar sc,
+    device const ushort4* x4
+) {
+    float d = dot_nvfp4_word_f32x4(wp.x, bf16x4_to_f32x4(x4[0]), bf16x4_to_f32x4(x4[1]))
+        + dot_nvfp4_word_f32x4(wp.y, bf16x4_to_f32x4(x4[2]), bf16x4_to_f32x4(x4[3]));
+    return d * UE4M3_LUT[sc & 0x7Fu];
+}
+
+inline float dot_nvfp4_blk_tg(
+    uint2 wp,
+    uchar sc,
+    threadgroup const float4* sx4
+) {
+    float d = dot_nvfp4_word_f32x4(wp.x, sx4[0], sx4[1])
+        + dot_nvfp4_word_f32x4(wp.y, sx4[2], sx4[3]);
+    return d * UE4M3_LUT[sc & 0x7Fu];
 }
 
 inline void hadamard16_inplace(thread float v[16]) {

@@ -659,7 +659,6 @@ impl UnifiedMetalEngine {
         let weights = load_metal_unified_weights(source, &cfg, &ctx, quant_mode)?;
         let scratch = MetalScratch::allocate(&ctx, &cfg, weights.max_ffn_cols)?;
 
-        let kv_layers = cfg.kv_layer_count().max(1);
         let max_slots = opts.max_slots.max(1);
         let max_pages_per_slot = opts.max_seq_len.div_ceil(UNIFIED_KV_PAGE_TOKENS).max(1);
         let desired_pages = max_slots * max_pages_per_slot;
@@ -685,7 +684,7 @@ impl UnifiedMetalEngine {
             max_slots,
             max_pages_per_slot,
         )?;
-        let kv_mgr = SlotPageTable::new(kv_layers, total_pages, max_slots)?;
+        let kv_mgr = SlotPageTable::new(max_slots, total_pages, max_pages_per_slot)?;
 
         Ok(Self {
             ctx,
@@ -811,9 +810,6 @@ impl UnifiedMetalEngine {
         token: u32,
         out_logits: &mut [f32],
     ) -> Result<u32, RuntimeError> {
-        let start_pos = self.kv_mgr.slot_seq_len(slot)?;
-        let last_row = self.run_hidden_forward_chunk(slot, &[token], start_pos)?;
-        let logits = self.compute_logits_rows(1, last_row)?;
         let vocab = self.config.vocab_size as usize;
         if out_logits.len() < vocab {
             return Err(RuntimeError::InvalidArgument(format!(
@@ -821,6 +817,7 @@ impl UnifiedMetalEngine {
                 out_logits.len()
             )));
         }
+        let logits = self.run_decode_step_with_logits(slot, token)?;
         out_logits[..vocab].copy_from_slice(&logits[..vocab]);
         let next_tok = sample_logits(
             &out_logits[..vocab],
@@ -835,9 +832,7 @@ impl UnifiedMetalEngine {
     }
 
     pub fn decode_step_greedy(&mut self, slot: usize, token: u32) -> Result<u32, RuntimeError> {
-        let start_pos = self.kv_mgr.slot_seq_len(slot)?;
-        let last_row = self.run_hidden_forward_chunk(slot, &[token], start_pos)?;
-        let (_scores, ids) = self.compute_topk_rows(1, last_row, 1)?;
+        let (_scores, ids) = self.run_decode_step_with_topk(slot, token, 1)?;
         Ok(ids[0])
     }
 
@@ -944,20 +939,13 @@ impl UnifiedMetalEngine {
         let mut decode_start: Option<Instant> = None;
 
         if max_new_tokens > 0 {
-            let mut last_row = self.run_prefill_sequence(slot, prompt_ids)?;
+            let last_row = self.run_prefill_sequence(slot, prompt_ids)?;
 
             for step in 0..max_new_tokens {
                 if let Some(c) = cancel
                     && c.load(Ordering::Relaxed)
                 {
                     break;
-                }
-                if step > 0 {
-                    let prev_tok = *generated
-                        .last()
-                        .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?;
-                    let pos = self.kv_mgr.slot_seq_len(slot)?;
-                    last_row = self.run_hidden_forward_chunk(slot, &[prev_tok], pos)?;
                 }
 
                 let guard_action = guard.as_deref().map(|g| g.next_action());
@@ -970,10 +958,26 @@ impl UnifiedMetalEngine {
                     && (!defer_schema_until_answer
                         || !guard.as_deref().is_some_and(LoopGuard::in_thinking));
 
+                let prev_tok = if step > 0 {
+                    Some(
+                        *generated
+                            .last()
+                            .ok_or_else(|| RuntimeError::StateError("missing previous token".into()))?,
+                    )
+                } else {
+                    None
+                };
+
                 let picked = if schema_active
                     && let Some(aut) = automaton.as_deref_mut()
                     && let Some(bm_ref) = bitmask.as_mut()
                 {
+                    let row = if let Some(tok) = prev_tok {
+                        let pos = self.kv_mgr.slot_seq_len(slot)?;
+                        self.run_hidden_forward_chunk(slot, &[tok], pos)?
+                    } else {
+                        last_row
+                    };
                     match aut
                         .compute_mask_into(bm_ref)
                         .map_err(|e| RuntimeError::StateError(e.to_string()))?
@@ -993,7 +997,7 @@ impl UnifiedMetalEngine {
                             Some((tok, true))
                         }
                         MaskResult::AllAllowed => {
-                            let logits = self.compute_logits_rows(1, last_row)?;
+                            let logits = self.compute_logits_rows(1, row)?;
                             let logit_bias = match guard_action {
                                 Some(GuardAction::BiasToken { token, bias }) => {
                                     Some((token, bias))
@@ -1022,7 +1026,7 @@ impl UnifiedMetalEngine {
                             tok.map(|t| (t, false))
                         }
                         MaskResult::Bitmask(_) => {
-                            let logits = self.compute_logits_rows(1, last_row)?;
+                            let logits = self.compute_logits_rows(1, row)?;
                             let logit_bias = match guard_action {
                                 Some(GuardAction::BiasToken { token, bias }) => {
                                     Some((token, bias))
@@ -1054,7 +1058,13 @@ impl UnifiedMetalEngine {
                     }
                 } else {
                     match guard_action {
-                        Some(GuardAction::ForceToken(tok)) => Some((tok, false)),
+                        Some(GuardAction::ForceToken(tok)) => {
+                            if let Some(ptok) = prev_tok {
+                                let pos = self.kv_mgr.slot_seq_len(slot)?;
+                                self.run_hidden_forward_chunk(slot, &[ptok], pos)?;
+                            }
+                            Some((tok, false))
+                        }
                         _ => {
                             let logit_bias = match guard_action {
                                 Some(GuardAction::BiasToken { token, bias }) => {
@@ -1066,15 +1076,32 @@ impl UnifiedMetalEngine {
                             let is_greedy = !sampling.temperature.is_finite()
                                 || sampling.temperature <= 0.0
                                 || sampling.top_k == 1;
+                            let fetch_topk = |engine: &mut Self, k_top: usize| -> Result<(Vec<f32>, Vec<u32>, usize), RuntimeError> {
+                                if let Some(ptok) = prev_tok {
+                                    let (scores, ids) = engine.run_decode_step_with_topk(slot, ptok, k_top)?;
+                                    Ok((scores, ids, 0))
+                                } else {
+                                    let (scores, ids) = engine.compute_topk_rows(1, last_row, k_top)?;
+                                    Ok((scores, ids, last_row))
+                                }
+                            };
+                            let fetch_logits = |engine: &mut Self| -> Result<Vec<f32>, RuntimeError> {
+                                if let Some(ptok) = prev_tok {
+                                    engine.run_decode_step_with_logits(slot, ptok)
+                                } else {
+                                    engine.compute_logits_rows(1, last_row)
+                                }
+                            };
+
                             if is_greedy && !needs_full {
-                                let (_scores, ids) = self.compute_topk_rows(1, last_row, 1)?;
+                                let (_scores, ids, _) = fetch_topk(self, 1)?;
                                 Some((ids[0], false))
                             } else if is_greedy {
-                                let (_scores, ids) = self.compute_topk_rows(1, last_row, 1)?;
+                                let (_scores, ids, row_idx) = fetch_topk(self, 1)?;
                                 if sampling.greedy_argmax_unaffected(ids[0], &history, logit_bias) {
                                     Some((ids[0], false))
                                 } else {
-                                    let logits = self.compute_logits_rows(1, last_row)?;
+                                    let logits = self.compute_logits_rows(1, row_idx)?;
                                     sample_logits_with_bias(
                                         &logits,
                                         None,
@@ -1090,14 +1117,12 @@ impl UnifiedMetalEngine {
                                 && sampling.top_k > 1
                                 && sampling.top_k <= METAL_TOPK_CANDIDATES
                             {
-                                let (scores, ids) =
-                                    self.compute_topk_rows(1, last_row, sampling.top_k)?;
+                                let (scores, ids, _) = fetch_topk(self, sampling.top_k)?;
                                 let tok =
                                     sample_topk_candidates(&scores, &ids, sampling, &mut rng);
                                 Some((tok, false))
                             } else if sampling.top_k > 1 && sampling.top_k <= METAL_TOPK_CANDIDATES {
-                                let (scores, ids) =
-                                    self.compute_topk_rows(1, last_row, sampling.top_k)?;
+                                let (scores, ids, row_idx) = fetch_topk(self, sampling.top_k)?;
                                 match sample_topk_candidates_with_adjustments(
                                     &scores,
                                     &ids,
@@ -1109,7 +1134,7 @@ impl UnifiedMetalEngine {
                                 ) {
                                     TopKAdjustedOutcome::Picked(t) => Some((t, false)),
                                     TopKAdjustedOutcome::NeedFullLogits => {
-                                        let logits = self.compute_logits_rows(1, last_row)?;
+                                        let logits = self.compute_logits_rows(1, row_idx)?;
                                         sample_logits_with_bias(
                                             &logits,
                                             None,
@@ -1123,7 +1148,7 @@ impl UnifiedMetalEngine {
                                     }
                                 }
                             } else {
-                                let logits = self.compute_logits_rows(1, last_row)?;
+                                let logits = fetch_logits(self)?;
                                 sample_logits_with_bias(
                                     &logits,
                                     None,
@@ -1255,12 +1280,12 @@ impl UnifiedMetalEngine {
         Ok(last_row)
     }
 
-    fn run_hidden_forward_chunk(
+    fn prepare_chunk_inputs(
         &mut self,
         slot: usize,
         tokens: &[u32],
         start_pos: usize,
-    ) -> Result<usize, RuntimeError> {
+    ) -> Result<(), RuntimeError> {
         let t_count = tokens.len();
         if t_count == 0 || t_count > METAL_T_CHUNK {
             return Err(RuntimeError::InvalidArgument(format!(
@@ -1272,9 +1297,120 @@ impl UnifiedMetalEngine {
             let pages = self.kv_mgr.slot_pages(slot)?;
             self.kv_pool.sync_slot_page_table(slot, pages)?;
         }
-
         self.scratch.tok_dev.write_pod(0, tokens)?;
+        Ok(())
+    }
 
+    fn run_hidden_forward_chunk(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<usize, RuntimeError> {
+        let t_count = tokens.len();
+        self.prepare_chunk_inputs(slot, tokens, start_pos)?;
+
+        let mut cmd = self.ctx.command_buffer()?;
+        {
+            let mut enc = cmd.compute_encoder()?;
+            self.encode_hidden_forward_chunk(&mut enc, slot, t_count, start_pos);
+            enc.end();
+        }
+        cmd.commit_and_wait()?;
+        Ok(t_count.saturating_sub(1))
+    }
+
+    fn run_decode_step_with_topk(
+        &mut self,
+        slot: usize,
+        token: u32,
+        k_top: usize,
+    ) -> Result<(Vec<f32>, Vec<u32>), RuntimeError> {
+        let pos = self.kv_mgr.slot_seq_len(slot)?;
+        self.prepare_chunk_inputs(slot, &[token], pos)?;
+
+        let hidden = self.config.hidden_size as usize;
+        let vocab = self.config.vocab_size as usize;
+        let k_top = k_top.clamp(1, METAL_TOPK_CANDIDATES).min(vocab);
+        let n_parts = vocab.div_ceil(8).clamp(1, METAL_TOPK_PARTS_CAP);
+        let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+
+        let mut cmd = self.ctx.command_buffer()?;
+        {
+            let mut enc = cmd.compute_encoder()?;
+            self.encode_hidden_forward_chunk(&mut enc, slot, 1, pos);
+            encode_lm_head_topk(
+                &mut enc,
+                &self.kernels,
+                &self.weights.lm_head,
+                &self.scratch.x_norm,
+                0,
+                &self.scratch.lm_topk_part_scores,
+                &self.scratch.lm_topk_part_ids,
+                &self.scratch.lm_topk_out_scores,
+                &self.scratch.lm_topk_out_ids,
+                1,
+                vocab,
+                hidden,
+                n_parts,
+                k_top,
+                softcap,
+            );
+            enc.end();
+        }
+        cmd.commit_and_wait()?;
+
+        let mut scores = vec![0.0f32; k_top];
+        let mut ids = vec![0u32; k_top];
+        self.scratch.lm_topk_out_scores.read_pod(0, &mut scores)?;
+        self.scratch.lm_topk_out_ids.read_pod(0, &mut ids)?;
+        Ok((scores, ids))
+    }
+
+    fn run_decode_step_with_logits(
+        &mut self,
+        slot: usize,
+        token: u32,
+    ) -> Result<Vec<f32>, RuntimeError> {
+        let pos = self.kv_mgr.slot_seq_len(slot)?;
+        self.prepare_chunk_inputs(slot, &[token], pos)?;
+
+        let hidden = self.config.hidden_size as usize;
+        let vocab = self.config.vocab_size as usize;
+        let softcap = self.config.final_logit_softcapping.unwrap_or(0.0);
+
+        let mut cmd = self.ctx.command_buffer()?;
+        {
+            let mut enc = cmd.compute_encoder()?;
+            self.encode_hidden_forward_chunk(&mut enc, slot, 1, pos);
+            encode_lm_head_logits(
+                &mut enc,
+                &self.kernels,
+                &self.weights.lm_head,
+                &self.scratch.x_norm,
+                0,
+                &self.scratch.lm_logits_dev,
+                1,
+                vocab,
+                hidden,
+                softcap,
+            );
+            enc.end();
+        }
+        cmd.commit_and_wait()?;
+
+        let mut logits = vec![0.0f32; vocab];
+        self.scratch.lm_logits_dev.read_pod(0, &mut logits)?;
+        Ok(logits)
+    }
+
+    fn encode_hidden_forward_chunk(
+        &self,
+        enc: &mut MetalComputeEncoder<'_>,
+        slot: usize,
+        t_count: usize,
+        start_pos: usize,
+    ) {
         let hidden = self.config.hidden_size as usize;
         let vocab = self.config.vocab_size as u32;
         let eps = self.config.rms_norm_eps;
@@ -1289,298 +1425,290 @@ impl UnifiedMetalEngine {
         let num_layers = self.weights.layers.len();
         let pt_buf = &self.kv_pool.slot_page_tables[slot];
 
-        let mut cmd = self.ctx.command_buffer()?;
-        {
-            let mut enc = cmd.compute_encoder()?;
+        let embed_params = MslEmbedParams {
+            t_count: t_count as u32,
+            h_dim: hidden as u32,
+            vocab_size: vocab,
+            _pad0: 0,
+            scale: embed_scale,
+        };
+        enc.set_pipeline(&self.kernels.embed_gather_scaled_bf16);
+        enc.set_buffer(0, &self.scratch.tok_dev, 0);
+        enc.set_buffer(1, &self.weights.embed_bf16, 0);
+        enc.set_buffer(2, &self.scratch.x_res, 0);
+        enc.set_bytes(3, &embed_params);
+        enc.dispatch_threadgroups(
+            MtlSize::grid_2d(hidden.div_ceil(256), t_count),
+            tg_1d(256),
+        );
 
-            let embed_params = MslEmbedParams {
+        for (l, lw) in self.weights.layers.iter().enumerate() {
+            if l == 0 {
+                let norm_p = MslNormParams {
+                    t_count: t_count as u32,
+                    h_dim: hidden as u32,
+                    has_weight: 1,
+                    has_next: 0,
+                    has_next_weight: 0,
+                    eps,
+                    add_one,
+                    layer_scalar: 1.0,
+                };
+                enc.set_pipeline(&self.kernels.rmsnorm_bf16);
+                enc.set_buffer(0, &self.scratch.x_res, 0);
+                enc.set_buffer(1, &lw.attn_norm, 0);
+                enc.set_buffer(2, &self.scratch.x_norm, 0);
+                enc.set_bytes(3, &norm_p);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+            }
+
+            let spec = self.config.layer_attn_spec(l);
+            encode_linear(
+                enc,
+                &self.kernels,
+                &self.scratch.dummy,
+                &lw.q_proj,
+                &self.scratch.x_norm,
+                0,
+                &self.scratch.q_buf,
+                &self.scratch.dummy,
+                t_count,
+                0,
+            );
+            encode_linear(
+                enc,
+                &self.kernels,
+                &self.scratch.dummy,
+                &lw.k_proj,
+                &self.scratch.x_norm,
+                0,
+                &self.scratch.k_buf,
+                &self.scratch.dummy,
+                t_count,
+                0,
+            );
+            if let Some(vp) = &lw.v_proj {
+                encode_linear(
+                    enc,
+                    &self.kernels,
+                    &self.scratch.dummy,
+                    vp,
+                    &self.scratch.x_norm,
+                    0,
+                    &self.scratch.v_buf,
+                    &self.scratch.dummy,
+                    t_count,
+                    0,
+                );
+            }
+
+            let flags = u32::from(self.config.rope_neox)
+                | (u32::from(self.config.has_v_norm) << 1)
+                | (u32::from(spec.k_eq_v) << 2)
+                | (u32::from(spec.proportional_rope) << 3);
+
+            let rotary_dim = (((spec.head_dim as f32) * spec.partial_rotary_factor).round()
+                as u32)
+                .clamp(2, spec.head_dim)
+                & !1;
+            let kv_layer = &self.kv_pool.layers[l];
+            let qk_params = MslQkNormRopeParams {
                 t_count: t_count as u32,
-                h_dim: hidden as u32,
-                vocab_size: vocab,
-                _pad0: 0,
-                scale: embed_scale,
+                num_heads: spec.num_heads,
+                num_kv_heads: spec.num_kv_heads,
+                head_dim: spec.head_dim,
+                rotary_dim,
+                pos_start: start_pos as u32,
+                flags,
+                has_q_bias: u32::from(lw.q_bias.is_some()),
+                has_k_bias: u32::from(lw.k_bias.is_some()),
+                has_v_bias: u32::from(lw.v_bias.is_some()),
+                has_q_norm: u32::from(lw.q_norm.is_some()),
+                has_k_norm: u32::from(lw.k_norm.is_some()),
+                eps,
+                add_one,
             };
-            enc.set_pipeline(&self.kernels.embed_gather_scaled_bf16);
-            enc.set_buffer(0, &self.scratch.tok_dev, 0);
-            enc.set_buffer(1, &self.weights.embed_bf16, 0);
-            enc.set_buffer(2, &self.scratch.x_res, 0);
-            enc.set_bytes(3, &embed_params);
+            enc.set_pipeline(&self.kernels.qk_norm_rope_paged_kv_append);
+            enc.set_buffer(0, &self.scratch.q_buf, 0);
+            enc.set_buffer(1, &self.scratch.k_buf, 0);
+            enc.set_buffer(2, &self.scratch.v_buf, 0);
+            enc.set_buffer(3, lw.q_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+            enc.set_buffer(4, lw.k_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+            enc.set_buffer(5, lw.v_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
+            enc.set_buffer(6, lw.q_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
+            enc.set_buffer(7, lw.k_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
+            enc.set_buffer(8, &lw.inv_freq_dev, 0);
+            enc.set_buffer(9, pt_buf, 0);
+            enc.set_buffer(10, &kv_layer.k_pool, 0);
+            enc.set_buffer(11, &kv_layer.v_pool, 0);
+            enc.set_bytes(12, &qk_params);
+            let total_qk_heads = (spec.num_heads + 2 * spec.num_kv_heads) as usize;
             enc.dispatch_threadgroups(
-                MtlSize::grid_2d(hidden.div_ceil(256), t_count),
+                MtlSize::grid_2d(total_qk_heads, t_count),
                 tg_1d(256),
             );
 
-            for (l, lw) in self.weights.layers.iter().enumerate() {
-                if l == 0 {
-                    let norm_p = MslNormParams {
-                        t_count: t_count as u32,
-                        h_dim: hidden as u32,
-                        has_weight: 1,
-                        has_next: 0,
-                        has_next_weight: 0,
-                        eps,
-                        add_one,
-                        layer_scalar: 1.0,
-                    };
-                    enc.set_pipeline(&self.kernels.rmsnorm_bf16);
-                    enc.set_buffer(0, &self.scratch.x_res, 0);
-                    enc.set_buffer(1, &lw.attn_norm, 0);
-                    enc.set_buffer(2, &self.scratch.x_norm, 0);
-                    enc.set_bytes(3, &norm_p);
-                    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
-                }
+            let attn_params = MslAttnParams {
+                t_count: t_count as u32,
+                num_heads: spec.num_heads,
+                num_kv_heads: spec.num_kv_heads,
+                head_dim: spec.head_dim,
+                pos_start: start_pos as u32,
+                sliding_window: spec.sliding_window.unwrap_or(0),
+                scale: self.config.attn_scale(l),
+                softcap: self.config.attn_logit_softcapping.unwrap_or(0.0),
+            };
+            let attn_pso = if t_count == 1 {
+                &self.kernels.paged_gqa_flash_decode
+            } else {
+                &self.kernels.paged_gqa_prefill_causal
+            };
+            enc.set_pipeline(attn_pso);
+            enc.set_buffer(0, &self.scratch.q_buf, 0);
+            enc.set_buffer(1, &kv_layer.k_pool, 0);
+            enc.set_buffer(2, &kv_layer.v_pool, 0);
+            enc.set_buffer(3, pt_buf, 0);
+            enc.set_buffer(4, &self.scratch.attn_out, 0);
+            enc.set_bytes(5, &attn_params);
+            enc.dispatch_threadgroups(
+                MtlSize::grid_2d(spec.num_heads as usize, t_count),
+                tg_1d(256),
+            );
 
-                let spec = self.config.layer_attn_spec(l);
-                encode_linear(
-                    &mut enc,
-                    &self.kernels,
-                    &self.scratch.dummy,
-                    &lw.q_proj,
-                    &self.scratch.x_norm,
-                    0,
-                    &self.scratch.q_buf,
-                    &self.scratch.dummy,
-                    t_count,
-                    0,
-                );
-                encode_linear(
-                    &mut enc,
-                    &self.kernels,
-                    &self.scratch.dummy,
-                    &lw.k_proj,
-                    &self.scratch.x_norm,
-                    0,
-                    &self.scratch.k_buf,
-                    &self.scratch.dummy,
-                    t_count,
-                    0,
-                );
-                if let Some(vp) = &lw.v_proj {
-                    encode_linear(
-                        &mut enc,
+            encode_linear(
+                enc,
+                &self.kernels,
+                &self.scratch.dummy,
+                &lw.o_proj,
+                &self.scratch.attn_out,
+                0,
+                &self.scratch.branch_out,
+                &self.scratch.dummy,
+                t_count,
+                0,
+            );
+
+            if let Some(post_attn_w) = &lw.post_attn_norm {
+                let pnorm = MslNormParams {
+                    t_count: t_count as u32,
+                    h_dim: hidden as u32,
+                    has_weight: 1,
+                    has_next: 1,
+                    has_next_weight: 1,
+                    eps,
+                    add_one,
+                    layer_scalar: 1.0,
+                };
+                enc.set_pipeline(&self.kernels.post_norm_residual_pre_norm_bf16);
+                enc.set_buffer(0, &self.scratch.x_res, 0);
+                enc.set_buffer(1, &self.scratch.branch_out, 0);
+                enc.set_buffer(2, post_attn_w, 0);
+                enc.set_buffer(3, &lw.ffn_norm, 0);
+                enc.set_buffer(4, &self.scratch.x_norm, 0);
+                enc.set_bytes(5, &pnorm);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+            } else {
+                let rnorm = MslNormParams {
+                    t_count: t_count as u32,
+                    h_dim: hidden as u32,
+                    has_weight: 0,
+                    has_next: 1,
+                    has_next_weight: 1,
+                    eps,
+                    add_one,
+                    layer_scalar: 1.0,
+                };
+                enc.set_pipeline(&self.kernels.residual_add_rmsnorm_bf16);
+                enc.set_buffer(0, &self.scratch.x_res, 0);
+                enc.set_buffer(1, &self.scratch.branch_out, 0);
+                enc.set_buffer(2, &lw.ffn_norm, 0);
+                enc.set_buffer(3, &self.scratch.x_norm, 0);
+                enc.set_bytes(4, &rnorm);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+            }
+
+            match &lw.ffn {
+                MetalFfnWeights::Dense { gate_up, down } => {
+                    encode_gated_pair(
+                        enc,
                         &self.kernels,
                         &self.scratch.dummy,
-                        vp,
+                        gate_up,
                         &self.scratch.x_norm,
+                        &self.scratch.ffn_h,
+                        t_count,
+                        gated_epilogue,
+                    );
+                    encode_linear(
+                        enc,
+                        &self.kernels,
+                        &self.scratch.dummy,
+                        down,
+                        &self.scratch.ffn_h,
                         0,
-                        &self.scratch.v_buf,
+                        &self.scratch.branch_out,
                         &self.scratch.dummy,
                         t_count,
                         0,
                     );
                 }
-
-                let flags = u32::from(self.config.rope_neox)
-                    | (u32::from(self.config.has_v_norm) << 1)
-                    | (u32::from(spec.k_eq_v) << 2)
-                    | (u32::from(spec.proportional_rope) << 3);
-
-                let rotary_dim = (((spec.head_dim as f32) * spec.partial_rotary_factor).round()
-                    as u32)
-                    .clamp(2, spec.head_dim)
-                    & !1;
-                let kv_layer = &self.kv_pool.layers[l];
-                let qk_params = MslQkNormRopeParams {
-                    t_count: t_count as u32,
-                    num_heads: spec.num_heads,
-                    num_kv_heads: spec.num_kv_heads,
-                    head_dim: spec.head_dim,
-                    rotary_dim,
-                    pos_start: start_pos as u32,
-                    flags,
-                    has_q_bias: u32::from(lw.q_bias.is_some()),
-                    has_k_bias: u32::from(lw.k_bias.is_some()),
-                    has_v_bias: u32::from(lw.v_bias.is_some()),
-                    has_q_norm: u32::from(lw.q_norm.is_some()),
-                    has_k_norm: u32::from(lw.k_norm.is_some()),
-                    eps,
-                    add_one,
-                };
-                enc.set_pipeline(&self.kernels.qk_norm_rope_paged_kv_append);
-                enc.set_buffer(0, &self.scratch.q_buf, 0);
-                enc.set_buffer(1, &self.scratch.k_buf, 0);
-                enc.set_buffer(2, &self.scratch.v_buf, 0);
-                enc.set_buffer(3, lw.q_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                enc.set_buffer(4, lw.k_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                enc.set_buffer(5, lw.v_bias.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                enc.set_buffer(6, lw.q_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                enc.set_buffer(7, lw.k_norm.as_ref().unwrap_or(&self.scratch.dummy), 0);
-                enc.set_buffer(8, &lw.inv_freq_dev, 0);
-                enc.set_buffer(9, pt_buf, 0);
-                enc.set_buffer(10, &kv_layer.k_pool, 0);
-                enc.set_buffer(11, &kv_layer.v_pool, 0);
-                enc.set_bytes(12, &qk_params);
-                let total_qk_heads = (spec.num_heads + 2 * spec.num_kv_heads) as usize;
-                enc.dispatch_threadgroups(
-                    MtlSize::grid_2d(total_qk_heads, t_count),
-                    tg_1d(256),
-                );
-
-                let attn_params = MslAttnParams {
-                    t_count: t_count as u32,
-                    num_heads: spec.num_heads,
-                    num_kv_heads: spec.num_kv_heads,
-                    head_dim: spec.head_dim,
-                    pos_start: start_pos as u32,
-                    sliding_window: spec.sliding_window.unwrap_or(0),
-                    scale: self.config.attn_scale(l),
-                    softcap: self.config.attn_logit_softcapping.unwrap_or(0.0),
-                };
-                let attn_pso = if t_count == 1 {
-                    &self.kernels.paged_gqa_flash_decode
-                } else {
-                    &self.kernels.paged_gqa_prefill_causal
-                };
-                enc.set_pipeline(attn_pso);
-                enc.set_buffer(0, &self.scratch.q_buf, 0);
-                enc.set_buffer(1, &kv_layer.k_pool, 0);
-                enc.set_buffer(2, &kv_layer.v_pool, 0);
-                enc.set_buffer(3, pt_buf, 0);
-                enc.set_buffer(4, &self.scratch.attn_out, 0);
-                enc.set_bytes(5, &attn_params);
-                enc.dispatch_threadgroups(
-                    MtlSize::grid_2d(spec.num_heads as usize, t_count),
-                    tg_1d(256),
-                );
-
-                encode_linear(
-                    &mut enc,
-                    &self.kernels,
-                    &self.scratch.dummy,
-                    &lw.o_proj,
-                    &self.scratch.attn_out,
-                    0,
-                    &self.scratch.branch_out,
-                    &self.scratch.dummy,
-                    t_count,
-                    0,
-                );
-
-                if let Some(post_attn_w) = &lw.post_attn_norm {
-                    let pnorm = MslNormParams {
-                        t_count: t_count as u32,
-                        h_dim: hidden as u32,
-                        has_weight: 1,
-                        has_next: 1,
-                        has_next_weight: 1,
-                        eps,
-                        add_one,
-                        layer_scalar: 1.0,
-                    };
-                    enc.set_pipeline(&self.kernels.post_norm_residual_pre_norm_bf16);
-                    enc.set_buffer(0, &self.scratch.x_res, 0);
-                    enc.set_buffer(1, &self.scratch.branch_out, 0);
-                    enc.set_buffer(2, post_attn_w, 0);
-                    enc.set_buffer(3, &lw.ffn_norm, 0);
-                    enc.set_buffer(4, &self.scratch.x_norm, 0);
-                    enc.set_bytes(5, &pnorm);
-                    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
-                } else {
-                    let rnorm = MslNormParams {
-                        t_count: t_count as u32,
-                        h_dim: hidden as u32,
-                        has_weight: 0,
-                        has_next: 1,
-                        has_next_weight: 1,
-                        eps,
-                        add_one,
-                        layer_scalar: 1.0,
-                    };
-                    enc.set_pipeline(&self.kernels.residual_add_rmsnorm_bf16);
-                    enc.set_buffer(0, &self.scratch.x_res, 0);
-                    enc.set_buffer(1, &self.scratch.branch_out, 0);
-                    enc.set_buffer(2, &lw.ffn_norm, 0);
-                    enc.set_buffer(3, &self.scratch.x_norm, 0);
-                    enc.set_bytes(4, &rnorm);
-                    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
-                }
-
-                match &lw.ffn {
-                    MetalFfnWeights::Dense { gate_up, down } => {
-                        encode_gated_pair(
-                            &mut enc,
-                            &self.kernels,
-                            &self.scratch.dummy,
-                            gate_up,
-                            &self.scratch.x_norm,
-                            &self.scratch.ffn_h,
-                            t_count,
-                            gated_epilogue,
-                        );
-                        encode_linear(
-                            &mut enc,
-                            &self.kernels,
-                            &self.scratch.dummy,
-                            down,
-                            &self.scratch.ffn_h,
-                            0,
-                            &self.scratch.branch_out,
-                            &self.scratch.dummy,
-                            t_count,
-                            0,
-                        );
-                    }
-                    MetalFfnWeights::Moe(moe) => {
-                        encode_moe_ffn(
-                            &mut enc,
-                            &self.kernels,
-                            moe,
-                            &self.scratch,
-                            hidden,
-                            t_count,
-                            act_kind,
-                        );
-                    }
-                }
-
-                let next_w = if l + 1 < num_layers {
-                    &self.weights.layers[l + 1].attn_norm
-                } else {
-                    &self.weights.final_norm
-                };
-                if let Some(post_ffn_w) = &lw.post_ffn_norm {
-                    let pnorm = MslNormParams {
-                        t_count: t_count as u32,
-                        h_dim: hidden as u32,
-                        has_weight: 1,
-                        has_next: 1,
-                        has_next_weight: 1,
-                        eps,
-                        add_one,
-                        layer_scalar: lw.layer_scalar,
-                    };
-                    enc.set_pipeline(&self.kernels.post_norm_residual_pre_norm_bf16);
-                    enc.set_buffer(0, &self.scratch.x_res, 0);
-                    enc.set_buffer(1, &self.scratch.branch_out, 0);
-                    enc.set_buffer(2, post_ffn_w, 0);
-                    enc.set_buffer(3, next_w, 0);
-                    enc.set_buffer(4, &self.scratch.x_norm, 0);
-                    enc.set_bytes(5, &pnorm);
-                    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
-                } else {
-                    let rnorm = MslNormParams {
-                        t_count: t_count as u32,
-                        h_dim: hidden as u32,
-                        has_weight: 0,
-                        has_next: 1,
-                        has_next_weight: 1,
-                        eps,
-                        add_one,
-                        layer_scalar: lw.layer_scalar,
-                    };
-                    enc.set_pipeline(&self.kernels.residual_add_rmsnorm_bf16);
-                    enc.set_buffer(0, &self.scratch.x_res, 0);
-                    enc.set_buffer(1, &self.scratch.branch_out, 0);
-                    enc.set_buffer(2, next_w, 0);
-                    enc.set_buffer(3, &self.scratch.x_norm, 0);
-                    enc.set_bytes(4, &rnorm);
-                    enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+                MetalFfnWeights::Moe(moe) => {
+                    encode_moe_ffn(
+                        enc,
+                        &self.kernels,
+                        moe,
+                        &self.scratch,
+                        hidden,
+                        t_count,
+                        act_kind,
+                    );
                 }
             }
-            enc.end();
+
+            let next_w = if l + 1 < num_layers {
+                &self.weights.layers[l + 1].attn_norm
+            } else {
+                &self.weights.final_norm
+            };
+            if let Some(post_ffn_w) = &lw.post_ffn_norm {
+                let pnorm = MslNormParams {
+                    t_count: t_count as u32,
+                    h_dim: hidden as u32,
+                    has_weight: 1,
+                    has_next: 1,
+                    has_next_weight: 1,
+                    eps,
+                    add_one,
+                    layer_scalar: lw.layer_scalar,
+                };
+                enc.set_pipeline(&self.kernels.post_norm_residual_pre_norm_bf16);
+                enc.set_buffer(0, &self.scratch.x_res, 0);
+                enc.set_buffer(1, &self.scratch.branch_out, 0);
+                enc.set_buffer(2, post_ffn_w, 0);
+                enc.set_buffer(3, next_w, 0);
+                enc.set_buffer(4, &self.scratch.x_norm, 0);
+                enc.set_bytes(5, &pnorm);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+            } else {
+                let rnorm = MslNormParams {
+                    t_count: t_count as u32,
+                    h_dim: hidden as u32,
+                    has_weight: 0,
+                    has_next: 1,
+                    has_next_weight: 1,
+                    eps,
+                    add_one,
+                    layer_scalar: lw.layer_scalar,
+                };
+                enc.set_pipeline(&self.kernels.residual_add_rmsnorm_bf16);
+                enc.set_buffer(0, &self.scratch.x_res, 0);
+                enc.set_buffer(1, &self.scratch.branch_out, 0);
+                enc.set_buffer(2, next_w, 0);
+                enc.set_buffer(3, &self.scratch.x_norm, 0);
+                enc.set_bytes(4, &rnorm);
+                enc.dispatch_threadgroups(MtlSize::grid_1d(t_count), tg_1d(256));
+            }
         }
-        cmd.commit_and_wait()?;
-        Ok(t_count.saturating_sub(1))
     }
 }
 

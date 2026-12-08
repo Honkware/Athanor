@@ -65,7 +65,7 @@ enum Command {
         backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
         quant: CliUnifiedQuant,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 1)]
         max_slots: usize,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
@@ -98,7 +98,7 @@ enum Command {
         backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
         quant: CliUnifiedQuant,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 1)]
         max_slots: usize,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
@@ -182,7 +182,7 @@ enum Command {
         backend: CliBackend,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
         quant: CliUnifiedQuant,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 1)]
         max_slots: usize,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
@@ -212,7 +212,7 @@ enum Command {
         compare_cpu_gpu: bool,
         #[arg(long, value_enum, default_value_t = CliUnifiedQuant::Auto)]
         quant: CliUnifiedQuant,
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 1)]
         max_slots: usize,
         #[command(flatten)]
         qwen4: Qwen4CliArgs,
